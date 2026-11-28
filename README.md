@@ -358,8 +358,8 @@ MCP report the **same total** for the same entity.
 
 ### What `/mcp` exposes vs. the REST API
 
-The MCP tools are the **read** surface. They mirror the `skills/*.md`
-guide almost 1:1, with these differences:
+The MCP tools are the **read** surface. They mirror the REST read endpoints
+almost 1:1, with these differences:
 
 | Capability | MCP tool | REST equivalent |
 |------------|----------|-----------------|
@@ -459,7 +459,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
 | `400` + `code -32600` | The body is a JSON-RPC **batch**; batching was removed from the protocol in 2025-06-18. Send one message per request. |
 | `400` + `code -32700` | The body is not valid JSON. |
-| `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The five tools live under `tools/*`. |
+| `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The seven tools live under `tools/*`. |
 | `404` on `/mcp` | `KNOT_SERVER_MCP_ENABLED=false` (the route is not mounted). |
 
 ### Statelessness — no sticky sessions required
@@ -503,7 +503,7 @@ worth knowing when mixing transports.
 Paste this into any LLM agent (Claude Code, OpenCode, Cursor, etc.):
 
 ```
-Install knot-server via Docker Compose and then install the agent skills by following: https://raw.githubusercontent.com/raultov/knot-server/master/README.md
+Install knot-server via Docker Compose and then install the knot-server admin skills by following: https://raw.githubusercontent.com/raultov/knot-server/master/README.md
 ```
 
 </details>
@@ -561,14 +561,15 @@ Follow these two phases in order. Ask the user for input where indicated.
    Expected: `"status": "ok"`. If it fails, retry after another 15 seconds.
    If it still fails, check `docker compose logs` for errors.
 
-#### Phase 2: Agent Skills Installation
+#### Phase 2: MCP and Admin Skills
 
-8. **Run the skills installer**:
+8. **Connect your agent to `/mcp`** for code exploration (see "Client configuration"
+   in the MCP Endpoint section), then **install the admin skills** for cluster management:
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/raultov/knot-server/master/.knot-server-agent-skills.sh | bash
+   curl -fsSL https://raw.githubusercontent.com/raultov/knot-server/master/scripts/install-admin-skills.sh | bash
    ```
-   This extracts 9 skill documentation files and prompts interactively to register
-   them with your AI agent (OpenCode, Claude Code, Gemini CLI, or universal).
+   This installs `knot-server-repos`, `knot-server-ops` and `knot-server-index` into
+   `~/.agents/skills` and `~/.claude/skills`. No prompts.
 
 ### Verification
 
@@ -877,129 +878,78 @@ KNOT_SERVER_PORT=6060 docker compose -f docker-compose.yml -f docker-compose.dev
 
 ---
 
-## 🤖 Using with AI Assistants (Cursor, Copilot, Claude, Gemini)
+## 🤖 Using with AI Assistants (Claude Code, OpenCode, Codex, Cursor, Copilot, Gemini)
 
-`knot-server` transforms any LLM with terminal access (Cursor, GitHub Copilot,
-Claude Code, Gemini CLI, opencode, Cline, Aider) into a codebase-aware engineer.
-By teaching the LLM to call the REST API via `curl`, you give it **semantic
-understanding** of your entire codebase — far beyond what `grep` or file embeddings
-can provide.
+AI agents use knot-server in two ways:
 
-The AI learns **five code intelligence skills** that replace traditional text search:
+| Need | How | Covers |
+|------|-----|--------|
+| **Explore code** | The [MCP endpoint](#-mcp-endpoint-mcp) (`POST /mcp`) | Semantic search, callers / impact analysis, file outlines, file and endpoint listings, cross-repo dependencies, indexed repositories |
+| **Run the cluster** | The **admin skills** below (REST via `curl`) | Register / sync / delete repositories, webhooks, failure reasons, health, progress, logs, metrics, stuck repositories, `/index` |
 
-| # | Skill | Endpoint | Use Case |
-|---|-------|----------|----------|
-| 1 | **Semantic Search** | `/search?q=` | Find code by *meaning*, not exact text |
-| 2 | **Callers Analysis** | `/callers?entity=` | Impact analysis — who uses this function? |
-| 3 | **File Exploration** | `/explore?path=` | Get a file's structure without reading it |
-| 4 | **Dependency Graph** | `/deps` | Cross-repo dependencies |
-| 5 | **Graph Visualization** | `/graph` | Interactive 3D entity relationship explorer |
-| 6 | **Index Repository** | `/index` | Register & index the current repo (OpenCode) |
+Connect your agent to `/mcp` first (see [Client configuration](#client-configuration)):
+it gets the code tools natively, with no prompt plumbing. The skills only cover what
+`/mcp` does not, because `/mcp` is read-only.
 
-These skills teach the LLM to **always prefer knot-server `curl` calls over
-`grep`/`find`/`rg`** for code exploration, dramatically improving accuracy
-and reducing hallucinations.
+### Admin skills
 
-> **Prefer native MCP when your agent supports it.** If your assistant can talk
-> MCP (opencode, Claude Code, Codex, Cursor, VS Code/Copilot, Gemini CLI), point
-> it at the `/mcp` endpoint (see [MCP Endpoint](#-mcp-endpoint-mcp)) — it gets
-> the five read tools without any `curl` plumbing. Keep these `curl` skills for
-> the REST-only operations (register, sync, delete, health, progress, raw
-> subgraphs) and for agents without MCP support.
+Three [Agent Skills](https://agentskills.io) (`skills/<name>/SKILL.md`). Agents only
+read each skill's `name` and `description` up front and load the rest when a task
+needs it.
 
-### Install Agent Skills
+| Skill | Use it to |
+|-------|-----------|
+| `knot-server-repos` | Register, re-register, sync and delete repositories; read `status`, `last_error` and `resync_pending`; diagnose a repository in `error`; set up and test webhooks |
+| `knot-server-ops` | Check a node or cluster: health, indexing progress, logs by service, Prometheus metrics, stuck repositories and locks, multi-node checks, embedding model mismatches, whether `/mcp` answers |
+| `knot-server-index` | Register the current directory, or re-index it, and wait until it is indexed (`/knot-server-index` in Claude Code) |
 
-Download the pre-built skill instructions to teach your AI agent how to use the `knot-server` REST API.
-
-**Option 1: One-liner (Recommended)**
-Downloads and runs the interactive installer, which extracts the 9 skills and prompts you to register them with your AI agent (OpenCode, Claude Code, Gemini CLI, or universal).
+### Install the admin skills
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/raultov/knot-server/master/.knot-server-agent-skills.sh | bash
+curl -fsSL https://raw.githubusercontent.com/raultov/knot-server/master/scripts/install-admin-skills.sh | bash
 ```
 
-**Option 2: Local Script (for developers)**
-If you cloned the repo, you can run the installer locally:
-```bash
-./scripts/install-agent-skills.sh
-```
-*(Note: If you edit the `skills/*.md` files, run `python3 scripts/generate_skills_script.py` to regenerate the `.knot-server-agent-skills.sh` bundle).*
+Run the same command to **install, update or migrate**. Without options it upgrades
+every installation it finds, including those of the old `.knot-server-agent-skills.sh`
+(OpenCode, Claude Code, Gemini CLI or `~/.agents/skills`), in place:
 
-**Option 3: Per-file Downloader**
-If the tarball is blocked by your firewall, download the `.md` files individually:
-```bash
-curl -fsSL https://raw.githubusercontent.com/raultov/knot-server/master/scripts/download-agent-skills.sh | bash
-```
+- it writes the new skills where the old ones lived (e.g. `~/.config/opencode/skills`);
+- it deletes the old code-exploration skills (`knot-server-search`, `-callers`, `-explore`,
+  `-deps`, `-graph`, `-workflows`, `-preflight`, `-list-repos`), which `/mcp` replaces;
+- it deletes the old `/index` command files, the flat `.md` copies in `~/.agents/skills`
+  and the `.knot-server-agent-skills/` extraction directory, but only when their content
+  shows that the knot-server installer created them;
+- it removes the `knot-server-*` entries the old installer added under `"skills"` in
+  `opencode.json` (global and project). A stale
+  entry would otherwise override the new skill of the same name;
+- if an OpenCode permission rule denies the `knot-server-*` skills (OpenCode would then
+  neither show nor load them), it asks whether to allow them (adapting the rule, or
+  adding an allow rule after a broader one), to remove the knot-server rule, or to keep
+  it. Without a terminal it keeps the rule and says so. Both the `permissions` rules
+  and the older `permission.skill` format are understood.
 
-### Manual Registration
+`opencode.json` is only rewritten when it is strict JSON, always after saving a
+timestamped `.bak-*` copy. A file with comments is reported for a manual edit, since
+rewriting it would drop them.
 
-If you skipped auto-registration or use a different AI tool (like Cursor or Copilot), point your tool's system prompt to the downloaded `.md` files.
+With nothing to upgrade, it installs into `~/.agents/skills` (read by Codex, Cursor,
+Gemini CLI, GitHub Copilot and OpenCode) and `~/.claude/skills` (Claude Code).
+Preview the changes first with `--dry-run`. Options (after `bash -s --` when piping):
 
-**For Cursor** (`.cursorrules`):
-```bash
-echo "Read the agent skills in .knot-server-agent-skills/ and use the REST API." >> .cursorrules
-```
+| Option | Effect |
+|--------|--------|
+| `--dry-run` | Print what would change and change nothing |
+| `--global` | Install into `~/.agents/skills` and `~/.claude/skills`, whatever is already installed |
+| `--project` | Install into `./.agents/skills` and `./.claude/skills` of the current project |
+| `--dir DIR` | Install only into `DIR` |
+| `--no-claude` | Skip the `.claude/skills` copy (`--global`, `--project`, first install) |
+| `--ref REF` | Download the skills of a tag or branch, e.g. `--ref v0.11.0` to match your server |
+| `--permissions allow\|remove\|keep` | Answer the OpenCode permission question without asking |
+| `--uninstall` | Remove the skills, current and old, from every location found |
 
-**For GitHub Copilot** (`.github/copilot-instructions.md`):
-```bash
-mkdir -p .github && echo "Read the agent skills in .knot-server-agent-skills/ and use the REST API." >> .github/copilot-instructions.md
-```
-
-**For OpenCode** (`opencode.json` snippet if you skipped auto-registration):
-```json
-  "skills": {
-    "knot-server-preflight": { "description": "MANDATORY STEP 0: Server health and index status check", "location": "file:///path/to/.knot-server-agent-skills/preflight.md" },
-    "knot-server-search": { "description": "Use knot-server for semantic code discovery across indexed repositories", "location": "file:///path/to/.knot-server-agent-skills/search.md" },
-    "knot-server-callers": { "description": "Use knot-server to find reverse dependencies and perform impact analysis", "location": "file:///path/to/.knot-server-agent-skills/callers.md" },
-    "knot-server-explore": { "description": "Use knot-server to get a structural overview of a source file", "location": "file:///path/to/.knot-server-agent-skills/explore.md" },
-    "knot-server-deps": { "description": "Use knot-server to traverse the repository dependency graph", "location": "file:///path/to/.knot-server-agent-skills/deps.md" },
-    "knot-server-graph": { "description": "Use knot-server to query raw entity relationship subgraphs", "location": "file:///path/to/.knot-server-agent-skills/graph.md" },
-    "knot-server-list-repos": { "description": "Use knot-server to list, register, sync, and delete repositories", "location": "file:///path/to/.knot-server-agent-skills/repos.md" },
-    "knot-server-workflows": { "description": "Multi-step knot-server workflows: impact analysis, cross-repo exploration, refactoring patterns", "location": "file:///path/to/.knot-server-agent-skills/workflows.md" },
-    "knot-server-index": { "description": "Register and index the current repository in knot-server", "location": "file:///path/to/.knot-server-agent-skills/index.md" }
-  }
-```
-
-### The `/index` Command (OpenCode only)
-
-OpenCode supports a `/index` command that registers the current repository in knot-server.
-After installing with option 2 or 3 (OpenCode registration), the command is automatically
-installed in `~/.config/opencode/commands/index.md`. You can then type `/index` in the
-OpenCode chat to:
-
-1. Check if knot-server is running
-2. Register the current repository (if new) or trigger a re-index (if already registered)
-3. Wait for indexing to complete
-4. Verify the repo is queryable with a quick search
-
-> **Note:** The `/index` command is supported in OpenCode (option 2/3), Claude Code
-> (option 4), and Gemini CLI (option 5). For other tools (Cursor, Copilot, Codex),
-> simply ask the agent: "Index this repository in knot-server" and it will use the
-> `[[repos]]` skill to do it.
-
-### How It Works
-
-Each skill file injects a **system prompt** into the LLM that defines:
-
-- **When** to use each endpoint (trigger phrases)
-- **How** to construct the `curl` command (parameters, `jq` filters)
-- **How** to interpret the JSON response (field meanings)
-
-The LLM learns to:
-1. Instead of `grep "authenticate"`, call `GET /api/repos/{id}/search?q=authentication+logic`
-2. Instead of searching for callers manually, call `GET /api/repos/{id}/callers?entity=handleRequest`
-3. Instead of `cat src/file.rs`, call `GET /api/repos/{id}/explore?path=src/file.rs` to get the outline first
-4. Before breaking a shared library, call `GET /api/repos/{id}/deps` to see the impact
-
-### Example: AI-Assisted Code Exploration
-
-```
-User: "Where is the password hashing logic?"
-AI (via knot-server):
-  curl "/api/repos/myproject/search?q=password+hashing" | jq
-  → Found `hash_password` in `src/auth/crypto.rs:142`
-  → Reads only lines 142-180 instead of entire file
-```
+From a checkout, `./scripts/install-admin-skills.sh` installs the local `skills/`.
+Restart the agent afterwards so it discovers them. The old one-liner
+(`.knot-server-agent-skills.sh`) now only prints these instructions.
 
 ---
 
