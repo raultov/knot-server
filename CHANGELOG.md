@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-11-28
+
+### Changed
+- **Agent skills are now three admin skills in the Agent Skills format.** Code exploration goes through the MCP endpoint (`/mcp`), so the curl-based skills that duplicated it (`search`, `callers`, `explore`, `deps`, `workflows`), the raw-subgraph `graph` skill and the Cursor/Copilot/system-prompt variants are removed. What `/mcp` cannot do (it is read-only) is covered by `skills/<name>/SKILL.md` with `name` and `description` frontmatter, so agents only load a skill when they need it:
+  - `knot-server-repos`: register, sync, delete, webhooks and failure reasons (`last_error`).
+  - `knot-server-ops`: health, progress, logs by service, metrics, stuck repositories, multi-node checks and the `/mcp` check.
+  - `knot-server-index`: register or re-index the current directory.
+- **New installer `scripts/install-admin-skills.sh`, which also upgrades old installations.** Run without options, it finds every installation, its own or the old `.knot-server-agent-skills.sh`'s (OpenCode, Claude Code, Gemini CLI, `~/.agents/skills`), and upgrades it in place. It writes the new skills where the old ones were and deletes the old `knot-server-*` skills. It also deletes the `/index` command files, the flat `.md` copies and the `.knot-server-agent-skills/` directory, but only when their content shows the knot-server installer created them. It removes the old installer's `knot-server-*` entries from `opencode.json`, after a timestamped backup, because they would override the new skills. With nothing to upgrade it installs into `~/.agents/skills` (Codex, Cursor, Gemini CLI, Copilot, OpenCode) and `~/.claude/skills` (Claude Code). If an OpenCode permission rule denies `knot-server-*` skills, it asks whether to allow them (adapting the rule, or adding an allow rule after a broader one), remove the rule, or keep it (`--permissions allow|remove|keep` answers without asking; without a terminal the rule is kept). `opencode.json` is only rewritten when it is strict JSON, after a backup. `--dry-run` previews the changes; `--global`, `--project` and `--dir` choose the targets explicitly; `--uninstall` removes everything. `.knot-server-agent-skills.sh` now only prints how to migrate. The base64 bundle and its generator, the tarball and per-file installers, the `.knot-server-agent-skills/` copy and the Gemini `/index` TOML command are removed from the repository: Gemini CLI reads Agent Skills directly.
+
 ## [0.11.0] - 2026-11-28
 
 ### Security
