@@ -186,6 +186,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Error,
+            last_error: None,
+            pending_job: None,
         };
         assert!(should_wipe_on_failure(&entry));
     }
@@ -201,6 +203,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: RepoStatus::Error,
+            last_error: None,
+            pending_job: None,
         };
         assert!(!should_wipe_on_failure(&entry));
     }

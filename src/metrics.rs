@@ -444,6 +444,8 @@ mod tests {
                 webhook_secret: None,
                 last_indexed: None,
                 status: status.clone(),
+                last_error: None,
+                pending_job: None,
             };
             registry.add_or_replace(repo).unwrap();
         }

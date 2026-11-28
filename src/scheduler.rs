@@ -214,10 +214,10 @@ fn enqueue_if_overdue(
         elapsed.as_secs(),
         max_index_age_secs
     );
-    let job = IndexJob::Pull {
-        repo_id: repo.id.clone(),
-    };
-    state.job_tx.try_send(job).is_ok()
+    // Through the registry: a Pull enqueued without moving the repo to
+    // `Queued` would be dropped as stale by the worker's claim.
+    crate::jobs::request_job(state, &repo.id, crate::models::JobKind::Pull)
+        == crate::jobs::JobOutcome::Enqueued
 }
 
 /// A single scheduler poll: scan every repo for stale locks, pick up stuck
@@ -324,9 +324,48 @@ mod tests {
 
         let mut repo = make_repo("r3", &workspace.join("r3"), RepoStatus::Indexed);
         repo.last_indexed = Some("2020-01-01T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
 
         assert!(enqueue_if_overdue(&state, &repo, 3600));
         assert!(rx.try_recv().is_ok(), "expected a job in the channel");
+        // Queued, so the worker claims the job instead of dropping it as stale.
+        let status = state
+            .registry
+            .lock()
+            .unwrap()
+            .get("r3")
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(status, RepoStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn test_enqueue_if_overdue_defers_while_a_job_runs() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+
+        let mut repo = make_repo("r5", &workspace.join("r5"), RepoStatus::Indexing);
+        repo.last_indexed = Some("2020-01-01T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+
+        assert!(!enqueue_if_overdue(&state, &repo, 3600));
+        assert!(rx.try_recv().is_err(), "no job while one is running");
+        let entry = state.registry.lock().unwrap().get("r5").unwrap().clone();
+        assert_eq!(entry.status, RepoStatus::Indexing);
+        assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
     }
 
     #[tokio::test]

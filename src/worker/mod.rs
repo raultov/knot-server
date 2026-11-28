@@ -33,23 +33,34 @@ fn take_repo_entry(state: &Arc<crate::models::AppState>, repo_id: &str) -> Optio
     }
 }
 
-/// Transition the repo from `Queued` to its in-progress status. Returns `true`
-/// when the claim succeeded and the job should proceed.
-fn claim_queued_job(state: &Arc<crate::models::AppState>, repo_id: &str, job: &IndexJob) -> bool {
-    let new_status = match job {
-        IndexJob::Clone { .. } => crate::models::RepoStatus::Cloning,
-        IndexJob::Pull { .. } => crate::models::RepoStatus::Pulling,
-    };
+/// Transition the repo from `Queued` to its in-progress status. Returns the
+/// job to run — `job`, or the `Clone` requested since it was queued — or
+/// `None` when the job is stale and must be dropped.
+fn claim_queued_job(
+    state: &Arc<crate::models::AppState>,
+    repo_id: &str,
+    job: &IndexJob,
+) -> Option<IndexJob> {
     let mut registry = match state.registry.lock() {
         Ok(guard) => guard,
         Err(e) => {
             tracing::error!("Registry lock poisoned during status claim: {}", e);
-            return false;
+            return None;
         }
     };
-    match registry.transition_status(repo_id, &[crate::models::RepoStatus::Queued], new_status) {
-        Ok(true) => true,
-        Ok(false) => {
+    match registry.claim_job(repo_id, job.kind()) {
+        Ok(Some(kind)) => {
+            if kind != job.kind() {
+                tracing::info!(
+                    "Running {:?} job {:?} for '{}' instead: it was requested while queued",
+                    kind,
+                    job,
+                    repo_id
+                );
+            }
+            Some(kind.into_job(repo_id.to_string()))
+        }
+        Ok(None) => {
             let found = registry
                 .get(repo_id)
                 .map_or_else(|| "removed".to_string(), |e| e.status.to_string());
@@ -59,11 +70,11 @@ fn claim_queued_job(state: &Arc<crate::models::AppState>, repo_id: &str, job: &I
                 repo_id,
                 found
             );
-            false
+            None
         }
         Err(e) => {
             tracing::error!("Failed to claim job for '{}': {e}", repo_id);
-            false
+            None
         }
     }
 }
@@ -80,9 +91,9 @@ pub async fn worker_loop(
             continue;
         };
 
-        if !claim_queued_job(&state, &repo_id, &job) {
+        let Some(job) = claim_queued_job(&state, &repo_id, &job) else {
             continue;
-        }
+        };
 
         // Root span for the whole job. Jobs are consumed off a mpsc queue, so
         // this is a *separate trace* from the HTTP request that enqueued the
@@ -109,7 +120,7 @@ pub async fn worker_loop(
         if let Err(e) = &result {
             job_span.record("otel.status_code", "ERROR");
             tracing::error!("Indexing failed for {}: {e:#}", repo.id);
-            handle_job_failure(&state, &repo).await;
+            handle_job_failure(&state, &repo, format!("{e:#}")).await;
         }
         let kind = match &job {
             IndexJob::Clone { .. } => crate::metrics::JobKind::Clone,
@@ -119,12 +130,18 @@ pub async fn worker_loop(
     }
 }
 
-/// Handle a failed indexing job: always mark the repo `Error` and drop its
-/// progress snapshot + in-memory tracker; additionally wipe databases and the
-/// local directory when the repo never indexed successfully (see
-/// [`should_wipe_on_failure`]). Called from [`worker_loop`] after
-/// `process_repository` has returned (i.e. the file lock is already released).
-pub(crate) async fn handle_job_failure(state: &Arc<crate::models::AppState>, repo: &RepoEntry) {
+/// Handle a failed indexing job: always mark the repo `Error` with `error` as
+/// its `last_error` and drop its progress snapshot + in-memory tracker;
+/// additionally wipe databases and the local directory when the repo never
+/// indexed successfully (see [`should_wipe_on_failure`]). A job requested
+/// while the failed one ran is then enqueued. Called from [`worker_loop`]
+/// after `process_repository` has returned (i.e. the file lock is already
+/// released).
+pub(crate) async fn handle_job_failure(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+    error: String,
+) {
     let current = {
         let mut registry = match state.registry.lock() {
             Ok(guard) => guard,
@@ -133,7 +150,7 @@ pub(crate) async fn handle_job_failure(state: &Arc<crate::models::AppState>, rep
                 return;
             }
         };
-        let _ = registry.update_status(&repo.id, crate::models::RepoStatus::Error);
+        let _ = registry.fail_job(&repo.id, error);
         registry.get(&repo.id).cloned()
     };
 
@@ -162,6 +179,15 @@ pub(crate) async fn handle_job_failure(state: &Arc<crate::models::AppState>, rep
         },
     )
     .await;
+
+    let pending = state
+        .registry
+        .lock()
+        .ok()
+        .and_then(|mut registry| registry.requeue_pending(&repo.id).ok().flatten());
+    if let Some(kind) = pending {
+        crate::jobs::enqueue_followup(state, &repo.id, kind);
+    }
 }
 
 /// Attempt to acquire the file lock for a repository. If the lock is held by
@@ -170,6 +196,7 @@ pub(crate) async fn handle_job_failure(state: &Arc<crate::models::AppState>, rep
 async fn acquire_lock_or_requeue(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
+    job: &IndexJob,
     lock_path: &Path,
 ) -> Option<FileLock> {
     match acquire_file_lock_with_retry(lock_path).await {
@@ -180,14 +207,7 @@ async fn acquire_lock_or_requeue(
         Err(_) => {
             tracing::info!("Worker: '{}' locked by another node, skipping", repo.id);
             if let Ok(mut registry) = state.registry.lock() {
-                let _ = registry.transition_status(
-                    &repo.id,
-                    &[
-                        crate::models::RepoStatus::Cloning,
-                        crate::models::RepoStatus::Pulling,
-                    ],
-                    crate::models::RepoStatus::Queued,
-                );
+                let _ = registry.revert_claim(&repo.id, job.kind());
             }
             tracing::warn!(
                 "Lock for repo '{}' is held by another node; status claim was reverted to Queued",
@@ -306,7 +326,17 @@ fn mark_indexing(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyh
         .registry
         .lock()
         .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?;
-    registry.update_status(&repo.id, crate::models::RepoStatus::Indexing)?;
+    let claimed = [
+        crate::models::RepoStatus::Cloning,
+        crate::models::RepoStatus::Pulling,
+    ];
+    if !registry.transition_status(&repo.id, &claimed, crate::models::RepoStatus::Indexing)? {
+        tracing::warn!(
+            "Worker: '{}' left {:?} before indexing started; indexing anyway",
+            repo.id,
+            claimed
+        );
+    }
     tracing::info!("Worker: status=indexing for '{}'", repo.id);
     Ok(())
 }
@@ -420,15 +450,25 @@ async fn run_pipeline_with_progress(
     Ok(())
 }
 
+/// Record the successful job, and enqueue the job requested while it ran.
 fn mark_indexed(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyhow::Result<()> {
-    let mut registry = state
+    let pending = state
         .registry
         .lock()
-        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?;
-    registry.update_status(&repo.id, crate::models::RepoStatus::Indexed)?;
-    registry.update_last_indexed(&repo.id)?;
+        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?
+        .complete_job(&repo.id)?;
     crate::metrics::set_last_success(&repo.id);
-    tracing::info!("Worker: status=indexed for '{}'", repo.id);
+    match pending {
+        Some(kind) => {
+            tracing::info!(
+                "Worker: indexed '{}'; a {:?} was requested meanwhile, status=queued",
+                repo.id,
+                kind
+            );
+            crate::jobs::enqueue_followup(state, &repo.id, kind);
+        }
+        None => tracing::info!("Worker: status=indexed for '{}'", repo.id),
+    }
     Ok(())
 }
 
@@ -439,7 +479,7 @@ async fn process_repository(
 ) -> anyhow::Result<()> {
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
-    let Some(_lock) = acquire_lock_or_requeue(state, repo, &lock_path).await else {
+    let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
         return Ok(());
     };
 
@@ -698,7 +738,7 @@ mod tests {
             repo_id: "repo-a".into(),
         };
         let claimed = claim_queued_job(&state, "repo-a", &job);
-        assert!(claimed);
+        assert!(matches!(claimed, Some(IndexJob::Pull { .. })));
 
         let status = state
             .registry
@@ -725,7 +765,7 @@ mod tests {
             repo_id: "repo-b".into(),
         };
         let claimed = claim_queued_job(&state, "repo-b", &job);
-        assert!(!claimed);
+        assert!(claimed.is_none());
 
         let status = state
             .registry
@@ -764,6 +804,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         };
 
         state
@@ -887,6 +929,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -934,6 +978,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Error,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -980,6 +1026,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Indexing,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -1008,7 +1056,7 @@ mod tests {
             Arc::new(knot::pipeline::progress::ProgressTracker::new()),
         );
 
-        handle_job_failure(&state, &repo).await;
+        handle_job_failure(&state, &repo, "test failure".into()).await;
 
         {
             let mut registry = state.registry.lock().unwrap();
@@ -1051,7 +1099,7 @@ mod tests {
         let broken_url = "https://invalid.example/bare.git";
         let mk_req = |url: &str| RegisterRepoRequest {
             url: url.into(),
-            auth_type: AuthType::Ssh,
+            auth_type: None,
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -1070,7 +1118,7 @@ mod tests {
         let repo = state.registry.lock().unwrap().get(&id).unwrap().clone();
         let res = process_repository(&repo, &state, &job).await;
         assert!(res.is_err(), "clone of a broken URL must fail");
-        handle_job_failure(&state, &repo).await;
+        handle_job_failure(&state, &repo, "test failure".into()).await;
 
         assert_eq!(
             state.registry.lock().unwrap().get(&id).unwrap().status,
@@ -1121,6 +1169,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: RepoStatus::Indexing,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -1132,7 +1182,7 @@ mod tests {
         std::fs::create_dir_all(&repo.local_path).unwrap();
         std::fs::write(Path::new(&repo.local_path).join("keep"), b"x").unwrap();
 
-        handle_job_failure(&state, &repo).await;
+        handle_job_failure(&state, &repo, "test failure".into()).await;
 
         {
             let mut registry = state.registry.lock().unwrap();
@@ -1195,7 +1245,7 @@ mod tests {
             State(state.clone()),
             Json(RegisterRepoRequest {
                 url: url.into(),
-                auth_type: AuthType::Ssh,
+                auth_type: Some(AuthType::Https),
                 branch: "main".into(),
                 webhook_secret: None,
             }),
@@ -1207,7 +1257,7 @@ mod tests {
         let repo = registry_entry(&state, "keep");
         let err = process_repository(&repo, &state, &job).await.unwrap_err();
         assert!(format!("{err:#}").contains("unreachable"), "{err:#}");
-        handle_job_failure(&state, &repo).await;
+        handle_job_failure(&state, &repo, "test failure".into()).await;
 
         let entry = registry_entry(&state, "keep");
         assert_eq!(entry.status, RepoStatus::Error);
@@ -1232,7 +1282,7 @@ mod tests {
         };
         let err = process_repository(&repo, &state, &job).await.unwrap_err();
         assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
-        handle_job_failure(&state, &repo).await;
+        handle_job_failure(&state, &repo, "test failure".into()).await;
 
         assert!(registry_entry(&state, "gone").last_indexed.is_some());
         assert!(marker.exists(), "the local checkout must not be wiped");
@@ -1265,12 +1315,146 @@ mod tests {
         );
 
         if result.is_err() {
-            handle_job_failure(&state, &repo).await;
+            handle_job_failure(&state, &repo, "test failure".into()).await;
             assert!(
                 !Path::new(&repo.local_path).exists(),
                 "a failure after the wipe must remove the partial clone"
             );
         }
+    }
+
+    fn seed_running_repo(state: &Arc<crate::models::AppState>, id: &str) -> RepoEntry {
+        let repo = make_test_repo(
+            id,
+            Path::new(&crate::models::repo_local_path(&state.workspace_dir, id)),
+            RepoStatus::Indexing,
+        );
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        repo
+    }
+
+    async fn post_sync(state: &Arc<crate::models::AppState>, id: &str) {
+        use axum::extract::{Path as AxumPath, State};
+        let resp =
+            crate::handlers::sync_repo_handler(State(state.clone()), AxumPath(id.to_string()))
+                .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    }
+
+    /// Issue #17: syncs requested during a running job keep the in-progress
+    /// status and collapse into exactly one extra Pull once the job ends.
+    #[tokio::test]
+    async fn test_syncs_during_running_job_run_once_after_it() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let repo = seed_running_repo(&state, "busy");
+
+        post_sync(&state, "busy").await;
+        post_sync(&state, "busy").await;
+        assert!(job_rx.try_recv().is_err(), "nothing enqueued while running");
+        let entry = registry_entry(&state, "busy");
+        assert_eq!(entry.status, RepoStatus::Indexing);
+        assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
+
+        mark_indexed(&state, &repo).unwrap();
+        let job = job_rx.try_recv().expect("one Pull after the job");
+        assert!(matches!(job, IndexJob::Pull { .. }));
+        assert!(job_rx.try_recv().is_err(), "exactly one extra job");
+        assert_eq!(registry_entry(&state, "busy").status, RepoStatus::Queued);
+
+        let claimed = claim_queued_job(&state, "busy", &job);
+        assert!(matches!(claimed, Some(IndexJob::Pull { .. })));
+        let entry = registry_entry(&state, "busy");
+        assert_eq!(entry.status, RepoStatus::Pulling);
+        assert_eq!(entry.pending_job, None);
+    }
+
+    /// Issue #17: a re-registration during a running job ends with the new
+    /// Clone executed rather than dropped as stale.
+    #[tokio::test]
+    async fn test_reregister_during_running_job_runs_clone_after_it() {
+        use crate::models::RegisterRepoRequest;
+        use axum::Json;
+        use axum::extract::State;
+
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let repo = seed_running_repo(&state, "moved");
+
+        let resp = crate::handlers::repo::register_repo_handler(
+            State(state.clone()),
+            Json(RegisterRepoRequest {
+                url: "https://invalid.example/new/moved.git".into(),
+                auth_type: None,
+                branch: "main".into(),
+                webhook_secret: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+        assert!(job_rx.try_recv().is_err(), "nothing enqueued while running");
+        let entry = registry_entry(&state, "moved");
+        assert_eq!(entry.status, RepoStatus::Indexing);
+        assert_eq!(entry.url, "https://invalid.example/new/moved.git");
+
+        mark_indexed(&state, &repo).unwrap();
+        let job = job_rx.try_recv().expect("the Clone after the job");
+        assert!(matches!(job, IndexJob::Clone { .. }));
+        assert!(matches!(
+            claim_queued_job(&state, "moved", &job),
+            Some(IndexJob::Clone { .. })
+        ));
+    }
+
+    /// A sync requested during a job that then fails still runs, and the
+    /// failure reason is kept on the repository.
+    #[tokio::test]
+    async fn test_sync_during_failing_job_runs_after_it() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let mut repo = seed_running_repo(&state, "flaky");
+        repo.last_indexed = Some("2026-07-06T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+
+        post_sync(&state, "flaky").await;
+        handle_job_failure(&state, &repo, "git fetch failed".into()).await;
+
+        assert!(matches!(job_rx.try_recv(), Ok(IndexJob::Pull { .. })));
+        let entry = registry_entry(&state, "flaky");
+        assert_eq!(entry.status, RepoStatus::Queued);
+        assert_eq!(entry.last_error.as_deref(), Some("git fetch failed"));
+    }
+
+    #[tokio::test]
+    async fn test_job_failure_records_last_error() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let repo = seed_running_repo(&state, "broken");
+
+        handle_job_failure(&state, &repo, "source unreachable".into()).await;
+
+        assert!(job_rx.try_recv().is_err());
+        let entry = registry_entry(&state, "broken");
+        assert_eq!(entry.status, RepoStatus::Error);
+        assert_eq!(entry.last_error.as_deref(), Some("source unreachable"));
     }
 
     #[tokio::test]

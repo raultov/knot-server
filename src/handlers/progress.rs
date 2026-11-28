@@ -70,20 +70,34 @@ pub async fn progress_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let (status, repo_exists) = {
+    let repo = {
         let mut registry = state.registry.lock().unwrap();
-        match registry.get(&id) {
-            Some(entry) => (entry.status.clone(), true),
-            None => (RepoStatus::Indexed, false),
-        }
+        registry.get(&id).cloned()
     };
-
-    if !repo_exists {
+    let Some(repo) = repo else {
         return error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{}' not found", id),
         );
+    };
+    let response = repo_progress(&state, &repo);
+    (StatusCode::OK, Json(response)).into_response()
+}
+
+/// The progress of `repo`: the live tracker, else the persisted snapshot,
+/// else idle. A repository in `error` reports its `last_error` when the
+/// progress itself carries no error (the failed job's snapshot is removed).
+fn repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> ProgressResponse {
+    let mut response = raw_repo_progress(state, repo);
+    if response.error.is_none() && repo.status == RepoStatus::Error {
+        response.error = repo.last_error.clone();
     }
+    response
+}
+
+fn raw_repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> ProgressResponse {
+    let id = repo.id.clone();
+    let status = repo.status.clone();
 
     let snapshot = {
         let map = state.progress_trackers.lock().unwrap();
@@ -91,14 +105,13 @@ pub async fn progress_handler(
     };
 
     if snapshot.is_some() {
-        let response = build_progress_response(&id, status, snapshot);
-        return (StatusCode::OK, Json(response)).into_response();
+        return build_progress_response(&id, status, snapshot);
     }
 
     if let Some(persisted) =
         crate::progress_store::read_snapshot(&std::path::PathBuf::from(&state.workspace_dir), &id)
     {
-        let response = ProgressResponse {
+        return ProgressResponse {
             repo_id: id,
             status: persisted.status,
             stage: persisted.stage,
@@ -109,11 +122,9 @@ pub async fn progress_handler(
             batches_ingested: persisted.batches_ingested,
             error: persisted.error,
         };
-        return (StatusCode::OK, Json(response)).into_response();
     }
 
-    let response = build_progress_response(&id, status, None);
-    (StatusCode::OK, Json(response)).into_response()
+    build_progress_response(&id, status, None)
 }
 
 #[utoipa::path(
@@ -131,41 +142,10 @@ pub async fn batch_progress_handler(State(state): State<Arc<AppState>>) -> Respo
         registry.list().to_vec()
     };
 
-    let workspace = std::path::PathBuf::from(&state.workspace_dir);
-    let mut results: Vec<ProgressResponse> = Vec::new();
-
-    for repo in &repos {
-        let snapshot = {
-            let map = state.progress_trackers.lock().unwrap();
-            map.get(&repo.id).map(|tracker| tracker.snapshot())
-        };
-
-        if let Some(snap) = snapshot {
-            results.push(build_progress_response(
-                &repo.id,
-                repo.status.clone(),
-                Some(snap),
-            ));
-            continue;
-        }
-
-        if let Some(persisted) = crate::progress_store::read_snapshot(&workspace, &repo.id) {
-            results.push(ProgressResponse {
-                repo_id: repo.id.clone(),
-                status: persisted.status,
-                stage: persisted.stage,
-                total_files: persisted.total_files,
-                parsed_files: persisted.parsed_files,
-                percent_complete: persisted.percent_complete,
-                entities_ingested: persisted.entities_ingested,
-                batches_ingested: persisted.batches_ingested,
-                error: persisted.error,
-            });
-            continue;
-        }
-
-        results.push(build_progress_response(&repo.id, repo.status.clone(), None));
-    }
+    let results: Vec<ProgressResponse> = repos
+        .iter()
+        .map(|repo| repo_progress(&state, repo))
+        .collect();
 
     #[derive(Serialize)]
     struct BatchProgressResponse {
@@ -323,6 +303,8 @@ mod tests {
                 webhook_secret: None,
                 last_indexed: None,
                 status: RepoStatus::Indexed,
+                last_error: None,
+                pending_job: None,
             };
             state
                 .registry

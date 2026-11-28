@@ -193,6 +193,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: crate::models::RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         }
     }
 

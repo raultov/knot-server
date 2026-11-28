@@ -15,65 +15,62 @@ use crate::models::AppState;
         ("id" = String, Path, description = "Repository ID"),
     ),
     responses(
-        (status = 202, description = "Sync job enqueued", body = serde_json::Value),
+        (status = 202, description = "Sync job enqueued, already queued, or deferred until the running job ends", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
-    description = "Manually trigger a sync (incremental pull + re-index) for a repository. If the local checkout is missing (e.g. the repo is in `error` with no directory), the worker automatically falls back to a fresh clone instead of failing.",
+    description = "Manually trigger a sync (incremental pull + re-index) for a repository. If the local checkout is missing (e.g. the repo is in `error` with no directory), the worker automatically falls back to a fresh clone instead of failing. A sync requested while a job is running is not lost: the status keeps showing the running job, `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one).",
 )]
 pub async fn sync_repo_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let previous_status = {
-        let mut registry = state.registry.lock().unwrap();
-        match registry.get(&id) {
-            Some(entry) => {
-                let prev = entry.status.clone();
-                let _ = registry.update_status(&id, crate::models::RepoStatus::Queued);
-                prev
-            }
-            None => {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    format!("Repository '{}' not found", id),
-                );
-            }
-        }
+    let outcome = crate::jobs::request_job(&state, &id, crate::models::JobKind::Pull);
+    let message = match job_outcome_message(&outcome, &id, "Sync job") {
+        Ok(message) => message,
+        Err(e) => return e.into_response(),
     };
-
-    let job = crate::models::IndexJob::Pull {
-        repo_id: id.clone(),
-    };
-    match state.job_tx.try_send(job) {
-        Ok(()) => {}
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            let mut registry = state.registry.lock().unwrap();
-            let _ = registry.update_status(&id, previous_status);
-            return error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Server is at maximum capacity: indexing queue is full",
-            );
-        }
-        Err(e) => {
-            tracing::error!("Failed to enqueue Pull job for {}: {e}", id);
-            let mut registry = state.registry.lock().unwrap();
-            let _ = registry.update_status(&id, previous_status);
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to enqueue sync job",
-            );
-        }
-    }
-
-    tracing::info!("Enqueued sync job for '{}'", id);
-
+    tracing::info!("Sync requested for '{}': {}", id, message);
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
-            "message": "Sync job enqueued",
+            "message": message,
             "repo_id": id
         })),
     )
         .into_response()
+}
+
+/// The 202 message for a job request (`what` names the job, e.g. "Sync
+/// job"), or the error response to send instead.
+pub(crate) fn job_outcome_message(
+    outcome: &crate::jobs::JobOutcome,
+    repo_id: &str,
+    what: &str,
+) -> Result<String, HandlerError> {
+    use crate::jobs::JobOutcome;
+    match outcome {
+        JobOutcome::Enqueued => Ok(format!("{what} enqueued")),
+        JobOutcome::AlreadyQueued => Ok(format!(
+            "{what} not enqueued: a job is already queued for this repository"
+        )),
+        JobOutcome::Deferred { status } => Ok(format!(
+            "{what} deferred: the repository is {status}; it will run once the current job ends"
+        )),
+        JobOutcome::NotFound => Err(HandlerError::from(error_response(
+            StatusCode::NOT_FOUND,
+            format!("Repository '{repo_id}' not found"),
+        ))),
+        JobOutcome::QueueFull => Err(HandlerError::from(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Server is at maximum capacity: indexing queue is full",
+        ))),
+        JobOutcome::Failed(e) => {
+            tracing::error!("Failed to enqueue {what} for '{repo_id}': {e}");
+            Err(HandlerError::from(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to enqueue {}", what.to_lowercase()),
+            )))
+        }
+    }
 }

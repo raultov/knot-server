@@ -52,8 +52,10 @@ Returns a list of `RepoEntry` objects:
 curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/my-app" | jq
 ```
 
-Returns detailed information about the repo, including its local workspace path
-and exact error message if `status == "error"`.
+Returns detailed information about the repo, including its local workspace path,
+`last_error` (why the last job failed, while `status == "error"`) and
+`resync_pending` (a sync will run once the current job ends). The webhook secret
+is never returned; `has_webhook_secret` says whether one is set.
 
 ## 3. Register a New Repository
 
@@ -61,9 +63,8 @@ and exact error message if `status == "error"`.
 curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "https://github.com/user/my-app.git",
-    "branch": "main",
-    "auth_type": "ssh"
+    "url": "git@github.com:user/my-app.git",
+    "branch": "main"
   }' | jq
 ```
 
@@ -74,9 +75,13 @@ scratch).
 ### Parameters
 - `url` (required): Git URL or **local absolute path** (e.g. `/home/user/code`).
   Local paths are mirrored without git, picking up uncommitted changes.
-- `name` (optional): Display name. Derived from URL if omitted.
 - `branch` (optional, default "main"): Branch to clone.
-- `auth_type` (optional, default `"ssh"`): accepts only `"ssh"` or `"https"` (plain strings — no nested object).
+- `auth_type` (optional): `"ssh"` or `"https"` (plain strings — no nested object).
+  Inferred from the URL when omitted. A value that contradicts the URL
+  (`"ssh"` with `https://`, `"https"` with `git@host:path`) is rejected with 400.
+  Private repositories need an SSH URL.
+
+The repository id is derived from the URL (`my-app` here); there is no `name` field.
 - `webhook_secret` (optional): Secret for the webhook endpoint.
 
 ## 4. Trigger Manual Sync
@@ -86,7 +91,8 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/my-app/sy
 ```
 
 Queues a `git fetch` (or local mirror update) + incremental re-index. Returns
-HTTP 202 Accepted.
+HTTP 202 Accepted. If a job is already running, the sync runs once it ends (the
+status keeps showing the running job and `resync_pending` is `true`).
 
 ## 5. Delete a Repository
 
@@ -101,7 +107,8 @@ background job to wipe its data from Qdrant and Neo4j.
 
 `POST /api/webhook/{id}`
 
-Used by GitHub, GitLab, and Bitbucket to trigger syncs on `push` events.
+Used by GitHub, GitLab, and Bitbucket to trigger syncs on a `push` to the
+tracked branch; other events (e.g. GitHub's `ping`) answer 200 and sync nothing.
 Requires the `webhook_secret` to be set during registration. You generally
 don't call this directly, but you can configure the Git provider to hit this URL.
 

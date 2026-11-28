@@ -44,7 +44,34 @@ impl std::fmt::Display for RepoStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+impl RepoStatus {
+    /// A job is running for the repository (between its claim and its end).
+    pub fn is_in_progress(&self) -> bool {
+        matches!(self, Self::Cloning | Self::Pulling | Self::Indexing)
+    }
+}
+
+/// The kind of job requested for a repository. Ordered so that `Clone`
+/// supersedes `Pull` when several requests are coalesced into one job.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Pull,
+    Clone,
+}
+
+impl JobKind {
+    pub fn into_job(self, repo_id: String) -> IndexJob {
+        match self {
+            Self::Pull => IndexJob::Pull { repo_id },
+            Self::Clone => IndexJob::Clone { repo_id },
+        }
+    }
+}
+
+/// A repository as persisted in the registry file. It carries the webhook
+/// secret, so it is never returned by the API: see [`RepoView`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoEntry {
     pub id: String,
     pub url: String,
@@ -53,12 +80,57 @@ pub struct RepoEntry {
     #[serde(default = "default_branch")]
     pub branch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(write_only)]
     pub webhook_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_indexed: Option<String>,
     #[serde(default = "default_status")]
     pub status: RepoStatus,
+    /// Error of the last failed job, cleared by the next successful one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// A job requested while the repository was queued or a job was running.
+    /// The worker runs it once, after the current job (several requests
+    /// collapse into one, a `Clone` superseding a `Pull`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_job: Option<JobKind>,
+}
+
+/// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RepoView {
+    pub id: String,
+    pub url: String,
+    pub auth_type: AuthType,
+    pub local_path: String,
+    pub branch: String,
+    /// Whether a webhook secret is configured. The secret itself is never
+    /// returned.
+    pub has_webhook_secret: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_indexed: Option<String>,
+    pub status: RepoStatus,
+    /// Why the last job failed, until a later job succeeds.
+    pub last_error: Option<String>,
+    /// A sync was requested while the repository was queued or a job was
+    /// running; it runs once the current job ends.
+    pub resync_pending: bool,
+}
+
+impl From<&RepoEntry> for RepoView {
+    fn from(entry: &RepoEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            url: entry.url.clone(),
+            auth_type: entry.auth_type.clone(),
+            local_path: entry.local_path.clone(),
+            branch: entry.branch.clone(),
+            has_webhook_secret: entry.webhook_secret.is_some(),
+            last_indexed: entry.last_indexed.clone(),
+            status: entry.status.clone(),
+            last_error: entry.last_error.clone(),
+            resync_pending: entry.pending_job.is_some(),
+        }
+    }
 }
 
 fn default_branch() -> String {
@@ -86,6 +158,13 @@ impl IndexJob {
             Self::Clone { repo_id } | Self::Pull { repo_id } => repo_id,
         }
     }
+
+    pub fn kind(&self) -> JobKind {
+        match self {
+            Self::Clone { .. } => JobKind::Clone,
+            Self::Pull { .. } => JobKind::Pull,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -93,9 +172,11 @@ pub struct RegisterRepoRequest {
     /// Git repository URL (HTTPS, SSH, or local absolute path)
     #[schema(example = "https://github.com/raultov/knot.git")]
     pub url: String,
-    /// Authentication method
-    #[serde(default = "default_auth_type")]
-    pub auth_type: AuthType,
+    /// Authentication method. Inferred from the URL when omitted; must match
+    /// the URL scheme when given (`ssh` for `git@host:path` / `ssh://`,
+    /// `https` for `https://` / `http://`). Ignored for local paths.
+    #[serde(default)]
+    pub auth_type: Option<AuthType>,
     /// Branch to clone
     #[schema(example = "master")]
     #[serde(default = "default_branch")]
@@ -105,8 +186,72 @@ pub struct RegisterRepoRequest {
     pub webhook_secret: Option<String>,
 }
 
-fn default_auth_type() -> AuthType {
-    AuthType::Ssh
+/// How git reaches a repository URL. git picks the transport (and so the
+/// credentials it needs) from the URL, not from `auth_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlTransport {
+    /// `ssh://...` or scp-like `[user@]host:path`.
+    Ssh,
+    /// `https://...`.
+    Https,
+    /// `http://...`.
+    Http,
+    /// A local path or `file://` URL.
+    Local,
+    /// Any other scheme (e.g. `git://`).
+    Other,
+}
+
+impl UrlTransport {
+    pub fn of(url: &str) -> Self {
+        if crate::local_sync::local_source_path(url).is_some() {
+            return Self::Local;
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            Self::Https
+        } else if lower.starts_with("http://") {
+            Self::Http
+        } else if lower.starts_with("ssh://")
+            || lower.starts_with("git+ssh://")
+            || lower.starts_with("ssh+git://")
+            || !lower.contains("://")
+        {
+            Self::Ssh
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl RegisterRepoRequest {
+    /// The `auth_type` to store: the explicit one when it matches the URL,
+    /// otherwise the one the URL implies. Returns the 400 message for an
+    /// explicit `auth_type` that contradicts the URL.
+    pub fn resolve_auth_type(&self) -> Result<AuthType, String> {
+        let transport = UrlTransport::of(&self.url);
+        match (&self.auth_type, transport) {
+            (Some(AuthType::Ssh), UrlTransport::Https | UrlTransport::Http) => Err(format!(
+                "auth_type 'ssh' requires an SSH URL (git@host:owner/repo.git or ssh://...), \
+                 got an {} URL; use auth_type 'https' or an SSH URL",
+                if transport == UrlTransport::Https {
+                    "https://"
+                } else {
+                    "http://"
+                }
+            )),
+            (Some(AuthType::Https), UrlTransport::Ssh) => Err(
+                "auth_type 'https' requires an https:// or http:// URL, got an SSH URL \
+                 (git@host:path or ssh://...); use auth_type 'ssh' or an https:// URL"
+                    .to_string(),
+            ),
+            (Some(auth), _) => Ok(auth.clone()),
+            (None, UrlTransport::Https | UrlTransport::Http) => Ok(AuthType::Https),
+            // SSH URLs, and the previous default for local paths and other
+            // schemes, where `auth_type` plays no part.
+            (None, _) => Ok(AuthType::Ssh),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -117,7 +262,7 @@ pub struct RegisterRepoResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RepoListResponse {
-    pub repositories: Vec<RepoEntry>,
+    pub repositories: Vec<RepoView>,
 }
 
 impl RegisterRepoRequest {
@@ -184,7 +329,7 @@ mod tests {
     fn test_repo_id_generation_github_ssh() {
         let req = RegisterRepoRequest {
             url: "git@github.com:company/backend.git".into(),
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -195,7 +340,7 @@ mod tests {
     fn test_repo_id_generation_https() {
         let req = RegisterRepoRequest {
             url: "https://github.com/company/my-service.git".into(),
-            auth_type: AuthType::Https,
+            auth_type: Some(AuthType::Https),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -206,7 +351,7 @@ mod tests {
     fn test_repo_id_generation_no_git_suffix() {
         let req = RegisterRepoRequest {
             url: "git@github.com:org/library".into(),
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -256,14 +401,140 @@ mod tests {
 
     #[test]
     fn test_register_repo_defaults() {
-        let req = RegisterRepoRequest {
-            url: "git@github.com:org/repo.git".into(),
-            auth_type: AuthType::Ssh,
-            branch: "main".into(),
-            webhook_secret: None,
-        };
-        assert_eq!(req.auth_type, AuthType::Ssh);
+        let req: RegisterRepoRequest =
+            serde_json::from_str(r#"{"url": "git@github.com:org/repo.git"}"#).unwrap();
+        assert_eq!(req.auth_type, None);
         assert_eq!(req.branch, "main");
         assert_eq!(req.webhook_secret, None);
+    }
+
+    fn resolve(url: &str, auth_type: Option<AuthType>) -> Result<AuthType, String> {
+        RegisterRepoRequest {
+            url: url.into(),
+            auth_type,
+            branch: "main".into(),
+            webhook_secret: None,
+        }
+        .resolve_auth_type()
+    }
+
+    #[test]
+    fn test_url_transport_classification() {
+        assert_eq!(
+            UrlTransport::of("https://github.com/o/r.git"),
+            UrlTransport::Https
+        );
+        assert_eq!(UrlTransport::of("HTTP://host/o/r.git"), UrlTransport::Http);
+        assert_eq!(
+            UrlTransport::of("git@github.com:o/r.git"),
+            UrlTransport::Ssh
+        );
+        assert_eq!(
+            UrlTransport::of("ssh://git@host:22/o/r.git"),
+            UrlTransport::Ssh
+        );
+        assert_eq!(UrlTransport::of("/srv/repos/r"), UrlTransport::Local);
+        assert_eq!(UrlTransport::of("file:///srv/repos/r"), UrlTransport::Local);
+        assert_eq!(UrlTransport::of("C:\\repos\\r"), UrlTransport::Local);
+        assert_eq!(UrlTransport::of("git://host/o/r.git"), UrlTransport::Other);
+    }
+
+    /// Issue #14: each URL form × each `auth_type` × omitted.
+    #[test]
+    fn test_resolve_auth_type_matrix() {
+        use AuthType::{Https, Ssh};
+        let ok = |url: &str, given: Option<AuthType>, want: AuthType| {
+            assert_eq!(
+                resolve(url, given.clone()),
+                Ok(want),
+                "{url} with {given:?}"
+            );
+        };
+        let rejected = |url: &str, given: AuthType| {
+            assert!(
+                resolve(url, Some(given.clone())).is_err(),
+                "{url} with {given:?}"
+            );
+        };
+
+        let https = "https://github.com/o/r.git";
+        ok(https, None, Https);
+        ok(https, Some(Https), Https);
+        rejected(https, Ssh);
+
+        let http = "http://git.internal/o/r.git";
+        ok(http, None, Https);
+        ok(http, Some(Https), Https);
+        rejected(http, Ssh);
+
+        for ssh in ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git"] {
+            ok(ssh, None, Ssh);
+            ok(ssh, Some(Ssh), Ssh);
+            rejected(ssh, Https);
+        }
+
+        for local in ["/srv/repos/r", "file:///srv/repos/r"] {
+            ok(local, None, Ssh);
+            ok(local, Some(Ssh), Ssh);
+            ok(local, Some(Https), Https);
+        }
+    }
+
+    #[test]
+    fn test_resolve_auth_type_messages_name_the_mismatch() {
+        let err = resolve("https://github.com/o/r.git", Some(AuthType::Ssh)).unwrap_err();
+        assert!(err.starts_with(
+            "auth_type 'ssh' requires an SSH URL (git@host:owner/repo.git or ssh://...), got an https:// URL"
+        ), "{err}");
+        let err = resolve("git@github.com:o/r.git", Some(AuthType::Https)).unwrap_err();
+        assert!(err.contains("got an SSH URL"), "{err}");
+    }
+
+    #[test]
+    fn test_repo_view_hides_webhook_secret() {
+        let entry = RepoEntry {
+            id: "r".into(),
+            url: "git@github.com:o/r.git".into(),
+            auth_type: AuthType::Ssh,
+            local_path: "/tmp/r".into(),
+            branch: "main".into(),
+            webhook_secret: Some("s3cret".into()),
+            last_indexed: None,
+            status: RepoStatus::Error,
+            last_error: Some("boom".into()),
+            pending_job: Some(JobKind::Pull),
+        };
+        let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
+        assert!(json.get("webhook_secret").is_none());
+        assert!(!json.to_string().contains("s3cret"));
+        assert_eq!(json["has_webhook_secret"], true);
+        assert_eq!(json["last_error"], "boom");
+        assert_eq!(json["resync_pending"], true);
+    }
+
+    #[test]
+    fn test_registry_entry_still_persists_webhook_secret() {
+        let json = r#"{"id":"r","url":"u","auth_type":"ssh","local_path":"/tmp/r","webhook_secret":"s3cret"}"#;
+        let entry: RepoEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(entry.webhook_secret.as_deref(), Some("s3cret"));
+        assert_eq!(entry.last_error, None);
+        assert_eq!(entry.pending_job, None);
+        let back = serde_json::to_string(&entry).unwrap();
+        assert!(
+            back.contains("s3cret"),
+            "the registry file must keep the secret"
+        );
+    }
+
+    #[test]
+    fn test_job_kind_clone_supersedes_pull() {
+        assert_eq!(JobKind::Pull.max(JobKind::Clone), JobKind::Clone);
+        assert_eq!(
+            IndexJob::Pull {
+                repo_id: "r".into()
+            }
+            .kind(),
+            JobKind::Pull
+        );
     }
 }

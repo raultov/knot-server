@@ -5,8 +5,11 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use crate::handlers::models::*;
-use crate::models::AppState;
-use crate::models::{RegisterRepoRequest, RegisterRepoResponse, RepoEntry, RepoListResponse};
+use crate::models::{AppState, AuthType};
+use crate::models::{
+    RegisterRepoRequest, RegisterRepoResponse, RepoEntry, RepoListResponse, RepoView,
+};
+use crate::registry::JobRequest;
 
 #[utoipa::path(
     get,
@@ -15,13 +18,12 @@ use crate::models::{RegisterRepoRequest, RegisterRepoResponse, RepoEntry, RepoLi
     responses(
         (status = 200, description = "List of all registered repositories", body = RepoListResponse),
     ),
-    description = "List all registered Git repositories with their current status and metadata.",
+    description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured.",
 )]
 pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response {
     let mut registry = state.registry.lock().unwrap();
-    let repos = registry.list().to_vec();
     let response = RepoListResponse {
-        repositories: repos,
+        repositories: registry.list().iter().map(RepoView::from).collect(),
     };
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -34,10 +36,10 @@ pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response 
         ("id" = String, Path, description = "Repository ID"),
     ),
     responses(
-        (status = 200, description = "Repository details", body = RepoEntry),
+        (status = 200, description = "Repository details", body = RepoView),
         (status = 404, description = "Repository not found", body = ErrorResponse),
     ),
-    description = "Get detailed information about a single registered repository.",
+    description = "Get detailed information about a single registered repository: its status, `last_error` (why the last job failed, until a job succeeds) and `resync_pending`. The webhook secret is never returned.",
 )]
 pub async fn get_repo_handler(
     State(state): State<Arc<AppState>>,
@@ -45,7 +47,7 @@ pub async fn get_repo_handler(
 ) -> Response {
     let mut registry = state.registry.lock().unwrap();
     match registry.get(&id) {
-        Some(entry) => (StatusCode::OK, Json(entry.clone())).into_response(),
+        Some(entry) => (StatusCode::OK, Json(RepoView::from(entry))).into_response(),
         None => error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{}' not found", id),
@@ -60,10 +62,10 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, or a local path that does not exist", body = ErrorResponse),
+        (status = 400, description = "Empty URL, a local path that does not exist, or an `auth_type` that contradicts the URL scheme", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
-    description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. The response message indicates whether the call was a fresh registration or a re-registration."
+    description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. The response message indicates whether the call was a fresh registration or a re-registration."
 )]
 #[tracing::instrument(
     name = "register_repo",
@@ -74,38 +76,41 @@ pub async fn register_repo_handler(
     State(state): State<Arc<AppState>>,
     Json(body): Json<RegisterRepoRequest>,
 ) -> Response {
-    let id = match validate_register_request(&body) {
-        Ok(id) => id,
+    let (id, auth_type) = match validate_register_request(&body) {
+        Ok(v) => v,
         Err(e) => return e.into_response(),
     };
 
     let local_path = crate::models::repo_local_path(&state.workspace_dir, &id);
 
     let mut registry = state.registry.lock().unwrap();
-    // A re-registration keeps `last_indexed`: the index survives until the
-    // worker wipes it, and a job that fails before the wipe must not treat
-    // the repository as never indexed (which would delete that index).
-    let last_indexed = registry.get(&id).and_then(|e| e.last_indexed.clone());
-
+    // `register` keeps `last_indexed` and the status of a queued or running
+    // job, and requests a Clone job. The worker is the sole owner of
+    // destructive cleanup: when it runs the Clone it wipes the databases and
+    // the local directory *under the file lock*, then clones from scratch
+    // (see `worker::decide_job_plan`). The handler deliberately does NOT
+    // touch `local_path` here — doing so in a background task raced with the
+    // worker and left previously-healthy repos corrupted (Bug A).
     let entry = RepoEntry {
         id: id.clone(),
         url: body.url.clone(),
-        auth_type: body.auth_type.clone(),
+        auth_type: auth_type.clone(),
         local_path,
         branch: body.branch.clone(),
         webhook_secret: body.webhook_secret.clone(),
-        last_indexed,
-        status: crate::models::RepoStatus::Queued,
+        last_indexed: None,
+        status: crate::models::RepoStatus::Pending,
+        last_error: None,
+        pending_job: None,
     };
 
-    match registry.add_or_replace(entry) {
-        Ok(was_replaced) => {
-            // Enqueue a Clone job. The worker is the sole owner of destructive
-            // cleanup: when it picks up this job it wipes the databases and the
-            // local directory *under the file lock*, then clones from scratch
-            // (see `worker::decide_job_plan`). The handler deliberately does NOT
-            // touch `local_path` here — doing so in a background task raced with
-            // the worker and left previously-healthy repos corrupted (Bug A).
+    let registration = match registry.register(entry) {
+        Ok(registration) => registration,
+        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    match &registration.request {
+        JobRequest::Enqueue { .. } => {
             let job = crate::models::IndexJob::Clone {
                 repo_id: id.clone(),
             };
@@ -123,49 +128,56 @@ pub async fn register_repo_handler(
                     let _ = registry.update_status(&id, crate::models::RepoStatus::Pending);
                 }
             }
-
-            if was_replaced {
-                tracing::info!(
-                    "Re-registered repository '{}' (url: {}, auth: {:?})",
-                    id,
-                    body.url,
-                    body.auth_type
-                );
-            } else {
-                tracing::info!(
-                    "Registered repository '{}' (url: {}, auth: {:?})",
-                    id,
-                    body.url,
-                    body.auth_type
-                );
-            }
-
-            let response = RegisterRepoResponse {
+        }
+        JobRequest::Deferred { status } => {
+            tracing::info!(
+                "Repository '{}' is {}: its Clone job will run once the current job ends",
                 id,
-                message: if was_replaced {
-                    "Repository re-registered successfully".into()
-                } else {
-                    "Repository registered successfully".into()
-                },
-            };
-            (StatusCode::ACCEPTED, Json(response)).into_response()
+                status
+            );
         }
-        Err(e) => {
-            let msg = e.to_string();
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
-        }
+        JobRequest::AlreadyQueued => {}
     }
+
+    let was_replaced = registration.replaced;
+    tracing::info!(
+        "{} repository '{}' (url: {}, auth: {:?})",
+        if was_replaced {
+            "Re-registered"
+        } else {
+            "Registered"
+        },
+        id,
+        body.url,
+        auth_type
+    );
+
+    let response = RegisterRepoResponse {
+        id,
+        message: if was_replaced {
+            "Repository re-registered successfully".into()
+        } else {
+            "Repository registered successfully".into()
+        },
+    };
+    (StatusCode::ACCEPTED, Json(response)).into_response()
 }
 
-/// Validate a registration request and return the derived repository id, or
-/// the 400 response to send.
-fn validate_register_request(body: &RegisterRepoRequest) -> Result<String, HandlerError> {
+/// Validate a registration request and return the derived repository id and
+/// the `auth_type` to store, or the 400 response to send.
+fn validate_register_request(
+    body: &RegisterRepoRequest,
+) -> Result<(String, AuthType), HandlerError> {
     if body.url.trim().is_empty() {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
             "Repository URL cannot be empty",
         )));
     }
+
+    let auth_type = body
+        .resolve_auth_type()
+        .map_err(|msg| HandlerError::from(error_response(StatusCode::BAD_REQUEST, msg)))?;
 
     // Reject a missing local source up front: re-registering it would enqueue
     // a job that can only fail.
@@ -186,7 +198,7 @@ fn validate_register_request(body: &RegisterRepoRequest) -> Result<String, Handl
             "Generated repository ID is empty (invalid URL format)",
         )));
     }
-    Ok(id)
+    Ok((id, auth_type))
 }
 
 #[utoipa::path(
@@ -284,7 +296,7 @@ mod tests {
         let url = "git@github.com:org/reg-test.git";
         let id = RegisterRepoRequest {
             url: url.into(),
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         }
@@ -306,6 +318,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: crate::models::RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -316,7 +330,7 @@ mod tests {
 
         let body = RegisterRepoRequest {
             url: url.into(),
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -349,6 +363,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: crate::models::RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         }
     }
 
@@ -371,7 +387,7 @@ mod tests {
 
         let body = RegisterRepoRequest {
             url: missing_url,
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -408,7 +424,7 @@ mod tests {
 
         let body = RegisterRepoRequest {
             url: url.into(),
-            auth_type: AuthType::Ssh,
+            auth_type: Some(AuthType::Ssh),
             branch: "main".into(),
             webhook_secret: None,
         };
@@ -418,6 +434,130 @@ mod tests {
         let entry = state.registry.lock().unwrap().get("kept").unwrap().clone();
         assert_eq!(entry.status, crate::models::RepoStatus::Queued);
         assert_eq!(entry.last_indexed.as_deref(), Some("2026-07-06T00:00:00Z"));
+    }
+
+    async fn json_body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn request(url: &str, auth_type: Option<AuthType>) -> RegisterRepoRequest {
+        RegisterRepoRequest {
+            url: url.into(),
+            auth_type,
+            branch: "main".into(),
+            webhook_secret: None,
+        }
+    }
+
+    /// Issue #13: the secret is accepted on registration and never returned.
+    #[tokio::test]
+    async fn test_get_and_list_never_return_webhook_secret() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+
+        let mut body = request("git@github.com:org/secretive.git", None);
+        body.webhook_secret = Some("s3cret".into());
+        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .get("secretive")
+                .unwrap()
+                .webhook_secret
+                .as_deref(),
+            Some("s3cret"),
+            "the registry keeps the secret for webhook validation"
+        );
+
+        let one =
+            json_body(get_repo_handler(State(state.clone()), Path("secretive".into())).await).await;
+        let all = json_body(list_repos_handler(State(state.clone())).await).await;
+        for json in [&one, &all["repositories"][0]] {
+            assert!(json.get("webhook_secret").is_none(), "{json}");
+            assert_eq!(json["has_webhook_secret"], true);
+        }
+        assert!(!one.to_string().contains("s3cret"));
+        assert!(!all.to_string().contains("s3cret"));
+    }
+
+    /// Issue #14: an `auth_type` that contradicts the URL is rejected before
+    /// anything is stored or enqueued.
+    #[tokio::test]
+    async fn test_register_rejects_auth_type_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
+
+        for (url, auth) in [
+            ("https://github.com/org/private.git", AuthType::Ssh),
+            ("git@github.com:org/private.git", AuthType::Https),
+        ] {
+            let response =
+                register_repo_handler(State(state.clone()), Json(request(url, Some(auth)))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let json = json_body(response).await;
+            assert!(
+                json["error"].as_str().unwrap().contains("auth_type"),
+                "{json}"
+            );
+        }
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().get("private").is_none());
+    }
+
+    /// Issue #14: an omitted `auth_type` is inferred from the URL.
+    #[tokio::test]
+    async fn test_register_infers_auth_type_from_url() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+
+        for (url, id, want) in [
+            ("https://github.com/org/web.git", "web", AuthType::Https),
+            ("git@github.com:org/key.git", "key", AuthType::Ssh),
+        ] {
+            let response =
+                register_repo_handler(State(state.clone()), Json(request(url, None))).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let stored = state.registry.lock().unwrap().get(id).unwrap().clone();
+            assert_eq!(stored.auth_type, want, "{url}");
+        }
+    }
+
+    /// Issue #14: a failed job's reason is visible through the API, not
+    /// only in the server logs.
+    #[tokio::test]
+    async fn test_failed_job_error_is_exposed_by_repo_endpoints() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+        let local_path = crate::models::repo_local_path(&state.workspace_dir, "private");
+        let mut entry = indexed_entry("private", "https://github.com/org/private.git", &local_path);
+        entry.status = crate::models::RepoStatus::Cloning;
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(entry.clone())
+            .unwrap();
+
+        let reason = "source https://github.com/org/private.git is unreachable \
+                      (git ls-remote exit code Some(128)): fatal: could not read Username";
+        crate::worker::handle_job_failure(&state, &entry, reason.into()).await;
+
+        let one =
+            json_body(get_repo_handler(State(state.clone()), Path("private".into())).await).await;
+        let all = json_body(list_repos_handler(State(state.clone())).await).await;
+        let progress =
+            json_body(crate::handlers::batch_progress_handler(State(state.clone())).await).await;
+        assert_eq!(one["status"], "error");
+        assert_eq!(one["last_error"], reason);
+        assert_eq!(all["repositories"][0]["last_error"], reason);
+        assert_eq!(progress["repos"][0]["status"], "error");
+        assert_eq!(progress["repos"][0]["error"], reason);
     }
 
     #[tokio::test]
@@ -437,6 +577,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: crate::models::RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry
@@ -479,6 +621,8 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: crate::models::RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         };
         state
             .registry

@@ -923,7 +923,7 @@
             "repos"
           ]
         },
-        "description": "Body fields: url (required), auth_type (ssh | https, default ssh), branch (default main), webhook_secret (optional). The repository id is derived from the URL (here: HikariCP). Re-registering the same id re-clones from scratch once the source is known to be reachable."
+        "description": "Body fields: url (required), auth_type (ssh | https; inferred from the URL when omitted, 400 when it contradicts the URL), branch (default main), webhook_secret (optional). The repository id is derived from the URL (here: HikariCP). Re-registering the same id re-clones from scratch once the source is known to be reachable."
       },
       "response": []
     },
@@ -1008,7 +1008,7 @@
             }
           }
         },
-        "description": "Enqueues an incremental Pull job (202). Returns 401 when the repo has no webhook_secret or the header does not match it."
+        "description": "Enqueues an incremental Pull job (202) on a push to the tracked branch; any other signed event (e.g. ping, or a GitLab X-Gitlab-Event other than Push Hook / Tag Push Hook) returns 200 and enqueues nothing. Returns 401 when the repo has no webhook_secret or the header does not match it."
       },
       "response": []
     },

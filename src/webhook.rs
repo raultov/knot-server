@@ -49,6 +49,91 @@ pub fn validate_bitbucket_signature(header: &str, body: &[u8], secret: &str) -> 
     validate_prefixed_hmac_sha256(header, body, secret, "sha256=")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    GitHub,
+    GitLab,
+    Bitbucket,
+}
+
+impl Provider {
+    /// The header naming the event type of a delivery.
+    pub fn event_header(self) -> &'static str {
+        match self {
+            Self::GitHub => "X-GitHub-Event",
+            Self::GitLab => "X-Gitlab-Event",
+            Self::Bitbucket => "X-Event-Key",
+        }
+    }
+}
+
+/// What to do with a delivery whose signature is valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookAction {
+    Sync,
+    /// Nothing to sync; the message says why.
+    Ignore(String),
+}
+
+/// Sync only for a push to the tracked ref (`refs/heads/<branch>`, or
+/// `refs/tags/<branch>` when the tracked ref is a tag). A delivery without
+/// an event header syncs, as before event filtering existed, and so does a
+/// push whose payload cannot be read, so a push is never lost.
+pub fn decide_webhook_action(
+    provider: Provider,
+    event: Option<&str>,
+    body: &[u8],
+    branch: &str,
+) -> WebhookAction {
+    let Some(event) = event else {
+        return WebhookAction::Sync;
+    };
+    let is_push = match provider {
+        Provider::GitHub => event == "push",
+        Provider::GitLab => event == "Push Hook" || event == "Tag Push Hook",
+        Provider::Bitbucket => event == "repo:push",
+    };
+    if !is_push {
+        return WebhookAction::Ignore(format!("event '{event}' ignored"));
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return WebhookAction::Sync;
+    };
+    match provider {
+        Provider::GitHub | Provider::GitLab => match payload.get("ref").and_then(|r| r.as_str()) {
+            Some(r)
+                if r == format!("refs/heads/{branch}") || r == format!("refs/tags/{branch}") =>
+            {
+                WebhookAction::Sync
+            }
+            Some(r) => WebhookAction::Ignore(format!(
+                "push to '{r}' ignored: the repository tracks '{branch}'"
+            )),
+            None => WebhookAction::Sync,
+        },
+        Provider::Bitbucket => bitbucket_push_action(&payload, branch),
+    }
+}
+
+/// A Bitbucket push lists one change per updated ref in `push.changes[]`;
+/// `new` is null for a deleted ref.
+fn bitbucket_push_action(payload: &serde_json::Value, branch: &str) -> WebhookAction {
+    let Some(changes) = payload.pointer("/push/changes").and_then(|c| c.as_array()) else {
+        return WebhookAction::Sync;
+    };
+    let names: Vec<&str> = changes
+        .iter()
+        .filter_map(|c| c.pointer("/new/name").and_then(|n| n.as_str()))
+        .collect();
+    if names.contains(&branch) {
+        return WebhookAction::Sync;
+    }
+    WebhookAction::Ignore(format!(
+        "push to '{}' ignored: the repository tracks '{branch}'",
+        names.join("', '")
+    ))
+}
+
 #[cfg(test)]
 pub fn compute_hmac_sha256(secret: &str, body: &[u8]) -> Vec<u8> {
     let mut mac =
@@ -126,6 +211,124 @@ mod tests {
         let body = b"bitbucket-payload";
         let header = "sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         assert!(!validate_bitbucket_signature(header, body, secret));
+    }
+
+    fn decide(provider: Provider, event: Option<&str>, body: serde_json::Value) -> WebhookAction {
+        decide_webhook_action(provider, event, body.to_string().as_bytes(), "main")
+    }
+
+    #[test]
+    fn test_github_push_to_tracked_branch_syncs() {
+        let body = serde_json::json!({"ref": "refs/heads/main"});
+        assert_eq!(
+            decide(Provider::GitHub, Some("push"), body),
+            WebhookAction::Sync
+        );
+    }
+
+    #[test]
+    fn test_github_push_to_tracked_tag_syncs() {
+        let body = serde_json::json!({"ref": "refs/tags/main"});
+        assert_eq!(
+            decide(Provider::GitHub, Some("push"), body),
+            WebhookAction::Sync
+        );
+    }
+
+    #[test]
+    fn test_github_push_to_other_branch_is_ignored() {
+        let body = serde_json::json!({"ref": "refs/heads/dev"});
+        let action = decide(Provider::GitHub, Some("push"), body);
+        assert_eq!(
+            action,
+            WebhookAction::Ignore(
+                "push to 'refs/heads/dev' ignored: the repository tracks 'main'".into()
+            )
+        );
+    }
+
+    #[test]
+    fn test_github_ping_and_other_events_are_ignored() {
+        let body = serde_json::json!({"zen": "Keep it logically awesome."});
+        assert_eq!(
+            decide(Provider::GitHub, Some("ping"), body.clone()),
+            WebhookAction::Ignore("event 'ping' ignored".into())
+        );
+        assert_eq!(
+            decide(Provider::GitHub, Some("issues"), body),
+            WebhookAction::Ignore("event 'issues' ignored".into())
+        );
+    }
+
+    #[test]
+    fn test_missing_event_header_syncs() {
+        let body = serde_json::json!({"ref": "refs/heads/dev"});
+        for provider in [Provider::GitHub, Provider::GitLab, Provider::Bitbucket] {
+            assert_eq!(decide(provider, None, body.clone()), WebhookAction::Sync);
+        }
+    }
+
+    #[test]
+    fn test_unreadable_push_payload_syncs() {
+        let action = decide_webhook_action(Provider::GitHub, Some("push"), b"payload=%7B", "main");
+        assert_eq!(action, WebhookAction::Sync);
+    }
+
+    #[test]
+    fn test_gitlab_push_hook_filters_on_ref() {
+        let main = serde_json::json!({"ref": "refs/heads/main"});
+        let dev = serde_json::json!({"ref": "refs/heads/dev"});
+        let tag = serde_json::json!({"ref": "refs/tags/main"});
+        assert_eq!(
+            decide(Provider::GitLab, Some("Push Hook"), main),
+            WebhookAction::Sync
+        );
+        assert_eq!(
+            decide(Provider::GitLab, Some("Tag Push Hook"), tag),
+            WebhookAction::Sync
+        );
+        assert!(matches!(
+            decide(Provider::GitLab, Some("Push Hook"), dev),
+            WebhookAction::Ignore(_)
+        ));
+    }
+
+    #[test]
+    fn test_gitlab_non_push_events_are_ignored() {
+        let body = serde_json::json!({"object_kind": "merge_request"});
+        assert_eq!(
+            decide(Provider::GitLab, Some("Merge Request Hook"), body),
+            WebhookAction::Ignore("event 'Merge Request Hook' ignored".into())
+        );
+    }
+
+    #[test]
+    fn test_bitbucket_push_filters_on_changes() {
+        let main = serde_json::json!({"push": {"changes": [
+            {"new": {"name": "dev", "type": "branch"}},
+            {"new": {"name": "main", "type": "branch"}}
+        ]}});
+        let dev = serde_json::json!({"push": {"changes": [
+            {"new": {"name": "dev", "type": "branch"}},
+            {"new": null}
+        ]}});
+        assert_eq!(
+            decide(Provider::Bitbucket, Some("repo:push"), main),
+            WebhookAction::Sync
+        );
+        assert_eq!(
+            decide(Provider::Bitbucket, Some("repo:push"), dev),
+            WebhookAction::Ignore("push to 'dev' ignored: the repository tracks 'main'".into())
+        );
+    }
+
+    #[test]
+    fn test_bitbucket_non_push_events_are_ignored() {
+        let body = serde_json::json!({"pullrequest": {}});
+        assert_eq!(
+            decide(Provider::Bitbucket, Some("pullrequest:created"), body),
+            WebhookAction::Ignore("event 'pullrequest:created' ignored".into())
+        );
     }
 
     #[test]

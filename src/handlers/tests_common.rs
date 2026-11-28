@@ -75,6 +75,8 @@ pub(crate) fn make_test_repo(
         webhook_secret: None,
         last_indexed: None,
         status,
+        last_error: None,
+        pending_job: None,
     }
 }
 
@@ -878,6 +880,8 @@ mod tests {
                     webhook_secret: None,
                     last_indexed: None,
                     status: crate::models::RepoStatus::Indexed,
+                    last_error: None,
+                    pending_job: None,
                 })
                 .unwrap();
         }
@@ -926,6 +930,8 @@ mod tests {
                 webhook_secret: None,
                 last_indexed: None,
                 status: crate::models::RepoStatus::Indexed,
+                last_error: None,
+                pending_job: None,
             })
             .unwrap();
     }

@@ -83,23 +83,24 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 **knot-server** provides a comprehensive REST API to manage the lifecycle of your codebases.
 
 ### 📦 Repository Management
-- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, name, and optional authentication. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration.
+- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, an optional branch, authentication method and webhook secret. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration. A re-registration while a job is running for the repository does not interrupt it: the new clone runs once that job ends.
   ```json
   {
     "url": "https://github.com/raultov/knot.git",
-    "name": "knot-core",
     "branch": "master",
-    "webhook_secret": "your-secret-token",
-    "auth": { "type": "none" }
+    "webhook_secret": "your-secret-token"
   }
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path) |
-  | `name` | No | Display name (auto-derived from URL if omitted) |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here). |
   | `branch` | No | Branch to clone (defaults to `"main"`) |
-  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** |
-  | `auth` | No | Authentication method: `{"type": "ssh"}`, `{"type": "https", "token": "..."}`, or `{"type": "none"}` (default: `{"type": "ssh"}`) |
+  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. |
+  | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
+
+  > A private repository needs an SSH URL (`git@github.com:owner/repo.git`) and the SSH key
+  > mounted into the server (see [SSH credentials for private repositories](#ssh-credentials-for-private-repositories)):
+  > an `https://` URL fails with `could not read Username`, since the server has no HTTPS credentials.
 
   > **Local filesystem paths in `url`:** When `url` is an absolute path to a directory
   > on the local filesystem (e.g. `/home/raul/workspace/my-app`), the server bypasses
@@ -124,15 +125,18 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
    > sync). The `.knot/` indexer-state directory and `.knot.lock` are never
    > copied from the source — the mirror's own incremental state is always
    > preserved.
-- **`GET /api/repos`**: List all registered repositories, along with their current status (`pending`, `cloning`, `pulling`, `indexing`, `indexed`, `error`) and last indexed timestamp.
-- **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository.
+- **`GET /api/repos`**: List all registered repositories, along with their current status (`pending`, `queued`, `cloning`, `pulling`, `indexing`, `indexed`, `error`) and last indexed timestamp.
+- **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository. Both endpoints return, for each repository:
+  - `has_webhook_secret`: whether a webhook secret is configured (the secret itself is never returned);
+  - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
+  - `resync_pending`: a sync was requested while a job was running, and runs once it ends.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its local workspace. (No request body required).
 
 ### 🔄 Indexing & Webhooks
-- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required).
+- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it.
 - **`GET /api/repos/:id/progress`**: Get live indexing progress (`percent_complete`, `stage`, parsed files, ingested entities). Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
-- **`GET /api/progress`**: Batch progress for every registered repository in a single call. Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. Ideal for refreshing a UI dropdown with one HTTP request.
-- **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on push events. The request body should be the standard JSON webhook payload sent by the Git provider.
+- **`GET /api/progress`**: Batch progress for every registered repository in a single call. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. Ideal for refreshing a UI dropdown with one HTTP request.
+- **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🔍 Code Intelligence Search
 - **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
@@ -1334,32 +1338,31 @@ curl -X POST http://localhost:3000/api/repos \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://github.com/raultov/knot.git",
-    "name": "knot-core",
     "branch": "master",
     "webhook_secret": "my-webhook-secret"
   }'
 ```
-*The server will instantly clone the repository and queue it for indexing.*
+*The server will instantly clone the repository and queue it for indexing. Its id, `knot`, is derived from the URL.*
 
 **3. Check indexing status**
 ```bash
-curl http://localhost:3000/api/repos/knot-core
+curl http://localhost:3000/api/repos/knot
 ```
 *Wait until `"status": "indexed"`.*
 
 **4. Perform a semantic search**
 ```bash
-curl "http://localhost:3000/api/repos/knot-core/search?q=webhook+validation"
+curl "http://localhost:3000/api/repos/knot/search?q=webhook+validation"
 ```
 
 **5. Trigger manual re-index (Sync)**
 ```bash
-curl -X POST http://localhost:3000/api/repos/knot-core/sync
+curl -X POST http://localhost:3000/api/repos/knot/sync
 ```
 
 **6. Setup Git Webhooks**
 In your GitHub/GitLab repository settings, add a webhook pointing to:
-`http://your-server.com/api/webhook/knot-core`
+`http://your-server.com/api/webhook/knot`
 
 Set the **secret/token** to the same value as `webhook_secret` you used when registering
 the repository. Whenever a push occurs, `knot-server` will validate the signature and
@@ -1371,27 +1374,39 @@ because the rest of the API is unauthenticated. Pushes that never arrive are
 still picked up by the scheduler, which re-indexes any repository older than
 `KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default).
 
-Every correctly signed request enqueues a sync: the event type and the branch in
-the payload are not inspected, so a GitHub `ping` or a push to another branch
-also triggers an (incremental) update.
+After the signature is validated, only a push to the tracked ref
+(`refs/heads/<branch>`, or `refs/tags/<branch>` when the tracked ref is a tag)
+enqueues a sync:
 
-Jobs for the same repository are not deduplicated, and a full queue answers
+| Provider | Event header | Sync when |
+|----------|--------------|-----------|
+| GitHub | `X-GitHub-Event` | `push`, and the payload `ref` is the tracked ref |
+| GitLab | `X-Gitlab-Event` | `Push Hook` or `Tag Push Hook`, and the payload `ref` is the tracked ref |
+| Bitbucket | `X-Event-Key` | `repo:push`, and an entry in `push.changes[]` has `new.name` equal to the branch |
+
+Any other event (including GitHub's `ping`) answers `200` and enqueues nothing.
+A delivery without the event header still triggers a sync, as before, and so
+does a push whose payload is not JSON (configure the webhook with the
+`application/json` content type).
+
+A push that arrives while the repository is being indexed is not lost: it is
+recorded and one extra sync runs when the current job ends. A push while a sync
+is already queued is covered by that sync. A full queue answers
 `429 Too Many Requests`, which GitHub reports as a failed delivery and does not
-retry. With the default `KNOT_SERVER_QUEUE_CAPACITY` of `16`, registering ten
-repositories and creating their webhooks at once was enough to reject five
-`ping` events. If you serve many repositories, raise it (the queue lives in
-memory, so `128` costs next to nothing).
+retry. If you serve many repositories, raise `KNOT_SERVER_QUEUE_CAPACITY`
+(the queue lives in memory, so `128` costs next to nothing).
 
 To test a webhook without pushing, sign a payload the way GitHub does:
 
 ```bash
 BODY='{"ref":"refs/heads/master"}'
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')
-curl -X POST http://localhost:3000/api/webhook/knot-core \
+curl -X POST http://localhost:3000/api/webhook/knot \
   -H "Content-Type: application/json" \
   -H "X-Hub-Signature-256: sha256=$SIG" \
+  -H "X-GitHub-Event: push" \
   -d "$BODY"
-# 202: sync enqueued · 401: wrong secret or missing signature header
+# 202: sync enqueued · 200: not a push to the tracked branch · 401: wrong secret or missing signature header
 ```
 
 **7. Browse the interactive API documentation**

@@ -41,7 +41,7 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
 
 The server detects a local path and mirrors the working tree. Expect HTTP 202.
 
-`auth_type` is optional and only accepts `"ssh"` (default) or `"https"`; it is irrelevant for local paths, so omit it.
+`auth_type` is optional and only accepts `"ssh"` or `"https"`; it is irrelevant for local paths, so omit it.
 
 ## Step 4: Wait for indexing to complete
 

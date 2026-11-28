@@ -3,6 +3,7 @@ mod config;
 mod fs_utils;
 mod git;
 mod handlers;
+mod jobs;
 mod local_sync;
 mod locking;
 mod metrics;

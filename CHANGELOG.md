@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`GET /api/repos` and `GET /api/repos/{id}` no longer return webhook secrets** ([#13](https://github.com/raultov/knot-server/issues/13)). They returned each repository's `webhook_secret` in plain text, so anyone who could reach the unauthenticated API could forge signed webhook deliveries. Both endpoints now return a `RepoView` with `has_webhook_secret: true|false` instead; the registry file still stores the secret for webhook validation. If the API was reachable by untrusted clients, rotate your webhook secrets.
+
+### Fixed
+- **A sync requested while a repository is being indexed is no longer dropped** ([#17](https://github.com/raultov/knot-server/issues/17)). A webhook or `POST /api/repos/{id}/sync` during a running job set the status to `queued`; when the job ended it set `indexed`, and the worker then dropped the queued `Pull` as stale. The request is now recorded on the repository and one extra job runs when the current one ends (several requests collapse into one, a re-registration's `Clone` superseding a `Pull`), including after a failed job. The status keeps showing the running job (`cloning` / `pulling` / `indexing`), and the repository endpoints expose `resync_pending: true` meanwhile. A re-registration during a running job no longer loses its `Clone` either.
+- **The scheduler's max-age sync runs again.** `KNOT_SERVER_MAX_INDEX_AGE_SECS` enqueued a `Pull` without moving the repository to `queued`, so the worker dropped it as stale and overdue repositories were never re-indexed.
+- **Webhooks only sync on a push to the tracked branch** ([#16](https://github.com/raultov/knot-server/issues/16)). Every validly signed delivery enqueued a sync, including GitHub's `ping`, other subscribed events and pushes to other branches. Now GitHub syncs on `X-GitHub-Event: push`, GitLab on `Push Hook` / `Tag Push Hook`, and Bitbucket on `repo:push`, when the pushed ref is the tracked branch (or a tag of that name). Other events answer `200` with e.g. `{"message": "event 'ping' ignored"}` and enqueue nothing. A delivery without the event header still syncs, as before.
+- **`auth_type` is validated against the URL and inferred when omitted** ([#14](https://github.com/raultov/knot-server/issues/14)). git picks the transport from the URL, so `"auth_type": "ssh"` with an `https://` URL (or `"https"` with `git@host:path` / `ssh://`) is now rejected with `400` and a message naming the mismatch. When omitted, `auth_type` is `https` for `https://` / `http://` URLs instead of always `ssh`. Local paths and `file://` are not checked. The README's registration example used non-existent `name` and `auth` fields; it now documents `auth_type`. Unknown fields are still ignored, so existing clients keep working.
+
+### Added
+- **Why a repository is in `error` is visible through the API** ([#14](https://github.com/raultov/knot-server/issues/14)). The failed job's error (e.g. the `git ls-remote` output for an unreachable source) is stored as `last_error` and returned by `GET /api/repos` and `GET /api/repos/{id}`, and as `error` by `GET /api/progress` and `GET /api/repos/{id}/progress` while the repository is in `error`. It is cleared by the next successful job.
+
 ## [0.10.3] - 2026-11-15
 
 ### Changed

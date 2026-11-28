@@ -3,7 +3,41 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::locking::acquire_file_lock;
-use crate::models::{RegistryData, RepoEntry, RepoStatus};
+use crate::models::{JobKind, RegistryData, RepoEntry, RepoStatus};
+
+/// What a job request did to a repository (see [`Registry::request_job`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobRequest {
+    /// The repository is now `Queued`: the caller must enqueue the job, and
+    /// move it back to `previous` if it cannot.
+    Enqueue { previous: RepoStatus },
+    /// A queued job already covers the request.
+    AlreadyQueued,
+    /// Recorded as the pending job: it runs after the running job, or
+    /// upgrades the queued one.
+    Deferred { status: RepoStatus },
+}
+
+/// Result of [`Registry::register`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Registration {
+    pub replaced: bool,
+    pub request: JobRequest,
+}
+
+fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
+    if entry.status == RepoStatus::Queued && kind == JobKind::Pull {
+        return JobRequest::AlreadyQueued;
+    }
+    if entry.status == RepoStatus::Queued || entry.status.is_in_progress() {
+        entry.pending_job = Some(entry.pending_job.map_or(kind, |p| p.max(kind)));
+        return JobRequest::Deferred {
+            status: entry.status.clone(),
+        };
+    }
+    let previous = std::mem::replace(&mut entry.status, RepoStatus::Queued);
+    JobRequest::Enqueue { previous }
+}
 
 pub struct Registry {
     data: RegistryData,
@@ -107,6 +141,7 @@ impl Registry {
     /// observable in a state with two entries sharing the same id, even on
     /// a crash between the two mutations. (The on-disk `repos.json` is only
     /// written once, atomically with respect to the lock.)
+    #[cfg(test)]
     pub fn add_or_replace(&mut self, entry: RepoEntry) -> anyhow::Result<bool> {
         self.mutate(|data| {
             let replaced = data.repositories.iter().position(|r| r.id == entry.id);
@@ -175,6 +210,130 @@ impl Registry {
         })
     }
 
+    /// Record a request for a `kind` job on `id`, atomically. Returns `None`
+    /// when the repository does not exist.
+    ///
+    /// - Idle (`pending`, `indexed`, `error`): the status becomes `Queued` and
+    ///   the caller must enqueue the job ([`JobRequest::Enqueue`]).
+    /// - `Queued` with a `Pull` requested: the queued job covers it.
+    /// - `Queued` with a `Clone` requested, or a job running: the request is
+    ///   kept in `pending_job` and the status is left alone. The worker
+    ///   upgrades the queued job when it claims it, or runs the request after
+    ///   the running job ([`Registry::complete_job`]).
+    pub fn request_job(&mut self, id: &str, kind: JobKind) -> anyhow::Result<Option<JobRequest>> {
+        self.mutate(|data| {
+            let Some(entry) = data.repositories.iter_mut().find(|r| r.id == id) else {
+                return Ok(None);
+            };
+            Ok(Some(request_on_entry(entry, kind)))
+        })
+    }
+
+    /// Add `entry`, or replace the entry with the same id, as a request for a
+    /// `Clone` job (see [`Registry::request_job`]). A replacement keeps
+    /// `last_indexed`: the index survives until the worker wipes it, and a job
+    /// that fails before the wipe must not treat the repository as never
+    /// indexed. It also keeps the status of a queued or running job, which
+    /// would otherwise drop the new `Clone` as stale.
+    pub fn register(&mut self, mut entry: RepoEntry) -> anyhow::Result<Registration> {
+        self.mutate(|data| {
+            let existing = data.repositories.iter().position(|r| r.id == entry.id);
+            let request = match existing {
+                Some(idx) => {
+                    let old = data.repositories.remove(idx);
+                    entry.last_indexed = old.last_indexed;
+                    entry.status = old.status;
+                    entry.pending_job = old.pending_job;
+                    request_on_entry(&mut entry, JobKind::Clone)
+                }
+                None => {
+                    entry.status = RepoStatus::Pending;
+                    entry.pending_job = None;
+                    request_on_entry(&mut entry, JobKind::Clone)
+                }
+            };
+            data.repositories.push(entry);
+            Ok(Registration {
+                replaced: existing.is_some(),
+                request,
+            })
+        })
+    }
+
+    /// Claim a queued repository for a `kind` job: `Queued` becomes `Cloning`
+    /// or `Pulling`. Returns the job to run, upgraded to the pending one when
+    /// that supersedes it, or `None` when the repository is not `Queued`
+    /// (the job is stale).
+    pub fn claim_job(&mut self, id: &str, kind: JobKind) -> anyhow::Result<Option<JobKind>> {
+        self.mutate_entry(id, |entry| {
+            if entry.status != RepoStatus::Queued {
+                return None;
+            }
+            let effective = entry.pending_job.take().map_or(kind, |p| p.max(kind));
+            entry.status = match effective {
+                JobKind::Clone => RepoStatus::Cloning,
+                JobKind::Pull => RepoStatus::Pulling,
+            };
+            Some(effective)
+        })
+    }
+
+    /// Undo a claim whose job could not take the repository lock: back to
+    /// `Queued`, keeping the claimed job as pending so it is not lost.
+    pub fn revert_claim(&mut self, id: &str, kind: JobKind) -> anyhow::Result<bool> {
+        self.mutate_entry(id, |entry| {
+            if !matches!(entry.status, RepoStatus::Cloning | RepoStatus::Pulling) {
+                return false;
+            }
+            entry.status = RepoStatus::Queued;
+            entry.pending_job = Some(entry.pending_job.map_or(kind, |p| p.max(kind)));
+            true
+        })
+    }
+
+    /// Record a successful job. Returns the job requested while it ran, if
+    /// any: the repository is then left `Queued` for it (the caller enqueues
+    /// it), otherwise it becomes `Indexed`.
+    pub fn complete_job(&mut self, id: &str) -> anyhow::Result<Option<JobKind>> {
+        self.mutate_entry(id, |entry| {
+            entry.last_indexed = Some(crate::time_utils::chrono_now());
+            entry.last_error = None;
+            match entry.pending_job {
+                Some(kind) => {
+                    entry.status = RepoStatus::Queued;
+                    Some(kind)
+                }
+                None => {
+                    entry.status = RepoStatus::Indexed;
+                    None
+                }
+            }
+        })
+    }
+
+    /// Record a failed job: the repository becomes `Error` with `error` as
+    /// its `last_error`.
+    pub fn fail_job(&mut self, id: &str, error: String) -> anyhow::Result<()> {
+        self.mutate_entry(id, |entry| {
+            entry.status = RepoStatus::Error;
+            entry.last_error = Some(error);
+        })
+    }
+
+    /// After a failure has been cleaned up, queue the job requested while the
+    /// failed one ran, if any. Returns it so the caller can enqueue it.
+    pub fn requeue_pending(&mut self, id: &str) -> anyhow::Result<Option<JobKind>> {
+        self.mutate_entry(id, |entry| {
+            if entry.status != RepoStatus::Error {
+                return None;
+            }
+            let kind = entry.pending_job?;
+            entry.status = RepoStatus::Queued;
+            Some(kind)
+        })
+    }
+
+    #[cfg(test)]
     pub fn update_last_indexed(&mut self, id: &str) -> anyhow::Result<()> {
         self.mutate_entry(id, |entry| {
             entry.last_indexed = Some(crate::time_utils::chrono_now());
@@ -190,7 +349,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{AuthType, RepoEntry, RepoStatus};
+    use crate::models::{AuthType, JobKind, RepoEntry, RepoStatus};
     use tempfile::TempDir;
 
     fn make_entry(id: &str, url: &str, local_path: &str) -> RepoEntry {
@@ -203,7 +362,230 @@ mod tests {
             webhook_secret: None,
             last_indexed: None,
             status: RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
         }
+    }
+
+    fn registry_with(status: RepoStatus) -> (TempDir, Registry) {
+        let dir = TempDir::new().unwrap();
+        let mut registry = Registry::load_or_create(dir.path()).unwrap();
+        let mut repo = make_entry("r1", "git@github.com:org/r1.git", "/tmp/r1");
+        repo.status = status;
+        registry.add_or_replace(repo).unwrap();
+        (dir, registry)
+    }
+
+    #[test]
+    fn test_request_job_on_idle_repo_queues_it() {
+        for status in [RepoStatus::Indexed, RepoStatus::Error, RepoStatus::Pending] {
+            let (_dir, mut registry) = registry_with(status.clone());
+            let req = registry.request_job("r1", JobKind::Pull).unwrap();
+            assert_eq!(req, Some(JobRequest::Enqueue { previous: status }));
+            let entry = registry.get("r1").unwrap();
+            assert_eq!(entry.status, RepoStatus::Queued);
+            assert_eq!(entry.pending_job, None);
+        }
+    }
+
+    #[test]
+    fn test_request_job_on_missing_repo_returns_none() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        assert_eq!(registry.request_job("ghost", JobKind::Pull).unwrap(), None);
+    }
+
+    /// Issue #17: a request during a running job keeps the in-progress status
+    /// and is recorded as pending instead of being reported as `queued`.
+    #[test]
+    fn test_request_job_during_running_job_is_deferred() {
+        for status in [
+            RepoStatus::Cloning,
+            RepoStatus::Pulling,
+            RepoStatus::Indexing,
+        ] {
+            let (_dir, mut registry) = registry_with(status.clone());
+            let req = registry.request_job("r1", JobKind::Pull).unwrap();
+            assert_eq!(
+                req,
+                Some(JobRequest::Deferred {
+                    status: status.clone()
+                })
+            );
+            let entry = registry.get("r1").unwrap();
+            assert_eq!(entry.status, status);
+            assert_eq!(entry.pending_job, Some(JobKind::Pull));
+        }
+    }
+
+    #[test]
+    fn test_request_pull_on_queued_repo_is_already_queued() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Queued);
+        let req = registry.request_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(req, Some(JobRequest::AlreadyQueued));
+        assert_eq!(registry.get("r1").unwrap().pending_job, None);
+    }
+
+    #[test]
+    fn test_several_requests_collapse_into_one_pending_job() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
+        for _ in 0..3 {
+            registry.request_job("r1", JobKind::Pull).unwrap();
+        }
+        assert_eq!(registry.get("r1").unwrap().pending_job, Some(JobKind::Pull));
+        registry.request_job("r1", JobKind::Clone).unwrap();
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(
+            registry.get("r1").unwrap().pending_job,
+            Some(JobKind::Clone),
+            "a Clone supersedes a Pull and is not downgraded"
+        );
+    }
+
+    #[test]
+    fn test_complete_job_without_pending_marks_indexed() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
+        registry.fail_job("r1", "old".into()).unwrap();
+        registry.update_status("r1", RepoStatus::Indexing).unwrap();
+        assert_eq!(registry.complete_job("r1").unwrap(), None);
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Indexed);
+        assert!(entry.last_indexed.is_some());
+        assert_eq!(entry.last_error, None, "a success clears last_error");
+    }
+
+    #[test]
+    fn test_complete_job_with_pending_queues_it_until_claimed() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(registry.complete_job("r1").unwrap(), Some(JobKind::Pull));
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
+
+        assert_eq!(
+            registry.claim_job("r1", JobKind::Pull).unwrap(),
+            Some(JobKind::Pull)
+        );
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Pulling);
+        assert_eq!(entry.pending_job, None);
+    }
+
+    #[test]
+    fn test_claim_upgrades_a_queued_pull_to_a_pending_clone() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Queued);
+        registry.request_job("r1", JobKind::Clone).unwrap();
+        assert_eq!(
+            registry.claim_job("r1", JobKind::Pull).unwrap(),
+            Some(JobKind::Clone)
+        );
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Cloning);
+        // The Clone job queued alongside is now stale.
+        assert_eq!(registry.claim_job("r1", JobKind::Clone).unwrap(), None);
+    }
+
+    #[test]
+    fn test_fail_job_records_error_and_requeue_pending() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Pulling);
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry.fail_job("r1", "git fetch failed".into()).unwrap();
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Error);
+        assert_eq!(entry.last_error.as_deref(), Some("git fetch failed"));
+
+        assert_eq!(registry.requeue_pending("r1").unwrap(), Some(JobKind::Pull));
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Queued);
+        assert_eq!(
+            entry.last_error.as_deref(),
+            Some("git fetch failed"),
+            "the reason stays visible until a job succeeds"
+        );
+    }
+
+    #[test]
+    fn test_requeue_pending_without_pending_keeps_error() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Pulling);
+        registry.fail_job("r1", "boom".into()).unwrap();
+        assert_eq!(registry.requeue_pending("r1").unwrap(), None);
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Error);
+    }
+
+    #[test]
+    fn test_revert_claim_keeps_the_claimed_job_pending() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Cloning);
+        assert!(registry.revert_claim("r1", JobKind::Clone).unwrap());
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Queued);
+        assert_eq!(entry.pending_job, Some(JobKind::Clone));
+
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
+        assert!(!registry.revert_claim("r1", JobKind::Pull).unwrap());
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Indexing);
+    }
+
+    #[test]
+    fn test_register_new_entry_requests_enqueue() {
+        let dir = TempDir::new().unwrap();
+        let mut registry = Registry::load_or_create(dir.path()).unwrap();
+        let reg = registry
+            .register(make_entry("r1", "git@github.com:org/r1.git", "/tmp/r1"))
+            .unwrap();
+        assert!(!reg.replaced);
+        assert_eq!(
+            reg.request,
+            JobRequest::Enqueue {
+                previous: RepoStatus::Pending
+            }
+        );
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
+    }
+
+    #[test]
+    fn test_register_over_idle_entry_keeps_last_indexed() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Error);
+        registry.update_last_indexed("r1").unwrap();
+        let before = registry.get("r1").unwrap().last_indexed.clone();
+        let mut entry = make_entry("r1", "git@github.com:org/new.git", "/tmp/r1");
+        entry.last_error = None;
+        let reg = registry.register(entry).unwrap();
+        assert!(reg.replaced);
+        assert_eq!(
+            reg.request,
+            JobRequest::Enqueue {
+                previous: RepoStatus::Error
+            }
+        );
+        let stored = registry.get("r1").unwrap();
+        assert_eq!(stored.url, "git@github.com:org/new.git");
+        assert_eq!(stored.status, RepoStatus::Queued);
+        assert_eq!(stored.last_indexed, before);
+    }
+
+    /// Issue #17: a re-registration during a running job keeps the running
+    /// status and leaves a pending Clone, instead of a Clone job the worker
+    /// would drop as stale.
+    #[test]
+    fn test_register_during_running_job_defers_clone() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
+        let reg = registry
+            .register(make_entry("r1", "git@github.com:org/new.git", "/tmp/r1"))
+            .unwrap();
+        assert!(reg.replaced);
+        assert_eq!(
+            reg.request,
+            JobRequest::Deferred {
+                status: RepoStatus::Indexing
+            }
+        );
+        let stored = registry.get("r1").unwrap();
+        assert_eq!(stored.url, "git@github.com:org/new.git");
+        assert_eq!(stored.status, RepoStatus::Indexing);
+        assert_eq!(stored.pending_job, Some(JobKind::Clone));
+
+        assert_eq!(registry.complete_job("r1").unwrap(), Some(JobKind::Clone));
+        assert_eq!(
+            registry.claim_job("r1", JobKind::Clone).unwrap(),
+            Some(JobKind::Clone)
+        );
     }
 
     #[test]
