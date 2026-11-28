@@ -128,7 +128,7 @@ register_repo() {
     code=$(curl -s -w "%{http_code}" -o "$body" \
         -X POST "$BASE_URL/api/repos" \
         -H "Content-Type: application/json" \
-        -d "{\"url\": \"$url\", \"auth_type\": \"ssh\"}")
+        -d "{\"url\": \"$url\"}")
     if [ "$code" != "202" ]; then
         echo -e "${RED}register returned $code (expected 202)${NC}" >&2
         cat "$body" >&2
