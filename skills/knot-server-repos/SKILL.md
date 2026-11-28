@@ -1,0 +1,149 @@
+---
+name: knot-server-repos
+description: Register, re-register, sync and delete repositories in a knot-server cluster, check their indexing status and failure reason, and set up Git provider webhooks. Use when the user wants to add a repository to knot-server, re-index or remove one, find out why a repository is in `error`, or configure GitHub/GitLab/Bitbucket webhooks. Not for searching code (use the knot-server MCP tools for that).
+---
+
+# knot-server repositories
+
+Repository lifecycle over the knot-server REST API. These operations mutate the
+cluster and have **no MCP tool** (`/mcp` is read-only), so they go through `curl`.
+
+All examples use `"${KNOT_SERVER_URL:-http://localhost:3000}"`. If a call fails
+with connection refused or a timeout, ask the user for the host and port (default
+`3000`, env `KNOT_SERVER_PORT`) and export `KNOT_SERVER_URL` before retrying.
+
+## List and inspect
+
+```bash
+curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
+  | jq '.repositories[] | {id, status, branch, last_indexed, last_error, resync_pending}'
+
+curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID" | jq
+```
+
+Each repository carries:
+
+| Field | Meaning |
+|---|---|
+| `status` | `pending`, `queued`, `cloning`, `pulling`, `indexing`, `indexed` or `error` |
+| `last_indexed` | Time of the last successful index (kept across re-registrations) |
+| `last_error` | Why the last job failed, until a later job succeeds |
+| `resync_pending` | A sync was requested while a job was running; it runs when the job ends |
+| `has_webhook_secret` | Whether a webhook secret is set (the secret itself is never returned) |
+
+Only `indexed` repositories return complete results from the MCP tools.
+
+## Register (or re-register)
+
+```bash
+curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "git@github.com:owner/repo.git", "branch": "main"}' | jq
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `url` | yes | SSH URL, `https://` URL, or an absolute local path. The id is derived from the last path segment (`repo` above). There is no `name` field. |
+| `branch` | no | Default `main`. Must exist on the remote. |
+| `auth_type` | no | `ssh` or `https`. Inferred from the URL when omitted; a value that contradicts the URL returns `400`. Ignored for local paths. |
+| `webhook_secret` | no | Needed for `POST /api/webhook/{id}`. |
+
+- Expect `202`. The message says whether it was a new registration or a re-registration.
+- **Private repositories need an SSH URL** and the server's SSH key: an `https://`
+  URL fails with `could not read Username`, because the server has no HTTPS credentials.
+- **Local paths** are mirrored without git, so uncommitted changes are indexed. With
+  Docker, the path must exist inside the container (see `KNOT_LOCAL_REPOS_DIR`). A
+  path that does not exist returns `400`.
+- **Re-registering** an existing id re-clones from scratch, but only after the worker
+  has checked the source is reachable (`git ls-remote`). If it is not, the job ends in
+  `error` and the previous index is kept. A re-registration while a job is running
+  does not interrupt it; the new clone runs afterwards.
+- `429` means the indexing queue is full (`KNOT_SERVER_QUEUE_CAPACITY`): retry later.
+
+## Wait for indexing
+
+Poll every 5 seconds until the status is `indexed` or `error`:
+
+```bash
+curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID" \
+  | jq '{status, last_indexed, last_error, resync_pending}'
+curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/progress" | jq
+```
+
+`progress` shows the stage (`discovering`, `parsing`, `ingesting`, `resolving_references`, …),
+`percent_complete` and file/entity counters while the job runs.
+
+## Sync (incremental re-index)
+
+```bash
+curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/sync" | jq
+```
+
+Always `202`; read the message:
+
+- `Sync job enqueued`: it will run shortly.
+- `... already queued`: a queued job covers it.
+- `... deferred`: a job is running; the status keeps showing it, `resync_pending`
+  is `true`, and one extra sync runs when it ends (several requests collapse into one).
+
+A sync on a repository whose checkout is missing falls back to a fresh clone.
+To detect completion, compare `last_indexed` before and after: right after the
+`202` the status may still read `indexed` from the previous run.
+
+## Delete
+
+```bash
+curl -fsS -X DELETE "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID" | jq
+```
+
+Removes the registry entry, the local checkout, the progress snapshot and its
+Qdrant and Neo4j data. Irreversible: confirm with the user first.
+
+## Diagnose a repository in `error`
+
+Read `last_error` first. Common causes:
+
+| `last_error` contains | Fix |
+|---|---|
+| `could not read Username` | Private repo registered with `https://`: re-register with the SSH URL. |
+| `Permission denied (publickey)` / `Host key verification failed` | The server's SSH key or `known_hosts` is missing or not authorised for that repo. |
+| `branch 'X' not found` | Re-register with the right `branch`. |
+| `is unreachable` | Network, DNS or a wrong URL. A previously indexed repo keeps its index. |
+| `local source path ... does not exist` | The local path was moved or is not mounted in the container. |
+| an embedding model / dimension mismatch | The index was built with another model; see the `knot-server-ops` skill. |
+
+After fixing the cause, run a sync (same configuration) or re-register (new URL,
+branch or auth). For more context, read the worker logs (`knot-server-ops` skill).
+
+## Webhooks
+
+Point the provider at `POST ${KNOT_SERVER_URL}/api/webhook/REPO_ID`, with the
+`webhook_secret` given at registration and the `application/json` content type.
+Only `/api/webhook/` should be reachable from the internet; the rest of the API has
+no authentication.
+
+Only a push to the tracked branch (`refs/heads/<branch>`, or a tag with that
+name) syncs:
+
+| Provider | Event header | Syncs on |
+|---|---|---|
+| GitHub | `X-GitHub-Event` | `push` |
+| GitLab | `X-Gitlab-Event` | `Push Hook`, `Tag Push Hook` |
+| Bitbucket | `X-Event-Key` | `repo:push` (a `push.changes[].new.name` equal to the branch) |
+
+Responses: `202` sync requested (same outcomes as a manual sync), `200` event
+ignored (e.g. `ping`, another branch) with the reason in `message`, `401` wrong or
+missing signature, or no secret configured.
+
+Test without pushing (GitHub signature):
+
+```bash
+BODY='{"ref":"refs/heads/main"}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | sed 's/^.* //')
+curl -sS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/webhook/REPO_ID" \
+  -H "Content-Type: application/json" -H "X-GitHub-Event: push" \
+  -H "X-Hub-Signature-256: sha256=$SIG" -d "$BODY"
+```
+
+Pushes that never arrive are still picked up by the scheduler, which re-indexes
+repositories older than `KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default).
