@@ -1999,6 +1999,7 @@ dependencies = [
  "axum 0.8.9",
  "clap",
  "fs2",
+ "futures-util",
  "hex",
  "hmac",
  "ignore",

@@ -209,6 +209,11 @@ Caveats:
     from the selected repository to every registered repository at once. Results are grouped
     and badged by repository, and clicking a result from another repository switches the
     active repository before focusing the entity. The 3D graph itself remains single-repo.
+  - **Server Logs Panel**: A **Logs** toggle in the footer opens a resizable panel with the
+    server's own log lines (closed by default). It shows the recent lines, then new ones live,
+    and follows the newest line unless you scroll up. A **Service** dropdown narrows it to one
+    component (`All` by default). Each line shows time, level, service, `repo_id` (when the
+    event has one) and message. The panel reconnects by itself after a server restart.
 - **`GET /api/repos/:id/graph?entity=...`**: Query the entity subgraph for a given repository root entity. Returns nodes and edges in JSON format for programmatic consumption.
 
   | Parameter | Type | Default | Description |
@@ -271,6 +276,28 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 
 ### ⚙️ Cluster & Health
 - **`GET /api/health`**: Check the health of the server, including connections to Qdrant and Neo4j, and view repository statistics.
+- **`GET /api/logs?service=<name>&limit=<n>`**: Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first, as `{ "lines": [...] }`. Only the lines the `RUST_LOG` filter lets through are kept. Unknown `service` → `400`.
+- **`GET /api/logs/stream?service=<name>`**: New log lines as Server-Sent Events, one JSON line per `data` field. A client that falls too far behind skips the lines it missed. Fetch `/api/logs` after the stream opens and use `seq` to drop the lines present in both.
+
+  | Parameter | Type | Default | Description |
+  |-----------|------|---------|-------------|
+  | `service` | String | *all* | Only this service's lines (see the table below). |
+  | `limit` | usize | *whole buffer* | `/api/logs` only: keep the newest `n` matching lines. |
+
+  | Service | Tracing targets |
+  |---------|-----------------|
+  | `api` | `knot_server::handlers::*` (except webhooks and MCP) |
+  | `webhook` | `knot_server::handlers::webhooks` |
+  | `mcp` | `knot_server::handlers::mcp` |
+  | `worker` | `knot_server::worker*`, `knot_server::git`, `knot_server::locking` |
+  | `scheduler` | `knot_server::scheduler` |
+  | `pipeline` | `knot::pipeline::*` |
+  | `db` | `knot::db::*` |
+  | `other` | anything else |
+
+  Each line: `{ "seq": 42, "timestamp": "2026-11-28T10:15:30.123Z", "level": "INFO", "target": "knot_server::worker", "service": "worker", "repo_id": "my-repo", "message": "..." }` (`repo_id` comes from the event or its innermost span that records one, and is omitted when there is none; other event fields are appended to `message` as `key=value`). `seq` restarts from 1 when the server restarts.
+
+  > **Security:** logs include repository URLs, local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
 - **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held.
 - **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently.
 
@@ -1003,6 +1030,7 @@ AI (via knot-server):
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
+| `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be at least `1`. |
 
 > **Note:** When using Docker Compose, export `KNOT_SERVER_PORT` _before_ `docker compose up`
 > so the port mapping in `docker-compose.yml` also changes (defaults to `3000:3000`).
