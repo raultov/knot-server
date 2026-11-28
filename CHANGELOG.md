@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-28
+
 ### Security
 - **`GET /api/repos` and `GET /api/repos/{id}` no longer return webhook secrets** ([#13](https://github.com/raultov/knot-server/issues/13)). They returned each repository's `webhook_secret` in plain text, so anyone who could reach the unauthenticated API could forge signed webhook deliveries. Both endpoints now return a `RepoView` with `has_webhook_secret: true|false` instead; the registry file still stores the secret for webhook validation. If the API was reachable by untrusted clients, rotate your webhook secrets.
 
