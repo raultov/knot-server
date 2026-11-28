@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Server logs panel on `/graph`** ([#15](https://github.com/raultov/knot-server/issues/15)). A **Logs** toggle in the footer opens a resizable panel, closed by default, with the server's log lines: the recent ones, then new ones live. A **Service** dropdown (`All` by default) narrows it to `api`, `webhook`, `mcp`, `worker`, `scheduler`, `pipeline`, `db` or `other`, derived from each event's tracing target. It follows the newest line unless you scroll up, and reconnects after a server restart.
+- **`GET /api/logs`** (buffered lines, oldest first, with `service` and `limit`) and **`GET /api/logs/stream`** (new lines over Server-Sent Events, with `service`). A new tracing layer copies every event the `RUST_LOG` filter lets through, as plain text, into an in-memory ring buffer. Unknown `service` → `400`. These endpoints open no trace span and log nothing themselves. Like the rest of the API they have no authentication, and logs include repository URLs, local paths and git error output: do not expose them publicly.
+- **`KNOT_SERVER_LOG_BUFFER_LINES`** (default `2000`): how many recent log lines the buffer keeps.
+
 ## [0.10.3] - 2026-11-15
 
 ### Changed

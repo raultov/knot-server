@@ -5,6 +5,7 @@ mod git;
 mod handlers;
 mod local_sync;
 mod locking;
+mod log_buffer;
 mod metrics;
 mod models;
 mod progress_store;
@@ -51,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    telemetry::init_subscriber(tracer_provider.as_ref());
+    telemetry::init_subscriber(tracer_provider.as_ref(), cfg.log_buffer_lines);
 
     let metrics_handle = if cfg.metrics_enabled {
         Some(metrics::init()?)
@@ -198,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
             (name = "Indexing", description = "Trigger manual sync and re-indexing"),
             (name = "Webhooks", description = "Git provider webhook endpoints (GitHub, GitLab, Bitbucket)"),
             (name = "Health", description = "Server health and statistics"),
+            (name = "Logs", description = "Recent and live server log lines (the /graph logs panel). Logs include repository URLs, local paths and git error output: do not expose them publicly."),
             (name = "MCP", description = "Stateless MCP (Model Context Protocol) endpoint at /mcp (JSON-RPC over HTTP). Try the POST operation with a tools/list body to check connectivity, the flag, and the tool surface."),
         ),
     )]
@@ -226,7 +228,9 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(handlers::graph_expand_handler))
         .routes(routes!(handlers::repo_graph_handler))
         .routes(routes!(handlers::webhook_handler))
-        .routes(routes!(handlers::health_handler));
+        .routes(routes!(handlers::health_handler))
+        .routes(routes!(handlers::logs_handler))
+        .routes(routes!(handlers::logs_stream_handler));
 
     // MCP surface (MCP_ENDPOINT_PLAN.md): stateless JSON-RPC over HTTP at
     // /mcp, additive to the REST API. Registered on the OpenApiRouter (rather

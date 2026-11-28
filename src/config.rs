@@ -130,6 +130,16 @@ pub struct ServerConfig {
 
     #[arg(long, env = "KNOT_SERVER_TRACE_SAMPLE_RATIO", default_value_t = 1.0)]
     pub trace_sample_ratio: f64,
+
+    /// Number of recent log lines kept in memory for `GET /api/logs` and the
+    /// `/graph` logs panel.
+    #[arg(
+        long,
+        env = "KNOT_SERVER_LOG_BUFFER_LINES",
+        default_value_t = crate::log_buffer::DEFAULT_BUFFER_LINES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub log_buffer_lines: usize,
 }
 
 impl ServerConfig {
@@ -350,6 +360,25 @@ mod tests {
         assert!(cfg.tracing_enabled);
         assert_eq!(cfg.otlp_endpoint, "http://jaeger:4317");
         assert_eq!(cfg.trace_sample_ratio, 0.25);
+    }
+
+    #[test]
+    fn test_log_buffer_lines_default_and_custom() {
+        assert_eq!(parse_args(&[]).log_buffer_lines, 2000);
+        let cfg = parse_args(&["--log-buffer-lines", "50"]);
+        assert_eq!(cfg.log_buffer_lines, 50);
+    }
+
+    #[test]
+    fn test_log_buffer_lines_rejects_zero() {
+        let args = [
+            "knot-server",
+            "--neo4j-password",
+            "secret",
+            "--log-buffer-lines",
+            "0",
+        ];
+        assert!(ServerConfig::try_parse_from(args).is_err());
     }
 
     #[test]

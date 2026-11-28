@@ -86,19 +86,24 @@ pub fn init_tracer_provider(cfg: &ServerConfig) -> anyhow::Result<SdkTracerProvi
 }
 
 /// Install the global tracing subscriber as a layered registry: env-filter +
-/// fmt (unchanged log output) + an optional OpenTelemetry layer. `Option<L>`
-/// implements `Layer`, so the OTel layer composes away cleanly when tracing is
-/// disabled.
+/// fmt (unchanged log output) + the in-memory log capture behind
+/// `/api/logs` + an optional OpenTelemetry layer. `Option<L>` implements
+/// `Layer`, so the OTel layer composes away cleanly when tracing is disabled.
+/// The env-filter comes first, so it filters globally: the log capture sees
+/// exactly what the terminal output sees.
 ///
 /// Replaces the old `setup_tracing()` in `main.rs`. Must run *after*
 /// [`init_tracer_provider`] so the provider's tracer can back the OTel layer.
-pub fn init_subscriber(provider: Option<&SdkTracerProvider>) {
+pub fn init_subscriber(provider: Option<&SdkTracerProvider>, log_buffer_lines: usize) {
     let otel_layer =
         provider.map(|p| tracing_opentelemetry::layer().with_tracer(p.tracer("knot-server")));
+    let log_layer =
+        crate::log_buffer::LogCaptureLayer::new(crate::log_buffer::install(log_buffer_lines));
 
     tracing_subscriber::registry()
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .with(tracing_subscriber::fmt::layer())
+        .with(log_layer)
         .with(otel_layer)
         .init();
 }
@@ -118,7 +123,8 @@ pub async fn shutdown(provider: SdkTracerProvider) {
 }
 
 /// Paths that should not produce a root span: infra/monitoring endpoints and
-/// static UI assets that would only add noise to the trace backend.
+/// static UI assets that would only add noise to the trace backend, and the
+/// log viewer endpoints, which must not observe themselves.
 fn should_skip(path: &str) -> bool {
     path == "/metrics"
         || path == "/favicon.ico"
@@ -126,6 +132,7 @@ fn should_skip(path: &str) -> bool {
         || path.starts_with("/docs")
         || path.starts_with("/api-docs")
         || path.starts_with("/assets")
+        || path.starts_with("/api/logs")
 }
 
 /// Adapts an `axum` [`HeaderMap`] to the OTel [`Extractor`] trait so the W3C
@@ -222,6 +229,8 @@ mod tests {
             "/docs/swagger-ui.css",
             "/api-docs/openapi.json",
             "/assets/app.js",
+            "/api/logs",
+            "/api/logs/stream",
         ] {
             assert!(should_skip(p), "expected {p} to be skipped");
         }

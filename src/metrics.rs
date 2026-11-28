@@ -28,6 +28,8 @@ pub(crate) const KNOWN_ROUTES: &[&str] = &[
     "/api/repos/{id}/graph/repos",
     "/api/webhook/{id}",
     "/api/health",
+    "/api/logs",
+    "/api/logs/stream",
     "/mcp",
 ];
 
@@ -358,6 +360,7 @@ mod tests {
         include_str!("handlers/webhooks.rs"),
         include_str!("handlers/health.rs"),
         include_str!("handlers/mcp.rs"),
+        include_str!("handlers/logs.rs"),
     ];
 
     /// Drift guard: every `/api/...` path literal declared in a
