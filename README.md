@@ -809,11 +809,14 @@ downloaded or linked statically. Changes to the `Dockerfile`:
 # Builder stage: build with the feature instead of the default.
 RUN cargo build --release --features ort-load-dynamic && strip target/release/knot-server
 
-# Builder stage: fetch the official ONNX Runtime release.
-RUN mkdir -p /opt/onnxruntime/lib /tmp/ort \
-    && curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.28.0/onnxruntime-linux-x64-1.28.0.tgz \
-       | tar -xz -C /tmp/ort --strip-components=1 \
-    && cp -a /tmp/ort/lib/libonnxruntime.so* /opt/onnxruntime/lib/
+# Builder stage: fetch Microsoft's official build from its NuGet package (a zip).
+RUN apt-get update && apt-get install -y --no-install-recommends unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/onnxruntime/lib \
+    && curl -fsSL -o /tmp/onnxruntime.nupkg \
+       https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg \
+    && unzip -j /tmp/onnxruntime.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib \
+    && rm /tmp/onnxruntime.nupkg
 
 # Runtime stage: ship the library and tell `ort` where it is.
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
@@ -825,9 +828,12 @@ ENV ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so
 Without a usable library, `knot-server` exits at startup with an error that
 names `ORT_DYLIB_PATH` and the minimum version, before any model download.
 
-Choosing the ONNX Runtime version: `1.27` or newer (knot 1.16.0 uses `ort`'s
-`api-27` level; an older library is rejected at startup). The safest choice is
-`1.28.0`, the version `ort` 2.0.0-rc.13 targets.
+Choosing the ONNX Runtime version: `1.31` or newer (knot 1.18.0 uses `ort`'s
+`api-31` level; an older library, such as the `1.28` earlier versions of this
+recipe used, is rejected at startup). The safest choice is `1.31.0`, the
+version `ort` 2.0.0-rc.15 targets. Use `runtimes/linux-arm64/native/*` on arm64.
+Microsoft's GitHub release archives (`onnxruntime-linux-x64-<version>.tgz`) are
+no longer downloadable at the URLs earlier versions of this recipe used.
 
 Verified with ONNX Runtime 1.28.0 on an Intel Celeron J3455 (SSE4.2, no AVX):
 knot 1.16.0's `ort-load-dynamic` builds on Debian 12 (glibc 2.36) and indexes,
