@@ -20,7 +20,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-cluster-e2e-$$"
 SERVER_A_PORT=18081
 SERVER_A_PID=""
@@ -78,7 +81,7 @@ cleanup() {
         wait "$SERVER_B_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$SHARED_WORKSPACE" 2>/dev/null || true
     exit "$exit_code"
 }
@@ -90,11 +93,10 @@ echo -e "${GREEN}knot-server Cluster Coordination E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
 # ── Step 0: Setup ────────────────────────────────────────────────
-echo -e "\n${YELLOW}[0/5] Setup: containers, fixtures, build...${NC}"
+echo -e "\n${YELLOW}[0/5] Setup: databases, fixtures, build...${NC}"
 
-# Start Docker containers
-docker compose -f "$COMPOSE_FILE" up -d --wait > /dev/null 2>&1
-echo "  Docker containers up"
+# Start the databases (tests/lib/e2e_db.sh)
+e2e_db_start || exit 1
 
 # Create fixture bare repos (3 independent repos with at least 1 commit each)
 FIXTURES_ROOT="$SHARED_WORKSPACE/fixtures"
@@ -143,8 +145,8 @@ mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$SHARED_WORKSPACE/fastembed_cache"
 
 # Build the server binary
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
-BINARY="$PROJECT_ROOT/target/debug/knot-server"
+knot_server_build_bin || exit 1
+BINARY="$KNOT_SERVER_BIN"
 
 # ── Step 1: Start Instance A ─────────────────────────────────────
 echo -e "\n${YELLOW}[1/5] Starting Instance A (port $SERVER_A_PORT)...${NC}"
@@ -309,6 +311,15 @@ wait "$SERVER_A_PID" 2>/dev/null || true
 SERVER_A_PID=""
 echo "  Instance A killed (SIGKILL)"
 
+# A node that dies mid-job leaves the repository in an in-progress status;
+# only then is an old lock orphaned (issue #22). Write it as the server does:
+# under the registry lock, through an atomic rename.
+REGISTRY="$SHARED_WORKSPACE/repos.json"
+flock "$SHARED_WORKSPACE/repos.json.lock" sh -c \
+    'jq "(.repositories[] | select(.id == \"repo-alpha\") | .status) = \"indexing\"" "$1" > "$1.e2e" && mv "$1.e2e" "$1"' \
+    _ "$REGISTRY"
+echo "  repo-alpha left in 'indexing' in the shared registry, as A's crash would"
+
 # Verify A is dead
 if curl -sf "http://localhost:$SERVER_A_PORT/api/health" > /dev/null 2>&1; then
     fail "Instance A still responds after SIGKILL"
@@ -386,6 +397,16 @@ assert_status "$STATUS_B1" "indexed" "repo-alpha is indexed on B after recovery"
 assert_status "$STATUS_B2" "indexed" "repo-beta still indexed (unaffected)"
 assert_status "$STATUS_B3" "indexed" "repo-gamma still indexed (unaffected)"
 
+# Issue #22: beta and gamma are idle, and the lock files their first jobs left
+# have been older than the 3 s timeout for the whole run. Neither node may take
+# them for orphaned locks and re-index them.
+IDLE_RECOVERIES=$(cat "$SERVER_A_LOG" "$SERVER_B_LOG" | grep -cE "Stale lock detected for repo-(beta|gamma)" || true)
+if [ "$IDLE_RECOVERIES" -eq 0 ]; then
+    pass "idle repo-beta / repo-gamma were never re-indexed for their old lock files"
+else
+    fail "idle repos re-indexed $IDLE_RECOVERIES time(s) for their old lock files (issue #22)"
+fi
+
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -400,6 +421,7 @@ echo "  - Multi-instance registry visibility"
 echo "  - Orphaned lock after crash (SIGKILL)"
 echo "  - Scheduler stale lock detection and cleanup"
 echo "  - Automatic re-enqueue and recovery by surviving node"
+echo "  - Idle repos' leftover lock files are not taken for orphaned locks"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

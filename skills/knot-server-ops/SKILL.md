@@ -98,7 +98,9 @@ The server heals itself; check before intervening:
   (its node crashed) is re-queued after two consecutive checks
   (`KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS`, default 60 s).
 - A lock file older than `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` (default 1 h) that
-  nobody holds is removed and the repository re-queued. Locks live in
+  nobody holds, on a repository still in `cloning`/`pulling`/`indexing`, is removed
+  and the repository re-queued. Every finished job leaves its lock file behind; on
+  an idle repository that file is harmless and left alone. Locks live in
   `<workspace>/.locks/<repo_id>.lock`; a lock still held by a running job is never
   removed, whatever its age. Do not delete lock files by hand while a node runs.
 - Repositories not indexed for `KNOT_SERVER_MAX_INDEX_AGE_SECS` (default 24 h) are

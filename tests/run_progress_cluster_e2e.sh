@@ -20,7 +20,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-progress-e2e-$$"
 SERVER_A_PORT=18083
 SERVER_A_PID=""
@@ -53,6 +56,7 @@ assert_status() {
 }
 
 cleanup() {
+    local exit_code=$?
     echo -e "\n${YELLOW}Cleaning up...${NC}"
     if [ -n "$SERVER_A_PID" ] && kill -0 "$SERVER_A_PID" 2>/dev/null; then
         kill "$SERVER_A_PID" 2>/dev/null || true
@@ -63,14 +67,15 @@ cleanup() {
         wait "$SERVER_B_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v > /dev/null 2>&1 || true
+    e2e_db_down
     #     # rm -rf "$SHARED_WORKSPACE" 2>/dev/null || true
 
     echo -e "\n========================================"
     if [ "$FAILED" -eq 0 ]; then
         echo -e "RESULTS: ${GREEN}${PASSED} passed${NC}, ${RED}0 failed${NC}"
         echo -e "========================================"
-        exit 0
+        # A setup step that exited non-zero (no binary, no database) fails too.
+        exit "$exit_code"
     else
         echo -e "RESULTS: ${GREEN}${PASSED} passed${NC}, ${RED}${FAILED} failed${NC}"
         echo -e "========================================"
@@ -92,7 +97,7 @@ start_server() {
     KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
     KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
     RUST_LOG=info \
-    ./target/debug/knot-server > "$log_file" 2>&1 &
+    "$KNOT_SERVER_BIN" > "$log_file" 2>&1 &
     
     local pid=$!
     echo "$pid"
@@ -101,27 +106,11 @@ start_server() {
 # --- Setup ---
 echo -e "${YELLOW}Setting up E2E environment for Cluster Progress Coherence...${NC}"
 cd "$PROJECT_ROOT"
-cargo build --bin knot-server > /dev/null 2>&1
+knot_server_build_bin || exit 1
 cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v > /dev/null 2>&1 || true
-docker compose -f "$COMPOSE_FILE" up -d > /dev/null 2>&1
 
-# Wait for Neo4j
-echo "Waiting for Neo4j..."
-for i in {1..30}; do
-    if curl -sf -I "http://localhost:17474" > /dev/null; then
-        break
-    fi
-    sleep 2
-done
-
-echo "Waiting for Qdrant..."
-for i in {1..10}; do
-    if curl -sf "$QDRANT_URL/collections" > /dev/null; then
-        break
-    fi
-    sleep 2
-done
+# Databases (tests/lib/e2e_db.sh)
+e2e_db_start || exit 1
 
 mkdir -p "$SHARED_WORKSPACE/repos"
 SERVER_A_LOG="$SHARED_WORKSPACE/server_a.log"

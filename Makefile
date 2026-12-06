@@ -54,7 +54,8 @@ install: build
 	@echo "Installed binary to $(DESTDIR):"
 	@echo "  - knot-server$(EXT)"
 
-# Run E2E integration tests (requires Docker + running databases)
+# Run E2E integration tests (starts the databases with Docker; with
+# KNOT_E2E_EXTERNAL_DB=1 uses the ones already up on the e2e ports instead)
 e2e:
 	./tests/run_all_e2e.sh
 
@@ -75,4 +76,4 @@ help:
 	@echo "  make dupes-cleanup - Show stale duplication suppressions"
 	@echo "  make build         - Build release binary"
 	@echo "  make install       - Build release binary and copy it to ~/.cargo/bin"
-	@echo "  make e2e           - Run all E2E integration tests (requires Docker)"
+	@echo "  make e2e           - Run all E2E integration tests (Docker, or KNOT_E2E_EXTERNAL_DB=1)"

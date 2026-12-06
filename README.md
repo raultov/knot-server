@@ -313,6 +313,44 @@ cargo test --all-targets                    # Run unit tests
 cargo dupes check                           # Code duplication check
 ```
 
+#### E2E suites
+
+`./tests/run_all_e2e.sh` (or `make e2e`) runs the ten suites in `tests/`. By
+default it builds `target/debug/knot-server`, starts Neo4j, Qdrant and Jaeger
+once with `tests/docker-compose.e2e.yml` and removes them at the end. Each
+suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over
+its HTTP API with `curl` and `jq`; no suite needs `cypher-shell`, `docker exec`
+or `nc`.
+
+**Pre-built binary.** `KNOT_SKIP_BUILD=1` tests `target/release/knot-server`
+(under `CARGO_TARGET_DIR` when set) and no suite invokes `cargo`;
+`KNOT_SERVER_BIN=/path/to/knot-server` tests that binary (a published one, or
+a build with `--features ort-load-dynamic`). CI builds the release binary once
+and runs the suites with `KNOT_SKIP_BUILD=1`.
+
+**Databases that are already up.** With `KNOT_E2E_EXTERNAL_DB=1` the suites
+run no Docker command and use the databases on the e2e ports (CI service
+containers, a sandbox, another host forwarded to them):
+
+| Service | Address | Credentials |
+|---------|---------|-------------|
+| Neo4j Bolt | `bolt://localhost:17687` | `neo4j` / `e2e_test_password` |
+| Neo4j HTTP | `http://localhost:17474` | same |
+| Qdrant REST | `http://localhost:16333` | none |
+| Qdrant gRPC | `http://localhost:16334` | none |
+| Jaeger OTLP / query (tracing suite only) | `localhost:24317` / `http://localhost:26686` | none |
+
+```bash
+KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e.sh
+KNOT_E2E_EXTERNAL_DB=1 ./tests/run_reindex_recovery_e2e.sh   # one suite
+```
+
+Each suite **empties** these databases when it starts (every Neo4j node,
+constraint and index but the built-in LOOKUP ones, every Qdrant collection)
+and leaves them running, so do not point it at data you want to keep. Without
+a Jaeger on those ports the tracing suite reports itself skipped, which
+`run_all_e2e.sh` lists apart from the passed and failed suites.
+
 Releases are cut by `cargo-dist` from `.github/workflows/release.yml` on every `vX.Y.Z` tag.
 After `announce` publishes the GitHub Release, the hand-written `notify-site` job sends a
 `repository_dispatch` (`upstream-release`) to `raultov/knot-site`, which then refreshes the
@@ -809,11 +847,14 @@ downloaded or linked statically. Changes to the `Dockerfile`:
 # Builder stage: build with the feature instead of the default.
 RUN cargo build --release --features ort-load-dynamic && strip target/release/knot-server
 
-# Builder stage: fetch the official ONNX Runtime release.
-RUN mkdir -p /opt/onnxruntime/lib /tmp/ort \
-    && curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.28.0/onnxruntime-linux-x64-1.28.0.tgz \
-       | tar -xz -C /tmp/ort --strip-components=1 \
-    && cp -a /tmp/ort/lib/libonnxruntime.so* /opt/onnxruntime/lib/
+# Builder stage: fetch Microsoft's official build from its NuGet package (a zip).
+RUN apt-get update && apt-get install -y --no-install-recommends unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/onnxruntime/lib \
+    && curl -fsSL -o /tmp/onnxruntime.nupkg \
+       https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg \
+    && unzip -j /tmp/onnxruntime.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib \
+    && rm /tmp/onnxruntime.nupkg
 
 # Runtime stage: ship the library and tell `ort` where it is.
 RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 \
@@ -825,15 +866,21 @@ ENV ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so
 Without a usable library, `knot-server` exits at startup with an error that
 names `ORT_DYLIB_PATH` and the minimum version, before any model download.
 
-Choosing the ONNX Runtime version: `1.27` or newer (knot 1.16.0 uses `ort`'s
-`api-27` level; an older library is rejected at startup). The safest choice is
-`1.28.0`, the version `ort` 2.0.0-rc.13 targets.
+Choosing the ONNX Runtime version: `1.31` or newer (knot 1.18.0 uses `ort`'s
+`api-31` level; an older library, such as the `1.28` earlier versions of this
+recipe used, is rejected at startup). The safest choice is `1.31.0`, the
+version `ort` 2.0.0-rc.15 targets. Use `runtimes/linux-arm64/native/*` on arm64.
+Microsoft's GitHub release archives (`onnxruntime-linux-x64-<version>.tgz`) are
+no longer downloadable at the URLs earlier versions of this recipe used.
 
 Verified with ONNX Runtime 1.28.0 on an Intel Celeron J3455 (SSE4.2, no AVX):
 knot 1.16.0's `ort-load-dynamic` builds on Debian 12 (glibc 2.36) and indexes,
 searches and resolves callers (through knot-lite 0.7.0). knot-server 0.9.8 ran
 on the same host with the equivalent hand-made `ort` change this feature
-replaces.
+replaces. With knot 1.18.0, a `--features ort-load-dynamic` release build
+loading ONNX Runtime 1.31.0 from the NuGet package passes
+`tests/run_index_lifecycle_e2e.sh` (indexing, search, explore, incremental
+sync) on x86-64 Linux; it has not been re-run on a CPU without AVX.
 
 ###  Convenience Scripts
 
@@ -974,7 +1021,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. |
 | `KNOT_SERVER_POLL_INTERVAL_SECS` | `86400` (24h) | How often the background scheduler runs |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed |
-| `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. A lock file that a live worker still holds is never removed, however old. |
+| `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. Only a repository still in `cloning` / `pulling` / `indexing` can have an orphaned lock: its lock file is removed and the repository re-queued. A lock file that a live worker still holds is never removed, however old, and the file every finished job leaves on an idle repository is left alone. |
 | `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS` | `60` | How often the server looks for repositories stuck in `cloning` / `pulling` / `indexing` with no worker holding their lock (left by a crashed node). A repository seen stuck on two consecutive checks is re-enqueued. Must be at least `1`. |
 | `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. |
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |

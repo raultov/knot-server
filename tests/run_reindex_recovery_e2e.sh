@@ -20,8 +20,8 @@
 #          touching the registry, and a repo left in an in-progress status
 #          with no worker holding its lock is re-enqueued on its own.
 #
-# Follows the conventions of run_e2e.sh: spins up the shared Qdrant + Neo4j
-# e2e containers, runs the server against a local fixture bare repo, and drives
+# Follows the conventions of run_e2e.sh: uses the shared Qdrant + Neo4j e2e
+# databases (tests/lib/e2e_db.sh), runs the server against a local fixture bare repo, and drives
 # everything through the public REST API + on-disk workspace inspection.
 
 set -e
@@ -35,7 +35,12 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/neo4j_query.sh
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-recovery-workspace-$$"
 SERVER_PORT=18081
@@ -65,7 +70,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     cp "$SERVER_LOG" "$SCRIPT_DIR/.last-recovery-e2e-server.log" 2>/dev/null || true
     rm -f "$SERVER_LOG"
@@ -81,20 +86,6 @@ fail() {
     echo "Server log tail:"
     tail -40 "$SERVER_LOG" 2>/dev/null || true
     exit 1
-}
-
-wait_for_port() {
-    local port="$1" label="$2" max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for _ in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
 }
 
 # Build a bare git repo with real (parseable) fixture sources so the indexing
@@ -197,33 +188,17 @@ set_repo_status() {
 
 neo4j_entity_count() {
     local id="$1"
-    docker exec knot_server_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASSWORD" \
-        "MATCH (e:Entity {repo_name: '$id'}) RETURN count(e) AS cnt" 2>/dev/null \
-        | grep -oE '[0-9]+' | head -1
+    neo4j_query_value "MATCH (e:Entity {repo_name: '$id'}) RETURN count(e) AS cnt"
 }
 
 # -------------------------------------------------------
-# Step 1: containers
+# Step 1: databases (tests/lib/e2e_db.sh)
 # -------------------------------------------------------
-echo -e "${YELLOW}[1/5] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+echo -e "${YELLOW}[1/5] Starting databases...${NC}"
+e2e_db_up || exit 1
 
 echo -e "${YELLOW}[2/5] Waiting for databases...${NC}"
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 60); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    [ "$i" -eq 60 ] && { echo -e " ${RED}timeout (status: $STATUS)${NC}"; exit 1; }
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # -------------------------------------------------------
 # Step 2: fixtures + server
@@ -240,7 +215,7 @@ ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 HEALTHY_BARE=$(create_bare_with_sources "$WORKSPACE_DIR/origins/alpha.git")
 echo "  Healthy fixture repo: $HEALTHY_BARE"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 # Same environment for the server under test and the second instance of
 # Scenario 7. The 1s stuck check lets Scenario 8 observe self-healing. `exec`
@@ -255,7 +230,7 @@ run_server() {
     KNOT_SERVER_QUEUE_CAPACITY="${KNOT_SERVER_QUEUE_CAPACITY:-4}" \
     KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS=1 \
     RUST_LOG="${RUST_LOG:-info}" \
-        exec "$PROJECT_ROOT/target/debug/knot-server"
+        exec "$KNOT_SERVER_BIN"
 }
 
 run_server >"$SERVER_LOG" 2>&1 &
@@ -330,9 +305,9 @@ echo -e "  ${GREEN}PASS${NC} — local directory removed"
 [ ! -e "$WORKSPACE_DIR/progress/$GHOST_ID.json" ] || fail "progress snapshot must be removed"
 echo -e "  ${GREEN}PASS${NC} — progress snapshot removed"
 
-GCOUNT=$(neo4j_entity_count "$GHOST_ID")
+GCOUNT=$(neo4j_entity_count "$GHOST_ID") || GCOUNT=""
 if [ -z "$GCOUNT" ]; then
-    echo -e "  ${YELLOW}SKIP${NC} — cypher-shell unavailable, cannot check Neo4j"
+    fail "cannot count the Neo4j entities of '$GHOST_ID'"
 elif [ "$GCOUNT" -eq 0 ]; then
     echo -e "  ${GREEN}PASS${NC} — no Neo4j entities for the errored repo ($GCOUNT)"
 else
@@ -364,7 +339,8 @@ echo -e "  ${GREEN}PASS${NC} — sync on missing dir fresh-cloned and re-indexed
 
 # ── Scenario 5: previously-indexed repo keeps its dir/index on a pull failure ──
 echo -e "\n${CYAN}Scenario 5: transient pull failure keeps index + dir (indexed repo)${NC}"
-BEFORE_COUNT=$(neo4j_entity_count "$ALPHA_ID")
+BEFORE_COUNT=$(neo4j_entity_count "$ALPHA_ID") || BEFORE_COUNT=""
+[ -n "$BEFORE_COUNT" ] || fail "cannot count the Neo4j entities of '$ALPHA_ID'"
 # Make origin unreachable: move the bare repo aside. A Pull (fetch) now fails.
 mv "$HEALTHY_BARE" "$HEALTHY_BARE.bak"
 SYNC_CODE=$(curl -s -w "%{http_code}" -o /dev/null -X POST "$BASE_URL/api/repos/$ALPHA_ID/sync")
@@ -373,15 +349,11 @@ wait_status "$ALPHA_ID" "error" 60 || fail "pull against a missing origin should
 [ -d "$WORKSPACE_DIR/$ALPHA_ID/.git" ] \
     || fail "a previously-indexed repo must KEEP its local dir on a transient failure"
 echo -e "  ${GREEN}PASS${NC} — local dir preserved after transient pull failure"
-if [ -n "$BEFORE_COUNT" ]; then
-    AFTER_COUNT=$(neo4j_entity_count "$ALPHA_ID")
-    if [ -n "$AFTER_COUNT" ] && [ "$AFTER_COUNT" -ge 1 ] && [ "$AFTER_COUNT" = "$BEFORE_COUNT" ]; then
-        echo -e "  ${GREEN}PASS${NC} — index preserved in Neo4j ($AFTER_COUNT entities)"
-    else
-        fail "index not preserved (before=$BEFORE_COUNT after=$AFTER_COUNT)"
-    fi
+AFTER_COUNT=$(neo4j_entity_count "$ALPHA_ID") || AFTER_COUNT=""
+if [ -n "$AFTER_COUNT" ] && [ "$AFTER_COUNT" -ge 1 ] && [ "$AFTER_COUNT" = "$BEFORE_COUNT" ]; then
+    echo -e "  ${GREEN}PASS${NC} — index preserved in Neo4j ($AFTER_COUNT entities)"
 else
-    echo -e "  ${YELLOW}SKIP${NC} — cypher-shell unavailable, cannot check index preservation"
+    fail "index not preserved (before=$BEFORE_COUNT after=$AFTER_COUNT)"
 fi
 # Restore origin and confirm a subsequent sync recovers to indexed.
 mv "$HEALTHY_BARE.bak" "$HEALTHY_BARE"
@@ -393,7 +365,8 @@ echo -e "  ${GREEN}PASS${NC} — recovered to 'indexed' after origin restored"
 
 # ── Scenario 6: re-registering with an unreachable source keeps the index (issue #11) ──
 echo -e "\n${CYAN}Scenario 6: re-register with an unreachable source keeps index + dir (issue #11)${NC}"
-BEFORE_COUNT=$(neo4j_entity_count "$ALPHA_ID")
+BEFORE_COUNT=$(neo4j_entity_count "$ALPHA_ID") || BEFORE_COUNT=""
+[ -n "$BEFORE_COUNT" ] || fail "cannot count the Neo4j entities of '$ALPHA_ID'"
 BEFORE=$(repo_last_indexed "$ALPHA_ID")
 mv "$HEALTHY_BARE" "$HEALTHY_BARE.bak"
 
@@ -415,15 +388,11 @@ grep -qF "source https://127.0.0.1:1/origins/alpha.git is unreachable" "$SERVER_
 [ -d "$WORKSPACE_DIR/$ALPHA_ID/.git" ] || fail "the local checkout was wiped for an unreachable source"
 [ "$(repo_last_indexed "$ALPHA_ID")" = "$BEFORE" ] || fail "last_indexed changed for an unreachable source"
 echo -e "  ${GREEN}PASS${NC} — status=error, local checkout and last_indexed preserved"
-if [ -n "$BEFORE_COUNT" ]; then
-    AFTER_COUNT=$(neo4j_entity_count "$ALPHA_ID")
-    if [ -n "$AFTER_COUNT" ] && [ "$AFTER_COUNT" -ge 1 ] && [ "$AFTER_COUNT" = "$BEFORE_COUNT" ]; then
-        echo -e "  ${GREEN}PASS${NC} — index preserved in Neo4j ($AFTER_COUNT entities)"
-    else
-        fail "index not preserved (before=$BEFORE_COUNT after=$AFTER_COUNT)"
-    fi
+AFTER_COUNT=$(neo4j_entity_count "$ALPHA_ID") || AFTER_COUNT=""
+if [ -n "$AFTER_COUNT" ] && [ "$AFTER_COUNT" -ge 1 ] && [ "$AFTER_COUNT" = "$BEFORE_COUNT" ]; then
+    echo -e "  ${GREEN}PASS${NC} — index preserved in Neo4j ($AFTER_COUNT entities)"
 else
-    echo -e "  ${YELLOW}SKIP${NC} — cypher-shell unavailable, cannot check index preservation"
+    fail "index not preserved (before=$BEFORE_COUNT after=$AFTER_COUNT)"
 fi
 
 # 6c: re-registering the restored source recovers it.
