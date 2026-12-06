@@ -313,6 +313,44 @@ cargo test --all-targets                    # Run unit tests
 cargo dupes check                           # Code duplication check
 ```
 
+#### E2E suites
+
+`./tests/run_all_e2e.sh` (or `make e2e`) runs the nine suites in `tests/`. By
+default it builds `target/debug/knot-server`, starts Neo4j, Qdrant and Jaeger
+once with `tests/docker-compose.e2e.yml` and removes them at the end. Each
+suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over
+its HTTP API with `curl` and `jq`; no suite needs `cypher-shell`, `docker exec`
+or `nc`.
+
+**Pre-built binary.** `KNOT_SKIP_BUILD=1` tests `target/release/knot-server`
+(under `CARGO_TARGET_DIR` when set) and no suite invokes `cargo`;
+`KNOT_SERVER_BIN=/path/to/knot-server` tests that binary (a published one, or
+a build with `--features ort-load-dynamic`). CI builds the release binary once
+and runs the suites with `KNOT_SKIP_BUILD=1`.
+
+**Databases that are already up.** With `KNOT_E2E_EXTERNAL_DB=1` the suites
+run no Docker command and use the databases on the e2e ports (CI service
+containers, a sandbox, another host forwarded to them):
+
+| Service | Address | Credentials |
+|---------|---------|-------------|
+| Neo4j Bolt | `bolt://localhost:17687` | `neo4j` / `e2e_test_password` |
+| Neo4j HTTP | `http://localhost:17474` | same |
+| Qdrant REST | `http://localhost:16333` | none |
+| Qdrant gRPC | `http://localhost:16334` | none |
+| Jaeger OTLP / query (tracing suite only) | `localhost:24317` / `http://localhost:26686` | none |
+
+```bash
+KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e.sh
+KNOT_E2E_EXTERNAL_DB=1 ./tests/run_reindex_recovery_e2e.sh   # one suite
+```
+
+Each suite **empties** these databases when it starts (every Neo4j node,
+constraint and index but the built-in LOOKUP ones, every Qdrant collection)
+and leaves them running, so do not point it at data you want to keep. Without a Jaeger on those ports the
+tracing suite reports itself skipped, which `run_all_e2e.sh` lists apart from
+the passed and failed suites.
+
 Releases are cut by `cargo-dist` from `.github/workflows/release.yml` on every `vX.Y.Z` tag.
 After `announce` publishes the GitHub Release, the hand-written `notify-site` job sends a
 `repository_dispatch` (`upstream-release`) to `raultov/knot-site`, which then refreshes the
