@@ -35,6 +35,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-recovery-workspace-$$"
@@ -240,7 +242,7 @@ ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 HEALTHY_BARE=$(create_bare_with_sources "$WORKSPACE_DIR/origins/alpha.git")
 echo "  Healthy fixture repo: $HEALTHY_BARE"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 # Same environment for the server under test and the second instance of
 # Scenario 7. The 1s stuck check lets Scenario 8 observe self-healing. `exec`
@@ -255,7 +257,7 @@ run_server() {
     KNOT_SERVER_QUEUE_CAPACITY="${KNOT_SERVER_QUEUE_CAPACITY:-4}" \
     KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS=1 \
     RUST_LOG="${RUST_LOG:-info}" \
-        exec "$PROJECT_ROOT/target/debug/knot-server"
+        exec "$KNOT_SERVER_BIN"
 }
 
 run_server >"$SERVER_LOG" 2>&1 &

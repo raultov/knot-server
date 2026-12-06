@@ -34,6 +34,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 SHARED_WORKSPACE="/tmp/knot-mcp-e2e-$$"
 SERVER_A_PORT=18081
@@ -162,8 +164,8 @@ mkdir -p "$SHARED_WORKSPACE/repos"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$SHARED_WORKSPACE/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
-BINARY="$PROJECT_ROOT/target/debug/knot-server"
+knot_server_build_bin || exit 1
+BINARY="$KNOT_SERVER_BIN"
 
 start_server() {
     local port="$1"

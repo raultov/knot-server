@@ -19,6 +19,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 WORKSPACE_DIR="/tmp/knot-metrics-e2e-$$"
 SERVER_PORT=18085
@@ -124,7 +126,7 @@ mkdir -p "$WORKSPACE_DIR"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
 KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
@@ -134,7 +136,7 @@ KNOT_SERVER_PORT="$SERVER_PORT" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_SERVER_METRICS_ENABLED=true \
 RUST_LOG=info \
-    "$PROJECT_ROOT/target/debug/knot-server" > "$SERVER_LOG" 2>&1 &
+    "$KNOT_SERVER_BIN" > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 echo -n "  Waiting for knot-server on port $SERVER_PORT..."

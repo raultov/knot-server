@@ -61,5 +61,9 @@ jobs:
           git config --global user.name "knot-server CI"
           git config --global init.defaultBranch master
 
+      # The suites test the release binary that ships, built once here.
+      - name: Build release binary
+        run: cargo build --release --locked
+
       - name: Run E2E Test Suite
-        run: ./tests/run_all_e2e.sh
+        run: KNOT_SKIP_BUILD=1 ./tests/run_all_e2e.sh

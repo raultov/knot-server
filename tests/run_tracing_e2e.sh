@@ -21,6 +21,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 WORKSPACE_DIR="/tmp/knot-tracing-e2e-$$"
 SERVER_PORT=18086
@@ -130,7 +132,7 @@ start_server() {
     KNOT_SERVER_TRACING_ENABLED="$tracing_enabled" \
     KNOT_SERVER_OTLP_ENDPOINT="$OTLP_ENDPOINT" \
     RUST_LOG=info \
-        "$PROJECT_ROOT/target/debug/knot-server" > "$SERVER_LOG" 2>&1 &
+        "$KNOT_SERVER_BIN" > "$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
 
     echo -n "  Waiting for knot-server on port $SERVER_PORT (tracing=$tracing_enabled)..."
@@ -189,7 +191,7 @@ mkdir -p "$WORKSPACE_DIR"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 start_server "true"
 

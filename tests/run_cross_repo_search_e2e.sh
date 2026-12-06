@@ -21,6 +21,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 CROSS_FIXTURE_DIR="$SCRIPT_DIR/fixtures/cross_repo"
 WORKSPACE_DIR="/tmp/knot-crossrepo-e2e-$$"
@@ -159,7 +161,7 @@ FIXTURE_B=$(create_fixture_bare_repo "$CROSS_FIXTURE_DIR/repo_b" "cross-repo-b")
 echo "  Fixture repo A: $FIXTURE_A"
 echo "  Fixture repo B: $FIXTURE_B"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 # Start knot-server with the canonical environment. Used for the initial
 # start and for the Group G restart so both runs share identical settings.
@@ -172,7 +174,7 @@ start_knot_server() {
     KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
     KNOT_SERVER_QUEUE_CAPACITY=4 \
     RUST_LOG="${RUST_LOG:-info}" \
-        "$PROJECT_ROOT/target/debug/knot-server" >> "$SERVER_LOG" 2>&1 &
+        "$KNOT_SERVER_BIN" >> "$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
 }
 

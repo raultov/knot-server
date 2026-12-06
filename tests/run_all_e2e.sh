@@ -8,11 +8,20 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$PROJECT_ROOT/tests/lib/knot_server_bin.sh"
 cd "$PROJECT_ROOT"
 
 echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}knot-server E2E Test Suite${NC}"
 echo -e "${BLUE}========================================${NC}"
+
+# Resolve the binary once (building it if needed) and export it: every suite
+# tests this binary and none invokes cargo. See tests/lib/knot_server_bin.sh.
+echo -e "\n${YELLOW}Preparing knot-server...${NC}"
+knot_server_build_bin || exit 1
+export KNOT_SERVER_BIN
+echo -e "${GREEN}Testing $KNOT_SERVER_BIN${NC}"
 
 FAILED_TESTS=()
 PASSED_TESTS=()

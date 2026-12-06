@@ -29,6 +29,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 WORKSPACE_DIR="/tmp/knot-guard-e2e-workspace-$$"
 SERVER_PORT=18081
@@ -89,7 +91,7 @@ start_server() {
     KNOT_SERVER_PORT="$SERVER_PORT" \
     KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
     RUST_LOG="${RUST_LOG:-info}" \
-    "$PROJECT_ROOT/target/debug/knot-server" >"$SERVER_LOG" 2>&1 &
+    "$KNOT_SERVER_BIN" >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
 }
 
@@ -118,7 +120,7 @@ sleep 3
 
 echo -e "${YELLOW}[2/6] Building server + creating a 384-dim collection...${NC}"
 cd "$PROJECT_ROOT"
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 rm -rf "$WORKSPACE_DIR"
 mkdir -p "$WORKSPACE_DIR"
@@ -163,7 +165,7 @@ KNOT_SERVER_QDRANT_COLLECTION="knot_entities" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_EMBED_MODEL="BGEBaseENV15" \
 RUST_LOG="${RUST_LOG:-info}" \
-    "$PROJECT_ROOT/target/debug/knot-server" >"$SERVER_LOG" 2>&1 &
+    "$KNOT_SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 set +e
@@ -213,7 +215,7 @@ KNOT_SERVER_PORT="$SERVER_PORT" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_EMBED_MODEL="BGEBaseENV15" \
 RUST_LOG="${RUST_LOG:-info}" \
-    "$PROJECT_ROOT/target/debug/knot-server" >"$SERVER_LOG" 2>&1 &
+    "$KNOT_SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 set +e

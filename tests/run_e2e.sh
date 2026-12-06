@@ -14,6 +14,8 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-workspace-$$"
@@ -201,7 +203,7 @@ echo "  Fixture repo: $FIXTURE_REPO"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
 KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
@@ -211,7 +213,7 @@ KNOT_SERVER_PORT="$SERVER_PORT" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_SERVER_QUEUE_CAPACITY="${KNOT_SERVER_QUEUE_CAPACITY:-4}" \
 RUST_LOG="${RUST_LOG:-info}" \
-   "$PROJECT_ROOT/target/debug/knot-server" >/tmp/knot-server-e2e.log 2>&1 &
+   "$KNOT_SERVER_BIN" >/tmp/knot-server-e2e.log 2>&1 &
 SERVER_PID=$!
 
 echo "Waiting for knot-server on port $SERVER_PORT..."
@@ -978,7 +980,7 @@ start_recovery_server() {
     KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS=2 \
     KNOT_SERVER_QUEUE_CAPACITY=4 \
     RUST_LOG=info \
-        "$PROJECT_ROOT/target/debug/knot-server" > "$logfile" 2>&1 &
+        "$KNOT_SERVER_BIN" > "$logfile" 2>&1 &
     SERVER_PID=$!
 
     for i in $(seq 1 90); do
