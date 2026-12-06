@@ -21,7 +21,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/knot_server_bin.sh
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-metrics-e2e-$$"
 SERVER_PORT=18085
 SERVER_PID=""
@@ -53,7 +54,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
 
@@ -72,48 +73,13 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server Metrics Endpoint E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
-# ── Step 1: Start Docker containers ──────────────────────────
-echo -e "\n${YELLOW}[1/3] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+# ── Step 1: Start the databases (tests/lib/e2e_db.sh) ───────
+echo -e "\n${YELLOW}[1/3] Starting databases...${NC}"
+e2e_db_up || exit 1
 
-# ── Step 2: Wait for databases ───────────────────────────────
+# ── Step 2: Wait for databases (emptied when external) ──────
 echo -e "${YELLOW}[2/3] Waiting for databases...${NC}"
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for i in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
-}
-
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 300); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    if [ "$i" -eq 300 ]; then
-        echo -e " ${RED}timeout (status: $STATUS)${NC}"
-        exit 1
-    fi
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # ── Step 3: Build + start server, run metrics tests ─────────
 echo -e "${YELLOW}[3/3] Building server + running metrics tests...${NC}"

@@ -22,7 +22,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/knot_server_bin.sh
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-progress-e2e-$$"
 SERVER_A_PORT=18083
 SERVER_A_PID=""
@@ -66,7 +67,7 @@ cleanup() {
         wait "$SERVER_B_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v > /dev/null 2>&1 || true
+    e2e_db_down
     #     # rm -rf "$SHARED_WORKSPACE" 2>/dev/null || true
 
     echo -e "\n========================================"
@@ -107,25 +108,9 @@ echo -e "${YELLOW}Setting up E2E environment for Cluster Progress Coherence...${
 cd "$PROJECT_ROOT"
 knot_server_build_bin || exit 1
 cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v > /dev/null 2>&1 || true
-docker compose -f "$COMPOSE_FILE" up -d > /dev/null 2>&1
 
-# Wait for Neo4j
-echo "Waiting for Neo4j..."
-for i in {1..30}; do
-    if curl -sf -I "http://localhost:17474" > /dev/null; then
-        break
-    fi
-    sleep 2
-done
-
-echo "Waiting for Qdrant..."
-for i in {1..10}; do
-    if curl -sf "$QDRANT_URL/collections" > /dev/null; then
-        break
-    fi
-    sleep 2
-done
+# Databases (tests/lib/e2e_db.sh)
+e2e_db_start || exit 1
 
 mkdir -p "$SHARED_WORKSPACE/repos"
 SERVER_A_LOG="$SHARED_WORKSPACE/server_a.log"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # E2E Integration Test for knot-server
-# Spins up Qdrant + Neo4j containers, runs server, tests full lifecycle
-# with real git clone + indexing using a local fixture bare repo.
+# Starts Qdrant + Neo4j (or empties the external ones, see tests/lib/e2e_db.sh),
+# runs server, tests full lifecycle with real git clone + indexing using a
+# local fixture bare repo.
 
 set -e
 set -u
@@ -18,7 +19,8 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/neo4j_query.sh
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-workspace-$$"
 SERVER_PORT=18080
@@ -46,7 +48,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -rf "$LOCAL_SOURCE_ROOT" 2>/dev/null || true
     cp /tmp/knot-server-e2e.log "$SCRIPT_DIR/.last-e2e-server.log" 2>/dev/null || true
@@ -59,22 +61,6 @@ cleanup() {
     exit $exit_code
 }
 trap cleanup EXIT INT TERM
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for i in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
-}
 
 # Trigger POST /sync on a repo and wait for the NEW sync to complete.
 # Polling status=="indexed" alone is racy: right after the 202 the worker
@@ -161,34 +147,16 @@ create_fixture_repo() {
 }
 
 # -------------------------------------------------------
-# Step 1: Start Docker containers
+# Step 1: Start the databases (tests/lib/e2e_db.sh)
 # -------------------------------------------------------
-echo -e "${YELLOW}[1/7] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+echo -e "${YELLOW}[1/7] Starting databases...${NC}"
+e2e_db_up || exit 1
 
 # -------------------------------------------------------
-# Step 2: Wait for databases
+# Step 2: Wait for databases (emptied when external)
 # -------------------------------------------------------
 echo -e "${YELLOW}[2/7] Waiting for databases...${NC}"
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 300); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    if [ "$i" -eq 300 ]; then
-        echo -e " ${RED}timeout (status: $STATUS)${NC}"
-        exit 1
-    fi
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # -------------------------------------------------------
 # Step 3: Create fixture repo + start server

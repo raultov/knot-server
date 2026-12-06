@@ -20,8 +20,8 @@
 #          touching the registry, and a repo left in an in-progress status
 #          with no worker holding its lock is re-enqueued on its own.
 #
-# Follows the conventions of run_e2e.sh: spins up the shared Qdrant + Neo4j
-# e2e containers, runs the server against a local fixture bare repo, and drives
+# Follows the conventions of run_e2e.sh: uses the shared Qdrant + Neo4j e2e
+# databases (tests/lib/e2e_db.sh), runs the server against a local fixture bare repo, and drives
 # everything through the public REST API + on-disk workspace inspection.
 
 set -e
@@ -39,7 +39,8 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/neo4j_query.sh
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-recovery-workspace-$$"
 SERVER_PORT=18081
@@ -69,7 +70,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     cp "$SERVER_LOG" "$SCRIPT_DIR/.last-recovery-e2e-server.log" 2>/dev/null || true
     rm -f "$SERVER_LOG"
@@ -85,20 +86,6 @@ fail() {
     echo "Server log tail:"
     tail -40 "$SERVER_LOG" 2>/dev/null || true
     exit 1
-}
-
-wait_for_port() {
-    local port="$1" label="$2" max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for _ in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
 }
 
 # Build a bare git repo with real (parseable) fixture sources so the indexing
@@ -205,27 +192,13 @@ neo4j_entity_count() {
 }
 
 # -------------------------------------------------------
-# Step 1: containers
+# Step 1: databases (tests/lib/e2e_db.sh)
 # -------------------------------------------------------
-echo -e "${YELLOW}[1/5] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+echo -e "${YELLOW}[1/5] Starting databases...${NC}"
+e2e_db_up || exit 1
 
 echo -e "${YELLOW}[2/5] Waiting for databases...${NC}"
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 60); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    [ "$i" -eq 60 ] && { echo -e " ${RED}timeout (status: $STATUS)${NC}"; exit 1; }
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # -------------------------------------------------------
 # Step 2: fixtures + server

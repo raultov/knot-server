@@ -31,7 +31,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/knot_server_bin.sh
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-guard-e2e-workspace-$$"
 SERVER_PORT=18081
 BASE_URL="http://localhost:$SERVER_PORT"
@@ -40,7 +41,7 @@ SERVER_PID=""
 
 # Pre-flight: a leaked knot-server on the port would make every check pass
 # against the WRONG process (its config happens to be compatible).
-if nc -z localhost "$SERVER_PORT" 2>/dev/null; then
+if e2e_port_open "$SERVER_PORT"; then
     echo -e "${RED}Port $SERVER_PORT already in use (leaked knot-server? kill it first)${NC}" >&2
     exit 1
 fi
@@ -62,26 +63,11 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     cp "$SERVER_LOG" "$SCRIPT_DIR/.last-guard-e2e-server.log" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    for i in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e "  ${GREEN}$label ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e "  ${RED}$label timeout${NC}" >&2
-    return 1
-}
 
 start_server() {
     KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
@@ -99,24 +85,8 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}Start-up Embed Guard E2E Test${NC}"
 echo -e "${GREEN}========================================${NC}"
 
-echo -e "${YELLOW}[1/6] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
-wait_for_port 17687 "Neo4j" 60 || fail "neo4j"
-wait_for_port 16334 "Qdrant (gRPC)" 30 || fail "qdrant"
-wait_for_port 16333 "Qdrant (REST)" 30 || fail "qdrant"
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 60); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e "  ${GREEN}healthy${NC}"
-        break
-    fi
-    [ "$i" -eq 60 ] && { echo -e "  ${RED}timeout (status: $STATUS)${NC}"; exit 1; }
-    sleep 1
-done
-sleep 3
+echo -e "${YELLOW}[1/6] Starting databases...${NC}"
+e2e_db_start || fail "Neo4j and Qdrant are not ready"
 
 echo -e "${YELLOW}[2/6] Building server + creating a 384-dim collection...${NC}"
 cd "$PROJECT_ROOT"
@@ -135,7 +105,7 @@ curl -sf -X PUT "$QDRANT_HTTP/collections/knot_entities" \
 echo -e "${YELLOW}[3/6] Scenario 1: MiniLM default against the 384-dim collection${NC}"
 start_server
 OK=1
-for i in $(seq 1 120); do
+for _ in $(seq 1 120); do
     if curl -sf "$BASE_URL/api/health" >/dev/null 2>&1; then
         OK=0
         break

@@ -9,6 +9,11 @@
 # (~5s), so every Jaeger assertion polls with a deadline instead of asserting
 # immediately after the request — this is the main source of tracing-e2e
 # flakiness, hence the generous poll windows.
+#
+# With KNOT_E2E_EXTERNAL_DB=1 the suite uses a Jaeger already up on 24317
+# (OTLP) and 26686 (query) and, when none answers, exits 77 (skipped). Its
+# assertions only accept spans of this run, so a Jaeger left up by an
+# earlier run cannot make it pass.
 
 set -e
 set -u
@@ -23,7 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/knot_server_bin.sh
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-tracing-e2e-$$"
 SERVER_PORT=18086
 SERVER_PID=""
@@ -62,7 +68,7 @@ cleanup() {
     local exit_code=$?
     stop_server
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
 
@@ -76,22 +82,6 @@ cleanup() {
     exit "$exit_code"
 }
 trap cleanup EXIT INT TERM
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for _ in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
-}
 
 # Poll a URL until its body contains all given needles, or a deadline elapses.
 # Usage: poll_until <url> <deadline_secs> <needle> [needle...]
@@ -154,33 +144,20 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server Distributed Tracing E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
-# ── Step 1: Start Docker containers ──────────────────────────
-echo -e "\n${YELLOW}[1/3] Starting Docker containers (neo4j, qdrant, jaeger)...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+# ── Step 1: Start the backends (tests/lib/e2e_db.sh) ────────
+echo -e "\n${YELLOW}[1/3] Starting backends (neo4j, qdrant, jaeger)...${NC}"
+# Databases that are already up may come without a Jaeger: nothing to test.
+if e2e_db_external && ! e2e_jaeger_ready; then
+    echo -e "${YELLOW}SKIPPED${NC} — KNOT_E2E_EXTERNAL_DB=1 and no Jaeger answers on localhost:$E2E_JAEGER_OTLP_PORT (OTLP) and $E2E_JAEGER_QUERY (query API)"
+    exit "$E2E_SKIPPED"
+fi
+e2e_db_up || exit 1
 
 # ── Step 2: Wait for backends ────────────────────────────────
 echo -e "${YELLOW}[2/3] Waiting for backends...${NC}"
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-wait_for_port 24317 "Jaeger OTLP gRPC" 60
-wait_for_port 26686 "Jaeger query API" 60
-
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 300); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    if [ "$i" -eq 300 ]; then
-        echo -e " ${RED}timeout (status: $STATUS)${NC}"
-        exit 1
-    fi
-    sleep 1
-done
-sleep 3
+e2e_wait_port "$E2E_JAEGER_OTLP_PORT" "Jaeger OTLP gRPC" 60 || exit 1
+e2e_wait_port "$E2E_JAEGER_QUERY_PORT" "Jaeger query API" 60 || exit 1
+e2e_db_ready || exit 1
 
 # ── Step 3: Build + start server, run tracing tests ─────────
 echo -e "${YELLOW}[3/3] Building server + running tracing tests...${NC}"
@@ -193,6 +170,10 @@ ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 
 knot_server_build_bin || exit 1
 
+# A Jaeger left up by an earlier run (KNOT_E2E_EXTERNAL_DB=1) already lists
+# knot-server and keeps its traces: trace searches only look at spans that
+# started after this point (Jaeger's start= is in microseconds).
+RUN_START_US="$(date +%s)000000"
 start_server "true"
 
 # ── Test A: service registers in Jaeger ──────────────────────
@@ -200,10 +181,15 @@ echo -e "\n${CYAN}Test A: knot-server appears in Jaeger's service list${NC}"
 for _ in $(seq 1 5); do
     curl -sf "$BASE_URL/api/health" >/dev/null 2>&1 || true
 done
-if poll_until "$JAEGER_QUERY/api/services" 40 '"knot-server"' >/dev/null; then
-    pass "knot-server registered as a Jaeger service"
+TRACES_A_URL="$(curl -Gs -o /dev/null -w '%{url_effective}' \
+    "$JAEGER_QUERY/api/traces" \
+    --data-urlencode "service=knot-server" \
+    --data-urlencode "start=$RUN_START_US")"
+if poll_until "$JAEGER_QUERY/api/services" 40 '"knot-server"' >/dev/null \
+    && poll_until "$TRACES_A_URL" 40 '"traceID"' >/dev/null; then
+    pass "knot-server registered as a Jaeger service with spans of this run"
 else
-    fail "knot-server did not appear in $JAEGER_QUERY/api/services within deadline"
+    fail "knot-server did not appear in $JAEGER_QUERY/api/services with spans of this run within deadline"
     curl -s "$JAEGER_QUERY/api/services" || true
 fi
 
@@ -214,7 +200,8 @@ curl -sf "$BASE_URL/api/repos" >/dev/null 2>&1 || true
 TRACES_B_URL="$(curl -Gs -o /dev/null -w '%{url_effective}' \
     "$JAEGER_QUERY/api/traces" \
     --data-urlencode "service=knot-server" \
-    --data-urlencode "operation=GET /api/repos")"
+    --data-urlencode "operation=GET /api/repos" \
+    --data-urlencode "start=$RUN_START_US")"
 if poll_until "$TRACES_B_URL" 40 'http.route' >/dev/null; then
     pass "root span exposes http.route attribute"
 else
@@ -229,7 +216,8 @@ fi
 
 # ── Test C: W3C traceparent propagation over the wire ────────
 echo -e "\n${CYAN}Test C: inbound W3C traceparent becomes the span's parent trace${NC}"
-TRACE_ID="0af7651916cd43dd8448eb211c80319c"
+# A trace id of this run: a fixed one would find an earlier run's trace.
+TRACE_ID="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 curl -sf -H "traceparent: 00-${TRACE_ID}-b7ad6b7169203331-01" \
     "$BASE_URL/api/repos" >/dev/null 2>&1 || true
 if poll_until "$JAEGER_QUERY/api/traces/${TRACE_ID}" 40 "\"traceID\"" "knot-server" >/dev/null; then
