@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-06
+
 ### Security
 - **Files symlinked into a cloned repository are no longer indexed** (knot 1.18.0, [#23](https://github.com/raultov/knot-server/issues/23)). knot followed a file symlink, so a repository could link to a file outside it (`/etc/passwd`, another repository's mirror under `KNOT_WORKSPACE_DIR`) and its content came back from search and explore over REST and `/mcp`. Local-path repositories were already safe, since the local sync skips symlinks; clones were not. Now only regular files are indexed, and symlinks to files inside the repository are skipped as duplicates. Content indexed through a symlink before the upgrade stays searchable until its repository's next sync, which removes it (verified: index with 0.11.1, restart on this version against the same stores, `POST /api/repos/{id}/sync` without re-registering). After upgrading, sync every repository instead of waiting for the max-age re-index.
 
