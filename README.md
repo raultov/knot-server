@@ -974,7 +974,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. |
 | `KNOT_SERVER_POLL_INTERVAL_SECS` | `86400` (24h) | How often the background scheduler runs |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed |
-| `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. A lock file that a live worker still holds is never removed, however old. |
+| `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. Only a repository still in `cloning` / `pulling` / `indexing` can have an orphaned lock: its lock file is removed and the repository re-queued. A lock file that a live worker still holds is never removed, however old, and the file every finished job leaves on an idle repository is left alone. |
 | `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS` | `60` | How often the server looks for repositories stuck in `cloning` / `pulling` / `indexing` with no worker holding their lock (left by a crashed node). A repository seen stuck on two consecutive checks is re-enqueued. Must be at least `1`. |
 | `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. |
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |

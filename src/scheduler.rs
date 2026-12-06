@@ -116,9 +116,13 @@ fn requeue_stuck_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
     true
 }
 
-/// Remove a stale lock, re-queue the repo, and enqueue a Pull job. Returns
-/// `Some(enqueued)` when a stale lock was found (regardless of whether the
-/// channel send succeeded), `None` when the lock is absent or not yet stale.
+/// Remove a stale lock, re-queue the repo, and enqueue its recovery job.
+/// Returns `Some(enqueued)` when a stale lock was found (regardless of whether
+/// the channel send succeeded), `None` when there is no orphaned lock.
+///
+/// Every job leaves its lock file behind, unlocked, so an old lock file only
+/// means a crashed job when the repo is still in `cloning` / `pulling` /
+/// `indexing`. On an idle repo it is the last job's file (issue #22).
 fn recover_stale_lock(
     state: &Arc<AppState>,
     repo: &crate::models::RepoEntry,
@@ -127,7 +131,11 @@ fn recover_stale_lock(
 ) -> Option<bool> {
     // An old lock file can still be held by a long job: removing it would let
     // another node lock a new file at the same path and index concurrently.
-    if !lock_path.exists() || !is_lock_stale(lock_path, threshold) || is_lock_held(lock_path) {
+    if !is_in_progress(&repo.status)
+        || !lock_path.exists()
+        || !is_lock_stale(lock_path, threshold)
+        || is_lock_held(lock_path)
+    {
         return None;
     }
     tracing::warn!(
@@ -136,28 +144,15 @@ fn recover_stale_lock(
         lock_path.display()
     );
     remove_stale_lock(lock_path);
-    {
-        let mut registry = state.registry.lock().unwrap();
-        let _ = registry.update_status(&repo.id, RepoStatus::Queued);
-    }
-    let job = IndexJob::Pull {
-        repo_id: repo.id.clone(),
-    };
-    if state.job_tx.try_send(job).is_err() {
-        let mut registry = state.registry.lock().unwrap();
-        let _ = registry.update_status(&repo.id, RepoStatus::Pending);
-        Some(false)
-    } else {
-        Some(true)
-    }
+    Some(requeue_stuck_repo(state, repo))
 }
 
-/// Pick up a `Pending` repo that has no lock and enqueue it. The `Pending →
-/// Queued` transition is a CAS so duplicate enqueues are impossible. Returns
-/// `true` when a job was successfully enqueued.
+/// Pick up a `Pending` repo whose lock nobody holds and enqueue it. The
+/// `Pending → Queued` transition is a CAS so duplicate enqueues are
+/// impossible. Returns `true` when a job was successfully enqueued.
 ///
-/// The caller is responsible for verifying `status == Pending && !lock_exists`
-/// before calling this function.
+/// The caller is responsible for verifying `status == Pending` and that the
+/// lock is not held before calling this function.
 fn pickup_pending_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
     let job = recovery_job(repo);
     let mut registry = state.registry.lock().unwrap();
@@ -261,7 +256,9 @@ fn run_scheduler_iteration(
             continue;
         }
 
-        if repo.status == RepoStatus::Pending && !lock_path.exists() {
+        // The lock file outlives every job, so only a live holder matters
+        // (issue #21).
+        if repo.status == RepoStatus::Pending && !is_lock_held(&lock_path) {
             if pickup_pending_repo(state, repo) {
                 jobs_enqueued += 1;
             }
@@ -547,6 +544,98 @@ mod tests {
             Some(true),
             "an old lock nobody holds is still recovered"
         );
+        assert_eq!(status_of(&state, "long"), RepoStatus::Queued);
+        assert!(rx.try_recv().is_ok(), "the recovery job is enqueued");
+    }
+
+    /// The lock file a finished job leaves behind, unlocked, `age` old.
+    fn leave_old_lock(workspace: &Path, id: &str, age: Duration) -> std::path::PathBuf {
+        let lock_path = repo_lock_path(workspace, id);
+        drop(crate::locking::acquire_file_lock(&lock_path).unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        lock_path
+    }
+
+    /// Issue #22: an idle repo's old lock file is not an orphaned job.
+    #[tokio::test]
+    async fn test_recover_stale_lock_leaves_an_idle_repo_alone() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        let lock_path = leave_old_lock(&workspace, "idle", Duration::from_secs(7200));
+        let threshold = Duration::from_secs(3600);
+
+        for status in [RepoStatus::Indexed, RepoStatus::Error, RepoStatus::Queued] {
+            add_repo(&state, &workspace, "idle", status.clone());
+            let repo = state.registry.lock().unwrap().get("idle").unwrap().clone();
+            assert_eq!(
+                recover_stale_lock(&state, &repo, &lock_path, threshold),
+                None,
+                "a {status} repo has no orphaned lock"
+            );
+            assert_eq!(status_of(&state, "idle"), status);
+        }
+        assert!(lock_path.exists());
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Issue #22: a whole scheduler pass does not re-index an idle repo
+    /// before its max age because of the lock file its last job left.
+    #[tokio::test]
+    async fn test_scheduler_iteration_ignores_an_idle_repos_old_lock_file() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        let mut repo = make_repo("idle", &workspace.join("idle"), RepoStatus::Indexed);
+        repo.last_indexed = Some(crate::time_utils::chrono_now());
+        state.registry.lock().unwrap().add_or_replace(repo).unwrap();
+        leave_old_lock(&workspace, "idle", Duration::from_secs(10));
+
+        for _ in 0..3 {
+            run_scheduler_iteration(&state, 3, 86_400);
+        }
+        assert_eq!(status_of(&state, "idle"), RepoStatus::Indexed);
+        assert!(rx.try_recv().is_err(), "an idle repo is not re-indexed");
+    }
+
+    /// Issue #21: a repo left `Pending` by a full queue is picked up although
+    /// the lock file of the job that just ended is still on disk.
+    #[tokio::test]
+    async fn test_scheduler_iteration_picks_up_a_pending_repo_with_a_lock_file() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        add_repo(&state, &workspace, "pend", RepoStatus::Pending);
+        leave_old_lock(&workspace, "pend", Duration::ZERO);
+
+        run_scheduler_iteration(&state, 3600, 86_400);
+        assert_eq!(status_of(&state, "pend"), RepoStatus::Queued);
+        match rx.try_recv() {
+            Ok(IndexJob::Clone { repo_id }) => assert_eq!(repo_id, "pend"),
+            other => panic!("expected a Clone job for 'pend', got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_iteration_leaves_a_pending_repo_with_a_held_lock() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        add_repo(&state, &workspace, "pend", RepoStatus::Pending);
+        let _held = crate::locking::acquire_file_lock(&repo_lock_path(&workspace, "pend")).unwrap();
+
+        run_scheduler_iteration(&state, 3600, 86_400);
+        assert_eq!(status_of(&state, "pend"), RepoStatus::Pending);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
