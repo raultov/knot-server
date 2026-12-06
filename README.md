@@ -315,7 +315,7 @@ cargo dupes check                           # Code duplication check
 
 #### E2E suites
 
-`./tests/run_all_e2e.sh` (or `make e2e`) runs the nine suites in `tests/`. By
+`./tests/run_all_e2e.sh` (or `make e2e`) runs the ten suites in `tests/`. By
 default it builds `target/debug/knot-server`, starts Neo4j, Qdrant and Jaeger
 once with `tests/docker-compose.e2e.yml` and removes them at the end. Each
 suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over
@@ -347,9 +347,9 @@ KNOT_E2E_EXTERNAL_DB=1 ./tests/run_reindex_recovery_e2e.sh   # one suite
 
 Each suite **empties** these databases when it starts (every Neo4j node,
 constraint and index but the built-in LOOKUP ones, every Qdrant collection)
-and leaves them running, so do not point it at data you want to keep. Without a Jaeger on those ports the
-tracing suite reports itself skipped, which `run_all_e2e.sh` lists apart from
-the passed and failed suites.
+and leaves them running, so do not point it at data you want to keep. Without
+a Jaeger on those ports the tracing suite reports itself skipped, which
+`run_all_e2e.sh` lists apart from the passed and failed suites.
 
 Releases are cut by `cargo-dist` from `.github/workflows/release.yml` on every `vX.Y.Z` tag.
 After `announce` publishes the GitHub Release, the hand-written `notify-site` job sends a
@@ -877,7 +877,10 @@ Verified with ONNX Runtime 1.28.0 on an Intel Celeron J3455 (SSE4.2, no AVX):
 knot 1.16.0's `ort-load-dynamic` builds on Debian 12 (glibc 2.36) and indexes,
 searches and resolves callers (through knot-lite 0.7.0). knot-server 0.9.8 ran
 on the same host with the equivalent hand-made `ort` change this feature
-replaces.
+replaces. With knot 1.18.0, a `--features ort-load-dynamic` release build
+loading ONNX Runtime 1.31.0 from the NuGet package passes
+`tests/run_index_lifecycle_e2e.sh` (indexing, search, explore, incremental
+sync) on x86-64 Linux; it has not been re-run on a CPU without AVX.
 
 ###  Convenience Scripts
 
