@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/knot_server_bin.sh
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/neo4j_query.sh
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-workspace-$$"
@@ -231,11 +233,9 @@ done
 
 # ── Test B0: Composite index entity_repo_fqn created at startup ──
 echo -e "\n${CYAN}Test B0: Composite index entity_repo_fqn created on startup${NC}"
-NEO4J_PASS="${NEO4J_PASSWORD:-e2e_test_password}"
-IDX_CHECK=$(docker exec knot_server_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASS" \
-    "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name" 2>/dev/null \
-    | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/' || echo "")
-if echo "$IDX_CHECK" | grep -q "entity_repo_fqn"; then
+IDX_QUERY="SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name"
+IDX_CHECK=$(neo4j_query_value "$IDX_QUERY") || IDX_CHECK="(Neo4j query failed)"
+if [ "$IDX_CHECK" = "entity_repo_fqn" ]; then
     echo -e "${GREEN}PASS${NC} — entity_repo_fqn index found after server startup"
 else
     echo -e "${RED}FAIL${NC} — entity_repo_fqn index NOT found in SHOW INDEXES"
@@ -899,29 +899,11 @@ fi
 
 # Test O: Verify database cleanup after delete
 echo -e "\n${CYAN}Test O: Neo4j/Qdrant cleanup after delete${NC}"
-NEO4J_PASS="${NEO4J_PASSWORD:-e2e_test_password}"
-NEO4J_PORT="${NEO4J_PORT:-17687}"
-
-check_neo4j_cleanup() {
-    local container="$1"
-    local output
-    output=$(docker exec "$container" cypher-shell -u neo4j -p "$NEO4J_PASS" \
-        "MATCH (e:Entity {repo_name: '$REPO_ID'}) RETURN count(e) AS cnt" 2>/dev/null) || return 1
-    echo "$output" | grep -o '[0-9]\+' | head -1
-}
-
-NEO4J_COUNT=""
-for container in knot_server_neo4j_e2e knot-server-neo4j-1; do
-    if docker ps --format '{{.Names}}' | grep -q "^${container}$"; then
-        NEO4J_COUNT=$(check_neo4j_cleanup "$container")
-        if [ -n "$NEO4J_COUNT" ]; then
-            break
-        fi
-    fi
-done
+NEO4J_COUNT=$(neo4j_query_value "MATCH (e:Entity {repo_name: '$REPO_ID'}) RETURN count(e) AS cnt") || NEO4J_COUNT=""
 
 if [ -z "$NEO4J_COUNT" ]; then
-    echo -e "  ${YELLOW}SKIP${NC} — cypher-shell not available or container not running"
+    echo -e "${RED}FAIL${NC} — cannot count the Neo4j entities of '$REPO_ID'"
+    exit 1
 elif [ "$NEO4J_COUNT" -eq 0 ]; then
     echo -e "${GREEN}PASS${NC} — Neo4j entities cleaned ($NEO4J_COUNT remaining)"
 else
@@ -1050,10 +1032,8 @@ echo "  Server restarted, waiting for recovery to index '$RECOVERY_Q_ID'..."
 
 # ── Test Qa: Composite index survives restart (migration test) ──
 echo -e "\n${CYAN}Test Qa: entity_repo_fqn index survives server restart${NC}"
-IDX_AFTER_RESTART=$(docker exec knot_server_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASS" \
-    "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name" 2>/dev/null \
-    | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/' || echo "")
-if echo "$IDX_AFTER_RESTART" | grep -q "entity_repo_fqn"; then
+IDX_AFTER_RESTART=$(neo4j_query_value "$IDX_QUERY") || IDX_AFTER_RESTART="(Neo4j query failed)"
+if [ "$IDX_AFTER_RESTART" = "entity_repo_fqn" ]; then
     echo -e "${GREEN}PASS${NC} — index survived restart (IF NOT EXISTS migration works)"
 else
     echo -e "${RED}FAIL${NC} — entity_repo_fqn index lost after server restart"
