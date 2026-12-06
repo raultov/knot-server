@@ -21,7 +21,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 CROSS_FIXTURE_DIR="$SCRIPT_DIR/fixtures/cross_repo"
 WORKSPACE_DIR="/tmp/knot-crossrepo-e2e-$$"
 SERVER_PORT=18087
@@ -54,7 +57,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
 
@@ -73,48 +76,13 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server Cross-Repo Scope E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
-# ── Step 1: Start Docker containers ──────────────────────────
-echo -e "\n${YELLOW}[1/5] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+# ── Step 1: Start the databases (tests/lib/e2e_db.sh) ───────
+echo -e "\n${YELLOW}[1/5] Starting databases...${NC}"
+e2e_db_up || exit 1
 
-# ── Step 2: Wait for databases ───────────────────────────────
+# ── Step 2: Wait for databases (emptied when external) ──────
 echo -e "${YELLOW}[2/5] Waiting for databases...${NC}"
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for i in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
-}
-
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 300); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    if [ "$i" -eq 300 ]; then
-        echo -e " ${RED}timeout (status: $STATUS)${NC}"
-        exit 1
-    fi
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # ── Step 3: Build fixture repos + start server ───────────────
 echo -e "${YELLOW}[3/5] Building fixture repos + server...${NC}"
@@ -159,7 +127,7 @@ FIXTURE_B=$(create_fixture_bare_repo "$CROSS_FIXTURE_DIR/repo_b" "cross-repo-b")
 echo "  Fixture repo A: $FIXTURE_A"
 echo "  Fixture repo B: $FIXTURE_B"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 # Start knot-server with the canonical environment. Used for the initial
 # start and for the Group G restart so both runs share identical settings.
@@ -172,13 +140,13 @@ start_knot_server() {
     KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
     KNOT_SERVER_QUEUE_CAPACITY=4 \
     RUST_LOG="${RUST_LOG:-info}" \
-        "$PROJECT_ROOT/target/debug/knot-server" >> "$SERVER_LOG" 2>&1 &
+        "$KNOT_SERVER_BIN" >> "$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
 }
 
 wait_server_up() {
     local max_wait="${1:-90}"
-    for i in $(seq 1 "$max_wait"); do
+    for _ in $(seq 1 "$max_wait"); do
         if curl -sf "$BASE_URL/api/health" >/dev/null 2>&1; then
             return 0
         fi
@@ -204,8 +172,8 @@ echo -e "${YELLOW}[4/5] Registering fixture repos + waiting for indexing...${NC}
 wait_indexed() {
     local repo_id="$1"
     local max_wait="${2:-120}"
-    local i status last
-    for i in $(seq 1 "$max_wait"); do
+    local status last
+    for _ in $(seq 1 "$max_wait"); do
         status=$(curl -sf "$BASE_URL/api/repos/$repo_id" 2>/dev/null | jq -r '.status' 2>/dev/null || echo "")
         last=$(curl -sf "$BASE_URL/api/repos/$repo_id" 2>/dev/null | jq -r '.last_indexed // ""' 2>/dev/null || echo "")
         if [ "$status" = "indexed" ] && [ -n "$last" ] && [ "$last" != "null" ]; then

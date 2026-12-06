@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # E2E Integration Test for knot-server
-# Spins up Qdrant + Neo4j containers, runs server, tests full lifecycle
-# with real git clone + indexing using a local fixture bare repo.
+# Starts Qdrant + Neo4j (or empties the external ones, see tests/lib/e2e_db.sh),
+# runs server, tests full lifecycle with real git clone + indexing using a
+# local fixture bare repo.
 
 set -e
 set -u
@@ -14,7 +15,12 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/neo4j_query.sh
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-workspace-$$"
 SERVER_PORT=18080
@@ -42,7 +48,7 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -rf "$LOCAL_SOURCE_ROOT" 2>/dev/null || true
     cp /tmp/knot-server-e2e.log "$SCRIPT_DIR/.last-e2e-server.log" 2>/dev/null || true
@@ -55,22 +61,6 @@ cleanup() {
     exit $exit_code
 }
 trap cleanup EXIT INT TERM
-
-wait_for_port() {
-    local port="$1"
-    local label="$2"
-    local max_wait="${3:-60}"
-    echo -n "  Waiting for $label (port $port)..."
-    for i in $(seq 1 "$max_wait"); do
-        if nc -z localhost "$port" 2>/dev/null; then
-            echo -e " ${GREEN}ready${NC}"
-            return 0
-        fi
-        sleep 1
-    done
-    echo -e " ${RED}timeout${NC}"
-    return 1
-}
 
 # Trigger POST /sync on a repo and wait for the NEW sync to complete.
 # Polling status=="indexed" alone is racy: right after the 202 the worker
@@ -157,34 +147,16 @@ create_fixture_repo() {
 }
 
 # -------------------------------------------------------
-# Step 1: Start Docker containers
+# Step 1: Start the databases (tests/lib/e2e_db.sh)
 # -------------------------------------------------------
-echo -e "${YELLOW}[1/7] Starting Docker containers...${NC}"
-cd "$SCRIPT_DIR"
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+echo -e "${YELLOW}[1/7] Starting databases...${NC}"
+e2e_db_up || exit 1
 
 # -------------------------------------------------------
-# Step 2: Wait for databases
+# Step 2: Wait for databases (emptied when external)
 # -------------------------------------------------------
 echo -e "${YELLOW}[2/7] Waiting for databases...${NC}"
-wait_for_port 17687 "Neo4j" 60
-wait_for_port 16334 "Qdrant" 30
-
-echo -n "  Waiting for Neo4j health check..."
-for i in $(seq 1 300); do
-    STATUS=$(docker inspect --format='{{.State.Health.Status}}' knot_server_neo4j_e2e 2>/dev/null || echo "unknown")
-    if [ "$STATUS" = "healthy" ]; then
-        echo -e " ${GREEN}healthy${NC}"
-        break
-    fi
-    if [ "$i" -eq 300 ]; then
-        echo -e " ${RED}timeout (status: $STATUS)${NC}"
-        exit 1
-    fi
-    sleep 1
-done
-sleep 3
+e2e_db_ready || exit 1
 
 # -------------------------------------------------------
 # Step 3: Create fixture repo + start server
@@ -201,7 +173,7 @@ echo "  Fixture repo: $FIXTURE_REPO"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_server_build_bin || exit 1
 
 KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
 KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
@@ -211,7 +183,7 @@ KNOT_SERVER_PORT="$SERVER_PORT" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_SERVER_QUEUE_CAPACITY="${KNOT_SERVER_QUEUE_CAPACITY:-4}" \
 RUST_LOG="${RUST_LOG:-info}" \
-   "$PROJECT_ROOT/target/debug/knot-server" >/tmp/knot-server-e2e.log 2>&1 &
+   "$KNOT_SERVER_BIN" >/tmp/knot-server-e2e.log 2>&1 &
 SERVER_PID=$!
 
 echo "Waiting for knot-server on port $SERVER_PORT..."
@@ -229,11 +201,9 @@ done
 
 # ── Test B0: Composite index entity_repo_fqn created at startup ──
 echo -e "\n${CYAN}Test B0: Composite index entity_repo_fqn created on startup${NC}"
-NEO4J_PASS="${NEO4J_PASSWORD:-e2e_test_password}"
-IDX_CHECK=$(docker exec knot_server_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASS" \
-    "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name" 2>/dev/null \
-    | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/' || echo "")
-if echo "$IDX_CHECK" | grep -q "entity_repo_fqn"; then
+IDX_QUERY="SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name"
+IDX_CHECK=$(neo4j_query_value "$IDX_QUERY") || IDX_CHECK="(Neo4j query failed)"
+if [ "$IDX_CHECK" = "entity_repo_fqn" ]; then
     echo -e "${GREEN}PASS${NC} — entity_repo_fqn index found after server startup"
 else
     echo -e "${RED}FAIL${NC} — entity_repo_fqn index NOT found in SHOW INDEXES"
@@ -897,29 +867,11 @@ fi
 
 # Test O: Verify database cleanup after delete
 echo -e "\n${CYAN}Test O: Neo4j/Qdrant cleanup after delete${NC}"
-NEO4J_PASS="${NEO4J_PASSWORD:-e2e_test_password}"
-NEO4J_PORT="${NEO4J_PORT:-17687}"
-
-check_neo4j_cleanup() {
-    local container="$1"
-    local output
-    output=$(docker exec "$container" cypher-shell -u neo4j -p "$NEO4J_PASS" \
-        "MATCH (e:Entity {repo_name: '$REPO_ID'}) RETURN count(e) AS cnt" 2>/dev/null) || return 1
-    echo "$output" | grep -o '[0-9]\+' | head -1
-}
-
-NEO4J_COUNT=""
-for container in knot_server_neo4j_e2e knot-server-neo4j-1; do
-    if docker ps --format '{{.Names}}' | grep -q "^${container}$"; then
-        NEO4J_COUNT=$(check_neo4j_cleanup "$container")
-        if [ -n "$NEO4J_COUNT" ]; then
-            break
-        fi
-    fi
-done
+NEO4J_COUNT=$(neo4j_query_value "MATCH (e:Entity {repo_name: '$REPO_ID'}) RETURN count(e) AS cnt") || NEO4J_COUNT=""
 
 if [ -z "$NEO4J_COUNT" ]; then
-    echo -e "  ${YELLOW}SKIP${NC} — cypher-shell not available or container not running"
+    echo -e "${RED}FAIL${NC} — cannot count the Neo4j entities of '$REPO_ID'"
+    exit 1
 elif [ "$NEO4J_COUNT" -eq 0 ]; then
     echo -e "${GREEN}PASS${NC} — Neo4j entities cleaned ($NEO4J_COUNT remaining)"
 else
@@ -978,7 +930,7 @@ start_recovery_server() {
     KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS=2 \
     KNOT_SERVER_QUEUE_CAPACITY=4 \
     RUST_LOG=info \
-        "$PROJECT_ROOT/target/debug/knot-server" > "$logfile" 2>&1 &
+        "$KNOT_SERVER_BIN" > "$logfile" 2>&1 &
     SERVER_PID=$!
 
     for i in $(seq 1 90); do
@@ -1048,10 +1000,8 @@ echo "  Server restarted, waiting for recovery to index '$RECOVERY_Q_ID'..."
 
 # ── Test Qa: Composite index survives restart (migration test) ──
 echo -e "\n${CYAN}Test Qa: entity_repo_fqn index survives server restart${NC}"
-IDX_AFTER_RESTART=$(docker exec knot_server_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASS" \
-    "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name" 2>/dev/null \
-    | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/' || echo "")
-if echo "$IDX_AFTER_RESTART" | grep -q "entity_repo_fqn"; then
+IDX_AFTER_RESTART=$(neo4j_query_value "$IDX_QUERY") || IDX_AFTER_RESTART="(Neo4j query failed)"
+if [ "$IDX_AFTER_RESTART" = "entity_repo_fqn" ]; then
     echo -e "${GREEN}PASS${NC} — index survived restart (IF NOT EXISTS migration works)"
 else
     echo -e "${RED}FAIL${NC} — entity_repo_fqn index lost after server restart"

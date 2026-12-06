@@ -20,7 +20,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-cluster-e2e-$$"
 SERVER_A_PORT=18081
 SERVER_A_PID=""
@@ -78,7 +81,7 @@ cleanup() {
         wait "$SERVER_B_PID" 2>/dev/null || true
     fi
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$SHARED_WORKSPACE" 2>/dev/null || true
     exit "$exit_code"
 }
@@ -90,11 +93,10 @@ echo -e "${GREEN}knot-server Cluster Coordination E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
 # ── Step 0: Setup ────────────────────────────────────────────────
-echo -e "\n${YELLOW}[0/5] Setup: containers, fixtures, build...${NC}"
+echo -e "\n${YELLOW}[0/5] Setup: databases, fixtures, build...${NC}"
 
-# Start Docker containers
-docker compose -f "$COMPOSE_FILE" up -d --wait > /dev/null 2>&1
-echo "  Docker containers up"
+# Start the databases (tests/lib/e2e_db.sh)
+e2e_db_start || exit 1
 
 # Create fixture bare repos (3 independent repos with at least 1 commit each)
 FIXTURES_ROOT="$SHARED_WORKSPACE/fixtures"
@@ -143,8 +145,8 @@ mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$SHARED_WORKSPACE/fastembed_cache"
 
 # Build the server binary
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
-BINARY="$PROJECT_ROOT/target/debug/knot-server"
+knot_server_build_bin || exit 1
+BINARY="$KNOT_SERVER_BIN"
 
 # ── Step 1: Start Instance A ─────────────────────────────────────
 echo -e "\n${YELLOW}[1/5] Starting Instance A (port $SERVER_A_PORT)...${NC}"

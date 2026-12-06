@@ -34,7 +34,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+# shellcheck source=lib/knot_server_bin.sh
+source "$SCRIPT_DIR/lib/knot_server_bin.sh"
+# shellcheck source=lib/e2e_db.sh
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-mcp-e2e-$$"
 SERVER_A_PORT=18081
 SERVER_B_PORT=18082
@@ -117,7 +120,7 @@ cleanup() {
         fi
     done
     cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    e2e_db_down
     rm -rf "$SHARED_WORKSPACE" 2>/dev/null || true
     rm -rf "$TMP" 2>/dev/null || true
     rm -f "$LOG_A" "$LOG_B" 2>/dev/null || true
@@ -130,12 +133,10 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server MCP Endpoint E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
-# ── Setup: containers, fixture repo, build ───────────────────────
-echo -e "\n${YELLOW}[0/6] Setup: containers, fixture repo, build...${NC}"
+# ── Setup: databases, fixture repo, build ────────────────────────
+echo -e "\n${YELLOW}[0/6] Setup: databases, fixture repo, build...${NC}"
 
-docker compose -f "$COMPOSE_FILE" down -v > /dev/null 2>&1 || true
-docker compose -f "$COMPOSE_FILE" up -d --wait > /dev/null 2>&1
-echo "  Docker containers up"
+e2e_db_start || exit 1
 
 # Fixture repo: a local bare repo with the shared fixture sources.
 FIXTURES_ROOT="$SHARED_WORKSPACE/fixtures"
@@ -162,8 +163,8 @@ mkdir -p "$SHARED_WORKSPACE/repos"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$SHARED_WORKSPACE/fastembed_cache"
 
-cargo build 2>&1 | grep -E "(Compiling|Finished|error)" || true
-BINARY="$PROJECT_ROOT/target/debug/knot-server"
+knot_server_build_bin || exit 1
+BINARY="$KNOT_SERVER_BIN"
 
 start_server() {
     local port="$1"
