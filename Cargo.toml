@@ -64,9 +64,9 @@ hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
 neo4rs = "0.9.0-rc.10"
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-axum = "0.2"
-utoipa-swagger-ui = { version = "9", features = ["axum", "vendored"] }
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-axum = "0.3"
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 opentelemetry = "0.32"
