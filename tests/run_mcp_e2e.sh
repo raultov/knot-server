@@ -298,10 +298,14 @@ assert_no_session_header "$TMP/search-headers.txt" \
     "M2: no Mcp-Session-Id on tools/call search (node A)"
 
 cat > "$TMP/explore.json" <<'JSON'
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explore_file","arguments":{"path":"Greeter.java","repo_name":"mcp-fixture"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"Greeter.java","repo_name":"mcp-fixture"}}}
 JSON
 M2_EXPLORE_STATUS=$(mcp_post "$BASE_B" "$TMP/explore.json" "explore")
 assert_eq "$M2_EXPLORE_STATUS" "200" "M2: tools/call explore on node B returns 200"
+M2_EXPLORE_ISERROR=$(jq -r '.result.isError // false' "$TMP/explore-resp.json" 2>/dev/null || echo "parse-error")
+assert_eq "$M2_EXPLORE_ISERROR" "false" "M2: explore_file succeeds on node B"
+M2_EXPLORE_TEXT=$(jq -r '[.result.content[]? | select(.type=="text") | .text] | join("\n")' "$TMP/explore-resp.json" 2>/dev/null || echo "")
+assert_contains "$M2_EXPLORE_TEXT" "PoliteEnglishGreeter" "M2: explore_file lists the classes of Greeter.java"
 assert_no_session_header "$TMP/explore-headers.txt" \
     "M2: no Mcp-Session-Id on tools/call explore (node B)"
 
