@@ -1591,6 +1591,8 @@ spec:
 
 Any Pod can receive webhook events or sync requests; the shared workspace
 (`repos.json`, `.locks/<repo_id>.lock` files) ensures exactly-once processing per repository.
+Pods take turns writing `repos.json`: a write waits up to 10 s for another Pod's, which takes
+milliseconds.
 
 ---
 
