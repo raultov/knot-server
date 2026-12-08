@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **A crafted `path` sent to explore can no longer rewrite the Neo4j query** (knot 1.19.0, [#26](https://github.com/raultov/knot-server/issues/26), [#27](https://github.com/raultov/knot-server/issues/27)). `GET /api/repos/{id}/explore` and the `/mcp` `explore_file` tool wrote the path of their "did you mean" lookup into a Cypher string literal. The server has no authentication and every repository shares one Neo4j, so one request could rewrite the query, for example to delete every repository's entities. The path is now a query parameter. A filename with an apostrophe (`it's_util.py`) now gets its candidates too; it got none before.
+
+### Fixed
+- **A working tree registered by `file://` URL is indexed** ([#24](https://github.com/raultov/knot-server/issues/24)). The registration accepted it as a local working tree, but the sync got the raw URL, so every job ended in `error` with "Source path is not a directory: file://…". It now mirrors the directory the URL names, as the plain path does.
+- **A repository registered on a tag syncs, and follows the tag when it is moved** ([#25](https://github.com/raultov/knot-server/issues/25)). The first clone worked, but every sync and webhook push ended in `error` with "git reset failed with exit code: Some(128)": fetching a tag creates no `origin/<tag>` to reset to. A pull now fetches the tracked ref explicitly: a branch into `origin/<branch>` as before, a tag onto itself, forced so that a moved tag is followed. A name that is both a branch and a tag tracks the branch, as `git clone --branch` does.
+- **A cloned repository with a corrupt `.knot/index_state.json` syncs again** (knot 1.19.0). Every sync used to fail with "Failed to deserialize index state JSON" until the repository was re-registered. The run now indexes every file and writes the state again, as local repositories already did.
+- From knot 1.19.0 to 1.20.1, applied by the next sync that re-indexes the affected files:
+  - Java endpoint paths built from an `import static` constant resolve (`GET /api/v1/orders/{id}` instead of `GET /<BASE>/orders/{id}`), and follow an edit of the constants file alone.
+  - A Kotlin route whose top-level `const val` is declared in another file of its package resolves, also when a later push adds that file.
+  - `/deps` and `list_repo_dependencies` drop a dependency removed from a manifest. Its `DEPENDS_ON` edge used to stay.
+  - Re-indexing a C# class alone keeps its `EXTENDS`, `IMPLEMENTS` and `OVERRIDES` edges, and moving a file keeps the edges from its unchanged callers.
+  - A file deleted or edited while a sync indexes no longer fails the job or leaves the edit unindexed.
+  - `list_repo_dependencies` floors a negative `max_depth` to 1.
+- **The `/mcp` E2E check of `explore_file` explored nothing.** It sent `path` instead of `file_path` and only checked for HTTP 200. It now checks that the answer lists the file's classes.
+
+### Changed
+- **Upgrade `knot` to 1.20.1.** fastembed is built without `image-models`, so 56 crates leave the dependency tree, and no crate is added. `ort` (2.0.0-rc.15) and fastembed (7.8.0) are unchanged, so the `ort-load-dynamic` recipe still needs ONNX Runtime 1.31. No re-index is needed. Verified by indexing four repositories with 0.12.0, then restarting on this version with the same workspace and stores: one sync without edits reports "No files changed" for each, with the same entities and vector points. Routes and dependency edges computed by an earlier version stay as they were until their files change. To refresh them, re-register the repository (`POST /api/repos` with the same URL), which re-indexes it in full.
+
+### Added
+- **`run_index_lifecycle_e2e.sh` covers #24 to #27** (Tests C to I): a `file://` working tree, a tag moved and synced, explore of `it's_util.py` over REST and `/mcp` with every entity kept, a Java `import static` route and a Kotlin route constant followed through pushes, a dependency dropped from `Cargo.toml`, and a truncated index state. 17 of its 40 checks fail against 0.12.0, each for the reason its issue gives; all pass on this version.
+
 ## [0.12.0] - 2026-12-06
 
 ### Security
