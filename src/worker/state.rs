@@ -135,33 +135,33 @@ mod tests {
         );
     }
 
+    /// knot 1.19.0 (knot#70) loads a corrupt state file as an empty state, so
+    /// the run indexes every file, for local and remote repositories alike.
+    /// A remote repository used to fail every job until it was re-registered.
     #[test]
-    fn test_load_state_returns_error_fallback_when_json_is_corrupt() {
-        let dir = TempDir::new().unwrap();
-        let knot_dir = dir.path().join(".knot");
-        std::fs::create_dir_all(&knot_dir).unwrap();
-        let raw = r#"{"version":4,"file_hashes":NOT_VALID_JSON}"#;
-        std::fs::write(knot_dir.join("index_state.json"), raw).unwrap();
+    fn test_load_state_indexes_every_file_when_json_is_corrupt() {
+        for is_local in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let knot_dir = dir.path().join(".knot");
+            std::fs::create_dir_all(&knot_dir).unwrap();
+            let raw = r#"{"version":4,"file_hashes":NOT_VALID_JSON}"#;
+            std::fs::write(knot_dir.join("index_state.json"), raw).unwrap();
 
-        let loaded = load_index_state_with_recovery(
-            dir.path().to_str().unwrap(),
-            true,
-            "AllMiniLML6V2",
-            false,
-        )
-        .unwrap();
+            let loaded = load_index_state_with_recovery(
+                dir.path().to_str().unwrap(),
+                is_local,
+                "AllMiniLML6V2",
+                false,
+            )
+            .unwrap_or_else(|e| panic!("is_local={is_local}: {e:#}"));
 
-        match loaded.source {
-            StateSource::LoadErrorFallback { error } => {
-                assert!(!error.is_empty());
-            }
-            other => panic!("expected LoadErrorFallback, got {other:?}"),
+            assert!(
+                matches!(loaded.source, StateSource::LoadedOk { entries: 0, .. }),
+                "is_local={is_local}: {:?}",
+                loaded.source
+            );
+            assert!(loaded.state.file_hashes.is_empty());
         }
-        assert!(loaded.state.file_hashes.is_empty());
-        assert!(
-            !knot_dir.join("index_state.json").exists(),
-            "The corrupted file was deleted to avoid blocking the next run"
-        );
     }
 
     #[test]
