@@ -93,7 +93,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here). |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). |
   | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
@@ -233,6 +233,8 @@ Caveats:
   | `depth` | u32 | `3` | Traversal depth (1–5) |
   | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
 
+  Each neighbour's `relation` is `dependency` (the root depends on it) or `dependent` (it depends on the root), whatever the `direction`.
+
   **Note on Repo-Deps View:** Enables 3D codebase visual tracking of dependencies/dependents across the indexed ecosystem in the web UI. Requires repositories with build manifests (such as Cargo.toml or package.json) to be indexed.
 
   **Response** (`200 OK`):
@@ -249,7 +251,7 @@ Caveats:
   }
   ```
 
-  **Note on Overview Mode:** When no `entity` is provided, the server identifies "entry points" (entities not contained by others) and traverses from them using the selected relationship types. Disconnected nodes are automatically pruned in focused views.
+  **Note on Overview Mode:** When no `entity` is provided, the server identifies "entry points" (entities not contained by others) and traverses from them using the selected relationship types. Disconnected nodes are automatically pruned in focused views. With a kind filter, a call between two hidden members (e.g. methods with `kinds=classes`) is shown between their classes. A member's class is the one knot links to it with `CONTAINS`, and the call is not shown when that one is hidden by `kinds`; without that link, the one class of the repository with the member's enclosing class name. When several classes share that name, the call is not shown rather than drawn to each of them.
 
   **Response** (`200 OK`):
   ```json
@@ -279,7 +281,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 ### ⚙️ Cluster & Health
 - **`GET /api/health`**: Check the health of the server, including connections to Qdrant and Neo4j, and view repository statistics.
 - **`GET /api/logs?service=<name>&limit=<n>`**: Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first, as `{ "lines": [...] }`. Only the lines the `RUST_LOG` filter lets through are kept. Unknown `service` → `400`.
-- **`GET /api/logs/stream?service=<name>`**: New log lines as Server-Sent Events, one JSON line per `data` field. A client that falls too far behind skips the lines it missed. Fetch `/api/logs` after the stream opens and use `seq` to drop the lines present in both.
+- **`GET /api/logs/stream?service=<name>`**: New log lines as Server-Sent Events, one JSON line per `data` field. A client that falls too far behind skips the lines it missed. Fetch `/api/logs` after the stream opens and use `seq` to drop the lines present in both. The server ends every stream when it shuts down (`SIGTERM`, `Ctrl+C`), so an open stream does not hold up the shutdown.
 
   | Parameter | Type | Default | Description |
   |-----------|------|---------|-------------|
@@ -1589,6 +1591,8 @@ spec:
 
 Any Pod can receive webhook events or sync requests; the shared workspace
 (`repos.json`, `.locks/<repo_id>.lock` files) ensures exactly-once processing per repository.
+Pods take turns writing `repos.json`: a write waits up to 10 s for another Pod's, which takes
+milliseconds.
 
 ---
 

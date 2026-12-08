@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`Cargo.lock` moves 13 crates to versions that fix their published advisories** ([#32](https://github.com/raultov/knot-server/issues/32)): cookie 0.18.3, ctutils 0.4.4, h2 0.4.16, quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rustls 0.23.46, rustls-webpki 0.103.17, webpki-roots and webpki-root-certs 1.0.10, serde_json 1.0.157, tokio 1.53.3 and url 2.5.9 (with form_urlencoded 1.2.3). Patch and minor releases only; no code changes. These advisories were not shown to be exploitable through knot-server. Release binaries are built `--locked`, so they ship these versions.
+- **zip 3.0.0, with six advisories including a critical one, leaves the dependency tree** ([#33](https://github.com/raultov/knot-server/issues/33)). It was a build dependency of `utoipa-swagger-ui`, which unpacks the bundled Swagger UI archive at build time; the server never used it at run time. See *Changed*.
+- What OSV still reports for `Cargo.lock` are five "unmaintained" notices with no fixed version, all pulled in through knot: chrono, chrono-tz, paste, rustls-pemfile and unsafe-libyaml.
+
+### Fixed
+- **SIGTERM stops the server while a `/api/logs/stream` client is connected** ([#28](https://github.com/raultov/knot-server/issues/28)). The graceful shutdown waits for every open connection, and the log stream never ended, so with the `/graph` Logs panel open the process kept running after "Received SIGTERM" until the client left or a supervisor sent SIGKILL. The server now ends every log stream when shutdown starts, and exits in about 25 ms with a stream open, as it does without one.
+- **`/graph/repos` with the default `direction=both` labels a repository that depends on the root `dependent`** ([#29](https://github.com/raultov/knot-server/issues/29)). Every neighbour was labelled `dependency`; only `direction=incoming` gave `dependent`. Nodes and edges were already right.
+- **The class overview draws a method call only to the class of the called method** ([#30](https://github.com/raultov/knot-server/issues/30)). `GET /api/repos/{id}/graph` with a kind filter (`kinds=classes`) lifted a call between methods onto every class with the callee's simple name, so `c.Caller` → `a.Helper` also drew `c.Caller` → `b.Helper`. A member's class is now the one knot links to it with `CONTAINS`; when that one is hidden by the kind filter (an interface with `kinds=classes`), the call is not drawn. Without that link, which is the case for a Rust `impl` in another file than its struct, it is the one class in the repository with that name. When several classes share the name, the call is not drawn. On knot's own repository the overview keeps 105 of its 335 class edges, adds none, and takes as long as before (~0.1 s).
+- **A local path or `file://` URL ending in `/` registers** ([#31](https://github.com/raultov/knot-server/issues/31)). Shell completion adds the slash to directories, and the registration answered 400 "Generated repository ID is empty". The id now ignores trailing slashes, so `/src/app/` and `/src/app` both register as `app`.
+- **In a cluster, a write to the registry waits for another node's instead of failing**. Each node locks the shared `repos.json` to update it, and gave up at once when another node held the lock, with "Resource temporarily unavailable (os error 11)". When that hit a worker claiming a job, the job was dropped and the repository stayed `queued` until a restart: a sync of a queued repository adds no job, and the stuck-repository check only looks at running jobs. It showed up as an intermittent failure of the Cluster Progress Coherence E2E suite. A registry write now waits up to 10 s for the other node's, which takes milliseconds. A claim that still fails puts its job back on the queue after 1 s.
+- **A Windows path gets the id of its last directory.** `C:\src\app` registered as `-src-app`, since only `/` separated the name; it is now `app`, like `C:/src/app`. A repository registered by such a path before the upgrade keeps its old id; registering the path again creates a second repository under the new id, so delete the old one.
+
+### Changed
+- **Upgrade `utoipa` to 6, `utoipa-axum` to 0.3 and `utoipa-swagger-ui` to 10** ([#33](https://github.com/raultov/knot-server/issues/33)). This brings in zip 9.9.0 and Swagger UI 5.32.6, still bundled into the binary (`vendored`), and drops `rust-embed`. `/docs` and the knot-version badge work as before. The OpenAPI document keeps version 3.1.0 and the same 19 paths, and differs only in the order of six `oneOf` lists, where `null` now comes last.
+
+### Added
+- **`run_index_lifecycle_e2e.sh` covers #28 to #31** (Tests J to M): a path and a `file://` URL ending in `/`, the labels of `/graph/repos` with the default direction, the class overview with two `Helper` classes, an interface and a class both named `Shape`, and a Rust `impl` in another file, and SIGTERM with a log stream open. 10 of the suite's 58 checks fail against 0.13.0, each for the reason its issue gives; all pass on this version.
+
 ## [0.13.0] - 2026-12-08
 
 ### Security

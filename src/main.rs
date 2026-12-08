@@ -291,7 +291,12 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("knot-server listening on {}:{}", cfg.bind_addr, cfg.port);
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async {
+            shutdown_signal().await;
+            // The graceful shutdown waits for every open connection, and a
+            // log stream never ends on its own (issue #28).
+            log_buffer::global().close_streams();
+        })
         .await?;
 
     // Flush the batch span processor so the last spans aren't dropped.

@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use crate::locking::acquire_file_lock;
+use crate::locking::acquire_file_lock_waiting;
 use crate::models::{JobKind, RegistryData, RepoEntry, RepoStatus};
 
 /// What a job request did to a repository (see [`Registry::request_job`]).
@@ -39,6 +39,10 @@ fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
     JobRequest::Enqueue { previous }
 }
 
+/// How long a registry write waits for another node's. A write takes a few
+/// milliseconds; this only runs out when a holder is stuck.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Registry {
     data: RegistryData,
     json_path: PathBuf,
@@ -53,7 +57,7 @@ impl Registry {
         let json_path = workspace_dir.join("repos.json");
         let lock_path = workspace_dir.join("repos.json.lock");
 
-        let _lock = acquire_file_lock(&lock_path)?;
+        let _lock = acquire_file_lock_waiting(&lock_path, LOCK_TIMEOUT)?;
 
         let data = if json_path.exists() {
             let content = fs::read_to_string(&json_path)?;
@@ -86,8 +90,9 @@ impl Registry {
     {
         // The in-memory Mutex<Registry> in AppState still serializes same-instance access;
         // the file lock serializes cross-instance access. This is required for a
-        // multi-instance shared workspace to ensure NFS-safe atomic RMW.
-        let _lock = acquire_file_lock(&self.lock_path)?;
+        // multi-instance shared workspace to ensure NFS-safe atomic RMW. Another
+        // node's write is waited for: failing at once dropped jobs.
+        let _lock = acquire_file_lock_waiting(&self.lock_path, LOCK_TIMEOUT)?;
 
         if self.json_path.exists() {
             let content = fs::read_to_string(&self.json_path)?;
@@ -349,6 +354,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locking::acquire_file_lock;
     use crate::models::{AuthType, JobKind, RepoEntry, RepoStatus};
     use tempfile::TempDir;
 
@@ -832,5 +838,29 @@ mod tests {
         let mut reloaded = Registry::load_or_create(dir.path()).unwrap();
         assert_eq!(reloaded.get("alpha").unwrap().status, RepoStatus::Queued);
         assert!(reloaded.get("alpha").unwrap().last_indexed.is_some());
+    }
+
+    /// Two nodes writing the registry at once: the second waited for nothing
+    /// and failed with "Resource temporarily unavailable (os error 11)", which
+    /// dropped the job it was claiming.
+    #[test]
+    fn test_mutation_waits_while_another_node_holds_the_registry_lock() {
+        let (dir, mut registry) = registry_with(RepoStatus::Queued);
+        let held = acquire_file_lock(&dir.path().join("repos.json.lock")).unwrap();
+        let other_node = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+
+        let started = std::time::Instant::now();
+        let claimed = registry
+            .claim_job("r1", JobKind::Pull)
+            .expect("the claim waits for the other node's write");
+        assert_eq!(claimed, Some(JobKind::Pull));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+        other_node.join().unwrap();
+
+        let mut reloaded = Registry::load_or_create(dir.path()).unwrap();
+        assert_eq!(reloaded.get("r1").unwrap().status, RepoStatus::Pulling);
     }
 }

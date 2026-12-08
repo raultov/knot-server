@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
@@ -45,6 +45,45 @@ pub fn acquire_file_lock(lock_path: &Path) -> anyhow::Result<FileLock> {
     let file = File::create(lock_path)?;
     file.try_lock_exclusive()?;
     Ok(FileLock::new(file))
+}
+
+/// Longest pause between two attempts of [`acquire_file_lock_waiting`].
+const WAIT_MAX_DELAY: Duration = Duration::from_millis(50);
+
+/// [`acquire_file_lock`], waiting up to `timeout` while another process holds
+/// the lock. For short critical sections every node of a cluster takes, such
+/// as the registry's: failing at once turned a write by another node into an
+/// error ("Resource temporarily unavailable"). Errors other than contention
+/// are returned at once.
+pub fn acquire_file_lock_waiting(lock_path: &Path, timeout: Duration) -> anyhow::Result<FileLock> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(lock_path)?;
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(FileLock::new(file)),
+            Err(e) if !is_contended(&e) => return Err(e.into()),
+            Err(_) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    anyhow::bail!(
+                        "{} is still locked by another process after {timeout:?}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(delay.min(deadline - now));
+                delay = (delay * 2).min(WAIT_MAX_DELAY);
+            }
+        }
+    }
+}
+
+/// Whether `e` is what a try-lock returns when another holder has the lock.
+fn is_contended(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some() && e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Attempts [`acquire_file_lock_with_retry`] makes before reporting contention.
@@ -246,5 +285,58 @@ mod tests {
         let lock = acquire_file_lock(&lock_path);
         assert!(lock.is_ok());
         assert!(lock_path.exists());
+    }
+
+    #[test]
+    fn test_waiting_lock_is_taken_once_the_holder_releases_it() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("shared.lock");
+        let held = acquire_file_lock(&lock_path).unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let started = Instant::now();
+        let lock = acquire_file_lock_waiting(&lock_path, Duration::from_secs(5));
+        assert!(lock.is_ok(), "{:?}", lock.err());
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        holder.join().unwrap();
+        assert!(
+            acquire_file_lock(&lock_path).is_err(),
+            "the waiter holds it now"
+        );
+    }
+
+    #[test]
+    fn test_waiting_lock_gives_up_after_the_timeout() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("shared.lock");
+        let _held = acquire_file_lock(&lock_path).unwrap();
+        let started = Instant::now();
+        let err = acquire_file_lock_waiting(&lock_path, Duration::from_millis(100))
+            .err()
+            .expect("the lock stays held");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(err.to_string().contains("still locked"), "{err}");
+    }
+
+    #[test]
+    fn test_waiting_lock_returns_other_errors_at_once() {
+        let dir = TempDir::new().unwrap();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let started = Instant::now();
+        assert!(
+            acquire_file_lock_waiting(&not_a_dir.join("x.lock"), Duration::from_secs(5)).is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_contention_is_recognised() {
+        assert!(is_contended(&fs2::lock_contended_error()));
+        assert!(!is_contended(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
     }
 }

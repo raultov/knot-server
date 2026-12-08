@@ -267,8 +267,12 @@ pub struct RepoListResponse {
 
 impl RegisterRepoRequest {
     pub fn generate_id(&self) -> String {
-        let url = &self.url;
-        let raw_name: &str = if url.contains("://") {
+        // A directory typed with shell completion ends in a separator (issue #31).
+        let url = self.url.trim_end_matches(['/', '\\']);
+        let raw_name: &str = if crate::local_sync::local_source_path(url).is_some() {
+            // Windows paths too (`C:\src\app`): their drive colon is not scp-like.
+            url.rsplit(['/', '\\']).next().unwrap_or(url)
+        } else if url.contains("://") {
             url.rsplit('/').next().unwrap_or(url)
         } else if let Some(pos) = url.find(':') {
             let after_colon = &url[pos + 1..];
@@ -276,8 +280,7 @@ impl RegisterRepoRequest {
         } else {
             url.rsplit('/').next().unwrap_or(url)
         };
-        let trimmed = raw_name.trim_end_matches('/');
-        let name = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+        let name = raw_name.strip_suffix(".git").unwrap_or(raw_name);
         name.chars()
             .map(|c| {
                 if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -356,6 +359,49 @@ mod tests {
             webhook_secret: None,
         };
         assert_eq!(req.generate_id(), "library");
+    }
+
+    fn generated_id(url: &str) -> String {
+        RegisterRepoRequest {
+            url: url.into(),
+            auth_type: None,
+            branch: "main".into(),
+            webhook_secret: None,
+        }
+        .generate_id()
+    }
+
+    #[test]
+    fn test_repo_id_generation_ignores_trailing_slashes() {
+        for url in [
+            "/tmp/work/qa-trr-wt/",
+            "/tmp/work/qa-trr-wt//",
+            "file:///tmp/work/qa-trr-wt/",
+            "https://github.com/org/qa-trr-wt/",
+            "https://github.com/org/qa-trr-wt.git/",
+            "git@github.com:org/qa-trr-wt/",
+        ] {
+            assert_eq!(generated_id(url), "qa-trr-wt", "{url}");
+        }
+        assert_eq!(generated_id("/"), "", "a bare root still has no id");
+    }
+
+    #[test]
+    fn test_repo_id_generation_windows_paths() {
+        for url in [
+            r"C:\src\my-app",
+            r"C:\src\my-app\",
+            "C:/src/my-app",
+            "C:/src/my-app/",
+            "file:///C:/src/my-app/",
+        ] {
+            assert_eq!(generated_id(url), "my-app", "{url}");
+        }
+        assert_eq!(
+            generated_id("host:org/my-app"),
+            "my-app",
+            "scp-like URLs are unchanged"
+        );
     }
 
     #[test]

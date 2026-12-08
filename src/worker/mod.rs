@@ -73,10 +73,30 @@ fn claim_queued_job(
             None
         }
         Err(e) => {
-            tracing::error!("Failed to claim job for '{}': {e}", repo_id);
+            tracing::error!(
+                "Failed to claim job for '{}': {e}. Enqueuing it again in {:?}",
+                repo_id,
+                CLAIM_RETRY_DELAY
+            );
+            requeue_later(state, job.clone(), CLAIM_RETRY_DELAY);
             None
         }
     }
+}
+
+/// Pause before a job whose claim failed is enqueued again.
+const CLAIM_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Enqueue `job` again after `delay`. A claim that fails leaves the repository
+/// `Queued`, and a sync of a queued repository adds no job, so a dropped job
+/// left it queued until the server restarted.
+fn requeue_later(state: &Arc<crate::models::AppState>, job: IndexJob, delay: std::time::Duration) {
+    let job_tx = state.job_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        // Fails only once the worker is gone, at shutdown.
+        let _ = job_tx.send(job).await;
+    });
 }
 
 pub async fn worker_loop(
@@ -753,6 +773,40 @@ mod tests {
             .status
             .clone();
         assert_eq!(status, RepoStatus::Pulling);
+    }
+
+    /// A claim that fails leaves the repository `Queued`, and a sync of a
+    /// queued repository adds no job: dropping the job left it queued until a
+    /// restart. It is enqueued again instead.
+    #[tokio::test]
+    async fn test_failed_claim_requeues_the_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        let repo = make_test_repo("repo-r", &workspace.join("repo-r"), RepoStatus::Queued);
+        state.registry.lock().unwrap().add_or_replace(repo).unwrap();
+
+        // An unreadable registry file makes every registry write fail.
+        let registry_file = workspace.join("repos.json");
+        let saved = std::fs::read(&registry_file).unwrap();
+        std::fs::remove_file(&registry_file).unwrap();
+        std::fs::create_dir(&registry_file).unwrap();
+
+        let job = IndexJob::Pull {
+            repo_id: "repo-r".into(),
+        };
+        assert!(claim_queued_job(&state, "repo-r", &job).is_none());
+
+        std::fs::remove_dir(&registry_file).unwrap();
+        std::fs::write(&registry_file, saved).unwrap();
+        let requeued = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the job is enqueued again")
+            .unwrap();
+        assert!(matches!(requeued, IndexJob::Pull { ref repo_id } if repo_id == "repo-r"));
+        let claimed = claim_queued_job(&state, "repo-r", &requeued);
+        assert!(matches!(claimed, Some(IndexJob::Pull { .. })));
     }
 
     #[tokio::test]
