@@ -88,12 +88,19 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     let local = local_path.to_path_buf();
 
-    let fetch_status = tokio::task::spawn_blocking({
+    let tracked = tokio::task::spawn_blocking({
         let local = local.clone();
         let branch = repo.branch.clone();
+        move || TrackedRef::of(&local, &branch)
+    })
+    .await?;
+
+    let fetch_status = tokio::task::spawn_blocking({
+        let local = local.clone();
+        let refspec = tracked.refspec.clone();
         move || {
             Command::new("git")
-                .args(["fetch", "origin", &branch])
+                .args(["fetch", "origin", &refspec])
                 .current_dir(&local)
                 .status()
         }
@@ -104,12 +111,11 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
         anyhow::bail!("git fetch failed with exit code: {:?}", fetch_status.code());
     }
 
-    let branch = repo.branch.clone();
     let reset_status = tokio::task::spawn_blocking({
         let local = local.clone();
         move || {
             Command::new("git")
-                .args(["reset", "--hard", &format!("origin/{branch}")])
+                .args(["reset", "--hard", &tracked.local_ref])
                 .current_dir(&local)
                 .status()
         }
@@ -122,6 +128,42 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
+}
+
+/// The remote ref a clone tracks, and the local ref a pull resets it to.
+struct TrackedRef {
+    refspec: String,
+    local_ref: String,
+}
+
+impl TrackedRef {
+    /// `git clone --branch <name>` checks out the branch `<name>` when the
+    /// remote has one, otherwise the tag `<name>`. A branch clone has the
+    /// remote-tracking ref `origin/<name>`; a tag clone has only the tag.
+    /// Fetching a tag creates no remote-tracking ref, so a tag is fetched
+    /// onto itself, forced in case it was moved (issue #25).
+    fn of(clone: &Path, name: &str) -> Self {
+        let remote_branch = format!("refs/remotes/origin/{name}");
+        let tag = format!("refs/tags/{name}");
+        if !has_ref(clone, &remote_branch) && has_ref(clone, &tag) {
+            return Self {
+                refspec: format!("+{tag}:{tag}"),
+                local_ref: tag,
+            };
+        }
+        Self {
+            refspec: format!("+refs/heads/{name}:{remote_branch}"),
+            local_ref: remote_branch,
+        }
+    }
+}
+
+fn has_ref(clone: &Path, full_ref: &str) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", full_ref])
+        .current_dir(clone)
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 #[cfg(test)]
@@ -254,6 +296,46 @@ mod tests {
 
         run_git_pull(&repo).await.unwrap();
         assert!(clone_dest.join("new_file.txt").exists());
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let output = StdCommand::new("git")
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Issue #25: a clone of a tag pulls without error, and follows the tag
+    /// when it is moved, to an annotated tag here.
+    #[tokio::test]
+    async fn test_git_pull_follows_a_tracked_tag() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        git(&work, &["tag", "v1"]);
+        git(&work, &["push", "origin", "v1"]);
+        let clone_dest = dir.path().join("cloned");
+        let mut repo = create_test_repo_entry("tagged", bare_url, &clone_dest);
+        repo.branch = "v1".into();
+        run_git_clone(&repo).await.unwrap();
+
+        run_git_pull(&repo).await.unwrap();
+
+        fs::write(work.join("moved.txt"), "after the tag moved").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "move the tag"]);
+        git(&work, &["tag", "-f", "-a", "v1", "-m", "v1 moved"]);
+        git(&work, &["push", "-f", "origin", "v1"]);
+
+        run_git_pull(&repo).await.unwrap();
+        assert!(clone_dest.join("moved.txt").exists());
     }
 
     #[tokio::test]
