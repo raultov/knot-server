@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-08
+
 ### Security
 - **`Cargo.lock` moves 13 crates to versions that fix their published advisories** ([#32](https://github.com/raultov/knot-server/issues/32)): cookie 0.18.3, ctutils 0.4.4, h2 0.4.16, quinn-proto 0.11.19, quinn-udp 0.5.16, rustix 1.1.6, rustls 0.23.46, rustls-webpki 0.103.17, webpki-roots and webpki-root-certs 1.0.10, serde_json 1.0.157, tokio 1.53.3 and url 2.5.9 (with form_urlencoded 1.2.3). Patch and minor releases only; no code changes. These advisories were not shown to be exploitable through knot-server. Release binaries are built `--locked`, so they ship these versions.
 - **zip 3.0.0, with six advisories including a critical one, leaves the dependency tree** ([#33](https://github.com/raultov/knot-server/issues/33)). It was a build dependency of `utoipa-swagger-ui`, which unpacks the bundled Swagger UI archive at build time; the server never used it at run time. See *Changed*.
