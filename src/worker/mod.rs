@@ -294,7 +294,11 @@ async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<(
     );
     match action {
         GitAction::LocalSync => {
-            let src = repo.url.clone();
+            // A `file://` URL names the same working tree as its plain path.
+            let src = crate::local_sync::local_source_path(&repo.url).map_or_else(
+                || repo.url.clone(),
+                |path| path.to_string_lossy().into_owned(),
+            );
             let dst = repo.local_path.clone();
             tokio::task::spawn_blocking(move || {
                 crate::local_sync::sync_local_working_tree(&src, &dst)
@@ -1286,6 +1290,24 @@ mod tests {
 
         assert!(registry_entry(&state, "gone").last_indexed.is_some());
         assert!(marker.exists(), "the local checkout must not be wiped");
+    }
+
+    /// Issue #24: a working tree registered by `file://` URL is mirrored like
+    /// the same directory registered by its plain path.
+    #[tokio::test]
+    async fn test_local_sync_of_file_url_mirrors_the_working_tree() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("worktree");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.py"), "def f():\n    return 1\n").unwrap();
+        let mirror = dir.path().join("mirror");
+        let mut repo = make_test_repo("worktree", &mirror, RepoStatus::Cloning);
+        repo.url = format!("file://{}", src.display());
+        assert!(crate::local_sync::is_local_path(&repo.url));
+
+        run_git_phase(&repo, &GitAction::LocalSync).await.unwrap();
+
+        assert!(mirror.join("a.py").is_file());
     }
 
     /// Once the pre-clone wipe has run the old index is gone, so a later
