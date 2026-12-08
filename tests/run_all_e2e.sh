@@ -93,7 +93,7 @@ run_test "Metrics Endpoint" "run_metrics_e2e.sh"
 run_test "Distributed Tracing" "run_tracing_e2e.sh"
 run_test "Cross-Repo Scopes: /api/search + /api/callers" "run_cross_repo_search_e2e.sh"
 run_test "MCP Endpoint: stateless protocol + cluster" "run_mcp_e2e.sh"
-run_test "Index Lifecycle: symlinks, file://, tags, routes, deps" "run_index_lifecycle_e2e.sh"
+run_test "Index Lifecycle: symlinks, file://, tags, routes, deps, graphs, shutdown" "run_index_lifecycle_e2e.sh"
 
 # Summary
 echo -e "\n${BLUE}========================================${NC}"

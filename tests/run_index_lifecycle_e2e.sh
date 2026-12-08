@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # E2E index lifecycle tests for knot-server: how registrations and syncs
-# reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27).
+# reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27),
+# and what the server makes of it (issues #28-#31).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -23,6 +24,16 @@
 #      DEPENDS_ON edge and its /deps entry on the next sync (knot#68).
 #   I. A cloned repository whose .knot/index_state.json is truncated syncs:
 #      the run indexes every file and writes the state again (knot#70).
+#   J. A working tree registered by a path or file:// URL ending in '/' gets
+#      the directory's id and is indexed (#31).
+#   K. /graph/repos with the default direction labels a consumer 'dependent'
+#      and a library 'dependency' (#29).
+#   L. The class overview lifts a method call onto the class of the called
+#      method, not onto a homonym in another package, and still lifts a Rust
+#      impl in another file onto its struct. A call to a method of a hidden
+#      interface lands on no class with the interface's name (#30).
+#   M. SIGTERM stops the server within 10 s while a /api/logs/stream client
+#      is connected (#28). It stops the server, so it runs last.
 
 set -e
 set -u
@@ -487,6 +498,126 @@ else
     fail "index_state.json written again"
 fi
 
+# ── Test J: a path or file:// URL ending in '/' (#31) ──
+echo -e "\n${CYAN}Test J: a path or file:// URL ending in '/' registers under the directory's id${NC}"
+# register_url <url>: "<http code> <id or error>" of the registration.
+register_url() {
+    local response
+    response=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' \
+        -d "$(jq -n --arg url "$1" '{url: $url, branch: "main"}')")
+    echo "${response##*$'\n'} $(jq -r '.id // .error' <<<"${response%$'\n'*}" 2>/dev/null)"
+}
+for URL in "$FIXTURE_DIR/worktree/" "file://$FIXTURE_DIR/worktree/"; do
+    BEFORE=$(curl -sf "$BASE_URL/api/repos/$WT_ID" | jq -r '.last_indexed // ""')
+    sleep 1 # last_indexed has a 1 s granularity
+    REGISTERED=$(register_url "$URL")
+    expect "$REGISTERED" = "202 $WT_ID" "registering $URL answers 202 with id '$WT_ID'"
+    if [ "$REGISTERED" = "202 $WT_ID" ] && wait_indexed "$WT_ID" "$BEFORE"; then
+        pass "the re-registration through $URL indexed the working tree"
+    else
+        fail "the re-registration through $URL indexed the working tree"
+    fi
+done
+expect "$(neo4j_entity_count "$WT_ID" "$WT_EDIT")" -ge 1 "the working tree's entities are back"
+
+# ── Test K: the default repository graph labels each neighbour (#29) ──
+echo -e "\n${CYAN}Test K: /graph/repos with the default direction labels dependents and dependencies${NC}"
+GRAPH_LIB=lifecycle-graph-lib
+GRAPH_APP=lifecycle-graph-app
+cargo_fixture "$GRAPH_LIB"
+cargo_fixture "$GRAPH_APP" "$GRAPH_LIB"
+make_bare "$GRAPH_LIB"
+make_bare "$GRAPH_APP"
+GL_ID=$(register_repo "$FIXTURE_DIR/$GRAPH_LIB.git")
+wait_indexed "$GL_ID" || exit 1
+GA_ID=$(register_repo "$FIXTURE_DIR/$GRAPH_APP.git")
+wait_indexed "$GA_ID" || exit 1
+echo "  registered '$GL_ID' and its consumer '$GA_ID'"
+# relation <root> <neighbour> [direction]
+relation() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/graph/repos${3:+?direction=$3}" |
+        jq -r --arg id "$2" '.nodes[] | select(.id == $id) | .relation'
+}
+expect "$(relation "$GL_ID" "$GA_ID")" = dependent "default direction: the library's consumer is 'dependent'"
+expect "$(relation "$GA_ID" "$GL_ID")" = dependency "default direction: the consumer's library is 'dependency'"
+expect "$(relation "$GL_ID" "$GA_ID" incoming)" = dependent "direction=incoming gives the same label"
+
+# ── Test L: class overview lifts a call onto the callee's own class (#30) ──
+echo -e "\n${CYAN}Test L: the class overview lifts a method call onto its own class only${NC}"
+CG="$FIXTURE_DIR/classgraph-src"
+mkdir -p "$CG/a" "$CG/b" "$CG/c" "$CG/d" "$CG/e" "$CG/src"
+printf 'package a;\n\npublic class Helper {\n    public int help() {\n        return 1;\n    }\n}\n' > "$CG/a/Helper.java"
+printf 'package b;\n\npublic class Helper {\n    public int assist() {\n        return 2;\n    }\n}\n' > "$CG/b/Helper.java"
+# d.Shape is an interface, e.Shape an unrelated class with the same name.
+printf 'package d;\n\npublic interface Shape {\n    static int unit() {\n        return 1;\n    }\n}\n' > "$CG/d/Shape.java"
+printf 'package e;\n\npublic class Shape {\n    public int sides() {\n        return 4;\n    }\n}\n' > "$CG/e/Shape.java"
+printf 'package c;\n\nimport a.Helper;\nimport d.Shape;\n\npublic class Caller {\n    public int run() {\n        return new Helper().help() + Shape.unit();\n    }\n}\n' > "$CG/c/Caller.java"
+# A Rust impl in another file than its struct: knot links no CONTAINS
+# parent to bump(), so its call is lifted by the struct's unique name.
+printf '[package]\nname = "classgraph"\nversion = "0.1.0"\nedition = "2021"\n' > "$CG/Cargo.toml"
+printf 'mod client;\nmod store;\nmod store_ops;\n' > "$CG/src/lib.rs"
+printf 'pub struct Store {\n    pub n: u32,\n}\n' > "$CG/src/store.rs"
+printf 'use crate::store::Store;\n\nimpl Store {\n    pub fn bump(&mut self) -> u32 {\n        self.n += 1;\n        self.n\n    }\n}\n' > "$CG/src/store_ops.rs"
+printf 'use crate::store::Store;\n\npub struct Client {\n    pub s: Store,\n}\n\nimpl Client {\n    pub fn go(&mut self) -> u32 {\n        Store::bump(&mut self.s)\n    }\n}\n' > "$CG/src/client.rs"
+make_bare classgraph
+CG_ID=$(register_repo "$FIXTURE_DIR/classgraph.git")
+echo "  registered as '$CG_ID'"
+wait_indexed "$CG_ID" || exit 1
+CLASSES=$(curl -sf --max-time 60 "$BASE_URL/api/repos/$CG_ID/graph?relationships=CALLS&kinds=classes")
+TYPES=$(curl -sf --max-time 60 "$BASE_URL/api/repos/$CG_ID/graph?relationships=CALLS&kinds=classes,interfaces")
+# class_edges <overview> <source file> <target file>: edges between their types.
+class_edges() {
+    jq --arg s "$2" --arg t "$3" '.nodes as $n | [.edges[] | . as $e
+        | select(any($n[]; .id == $e.source and .file_path == $s))
+        | select(any($n[]; .id == $e.target and .file_path == $t))] | length' <<<"$1" 2>/dev/null
+}
+expect "$(class_edges "$CLASSES" c/Caller.java a/Helper.java)" -eq 1 "Caller -> a.Helper, the class whose method is called"
+expect "$(class_edges "$CLASSES" c/Caller.java b/Helper.java)" -eq 0 "no Caller -> b.Helper, a homonym nothing calls"
+expect "$(class_edges "$CLASSES" src/client.rs src/store.rs)" -eq 1 "Client -> Store through an impl in another file"
+expect "$(class_edges "$TYPES" c/Caller.java d/Shape.java)" -eq 1 "with interfaces shown: Caller -> the interface d.Shape"
+expect "$(class_edges "$TYPES" c/Caller.java e/Shape.java)" -eq 0 "with interfaces shown: no Caller -> the class e.Shape"
+expect "$(class_edges "$CLASSES" c/Caller.java e/Shape.java)" -eq 0 \
+    "with interfaces hidden: the call to d.Shape does not land on the class e.Shape"
+
+# ── Test M: SIGTERM with an open log stream (#28); stops the server, keep last ──
+echo -e "\n${CYAN}Test M: SIGTERM stops the server while a /api/logs/stream client is connected${NC}"
+STREAM_HEADERS="$FIXTURE_DIR/stream-headers.txt"
+curl -sN --max-time 120 -D "$STREAM_HEADERS" -o /dev/null "$BASE_URL/api/logs/stream" &
+STREAM_PID=$!
+for _ in $(seq 1 20); do
+    grep -qi 'text/event-stream' "$STREAM_HEADERS" 2>/dev/null && break
+    sleep 0.5
+done
+if grep -qi 'text/event-stream' "$STREAM_HEADERS" 2>/dev/null; then
+    pass "log stream open"
+else
+    fail "log stream open"
+fi
+kill -TERM "$SERVER_PID"
+STOPPED_AFTER=none
+for i in $(seq 1 20); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        STOPPED_AFTER=$((i / 2))
+        break
+    fi
+    sleep 0.5
+done
+expect "$STOPPED_AFTER" != none "server exited within 10 s of SIGTERM (after ${STOPPED_AFTER} s)"
+kill "$STREAM_PID" 2>/dev/null || true
+wait "$STREAM_PID" 2>/dev/null || true
+if [ "$STOPPED_AFTER" = none ]; then
+    kill -9 "$SERVER_PID" 2>/dev/null || true
+fi
+SERVER_EXIT=0
+wait "$SERVER_PID" 2>/dev/null || SERVER_EXIT=$?
+SERVER_PID=""
+expect "$SERVER_EXIT" = 0 "server exit code"
+if grep -q 'knot-server shut down gracefully' "$SERVER_LOG"; then
+    pass "server logged a graceful shutdown"
+else
+    fail "server logged a graceful shutdown"
+fi
+
 # ── Summary ──────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -504,6 +635,10 @@ echo "  - explore (REST, /mcp) handles a filename with an apostrophe"
 echo "  - Java static-import and Kotlin route constants follow a push"
 echo "  - A dependency removed from a manifest leaves DEPENDS_ON and /deps"
 echo "  - A cloned repository with a corrupt index state re-indexes in full"
+echo "  - A path or file:// URL ending in '/' registers under the directory's id"
+echo "  - /graph/repos with the default direction labels dependents and dependencies"
+echo "  - The class overview lifts a method call onto the callee's own class"
+echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"
