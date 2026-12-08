@@ -104,12 +104,21 @@ pub async fn logs_stream_handler(Query(params): Query<LogsStreamParams>) -> Resp
         Ok(s) => s,
         Err(e) => return *e,
     };
-    let events = filtered_stream(crate::log_buffer::global().subscribe(), service)
+    let events = live_lines(crate::log_buffer::global(), service)
         .filter_map(|line| async move { serde_json::to_string(&*line).ok() })
         .map(|json| Ok::<_, Infallible>(Event::default().data(json)));
     Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// Live lines of `store`, restricted to `service` when given, until the
+/// store closes its streams at shutdown.
+fn live_lines(
+    store: &LogStore,
+    service: Option<Service>,
+) -> impl Stream<Item = Arc<LogLine>> + use<> {
+    filtered_stream(store.subscribe(), service).take_until(store.streams_closed())
 }
 
 /// Live lines from `rx`, restricted to `service` when given. Lines missed
@@ -274,5 +283,40 @@ mod tests {
         let first = stream.next().await.unwrap();
         assert!(first.seq > 1, "the oldest lines were skipped");
         assert_eq!(stream.next().await.unwrap().seq, first.seq + 1);
+    }
+
+    #[tokio::test]
+    async fn live_lines_end_when_the_store_closes_its_streams() {
+        let store = LogStore::new(10);
+        let mut stream = std::pin::pin!(live_lines(&store, None));
+        store.push(line(Service::Api, "before"));
+        assert_eq!(stream.next().await.unwrap().message, "before");
+
+        store.close_streams();
+        store.push(line(Service::Api, "after"));
+        let end = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("the stream must end without waiting for more lines");
+        assert!(end.is_none(), "no line is delivered once closed");
+
+        let mut late = std::pin::pin!(live_lines(&store, Some(Service::Api)));
+        store.push(line(Service::Api, "late"));
+        assert!(
+            late.next().await.is_none(),
+            "a stream opened after the close ends at once"
+        );
+        assert_eq!(store.snapshot(None, None).len(), 3, "lines are still kept");
+    }
+
+    #[tokio::test]
+    async fn live_lines_without_a_close_wait_for_lines() {
+        let store = LogStore::new(10);
+        let mut stream = std::pin::pin!(live_lines(&store, None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.next())
+                .await
+                .is_err(),
+            "an idle open stream stays open"
+        );
     }
 }

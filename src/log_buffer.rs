@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Subscriber};
@@ -142,6 +142,8 @@ pub struct LogStore {
     capacity: usize,
     inner: Mutex<Ring>,
     tx: broadcast::Sender<Arc<LogLine>>,
+    /// Set by [`LogStore::close_streams`].
+    closed: watch::Sender<bool>,
 }
 
 struct Ring {
@@ -161,6 +163,7 @@ impl LogStore {
                 lines: VecDeque::with_capacity(capacity),
             }),
             tx,
+            closed: watch::Sender::new(false),
         }
     }
 
@@ -207,6 +210,24 @@ impl LogStore {
     /// Receive every line pushed from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<LogLine>> {
         self.tx.subscribe()
+    }
+
+    /// Ask every live stream to end, including streams opened afterwards.
+    /// Lines are still captured. Called when the server starts shutting
+    /// down: an open stream would otherwise hold its connection, and so the
+    /// graceful shutdown, until the client leaves (issue #28).
+    pub fn close_streams(&self) {
+        self.closed.send_replace(true);
+    }
+
+    /// Resolves once [`LogStore::close_streams`] has been called, or the
+    /// store is dropped.
+    pub fn streams_closed(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut closed = self.closed.subscribe();
+        async move {
+            // An error means the store is gone, which ends the streams too.
+            let _ = closed.wait_for(|closed| *closed).await;
+        }
     }
 }
 
