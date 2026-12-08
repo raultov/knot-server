@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-08
+
 ### Security
 - **A crafted `path` sent to explore can no longer rewrite the Neo4j query** (knot 1.19.0, [#26](https://github.com/raultov/knot-server/issues/26), [#27](https://github.com/raultov/knot-server/issues/27)). `GET /api/repos/{id}/explore` and the `/mcp` `explore_file` tool wrote the path of their "did you mean" lookup into a Cypher string literal. The server has no authentication and every repository shares one Neo4j, so one request could rewrite the query, for example to delete every repository's entities. The path is now a query parameter. A filename with an apostrophe (`it's_util.py`) now gets its candidates too; it got none before.
 
