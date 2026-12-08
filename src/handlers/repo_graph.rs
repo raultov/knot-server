@@ -40,24 +40,32 @@ pub fn clamp_repo_depth(depth: Option<u32>) -> u32 {
     depth.unwrap_or(3).clamp(1, 5)
 }
 
+/// `relation` value of a neighbour row found by following `DEPENDS_ON`
+/// backwards, i.e. a repository that depends on the root.
+const DEPENDENT_RELATION: &str = "dependent";
+
+/// Each row carries a `relation` column, `dependency` or `dependent`, telling
+/// which way the neighbour was reached, so `both` can label it (issue #29).
 pub fn build_repo_node_query(direction: RepoDirection, depth: u32) -> String {
-    let select_part = "RETURN DISTINCT d.name AS name, d.build_system AS build_system, \
-                       d.group_id AS group_id, d.artifact_id AS artifact_id, d.version AS version";
+    let select_part = |relation: &str| {
+        format!(
+            "RETURN DISTINCT d.name AS name, d.build_system AS build_system, \
+             d.group_id AS group_id, d.artifact_id AS artifact_id, d.version AS version, \
+             '{relation}' AS relation"
+        )
+    };
+    let outgoing = format!(
+        "MATCH (root:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{depth}]->(d:Repository) {}",
+        select_part("dependency")
+    );
+    let incoming = format!(
+        "MATCH (d:Repository)-[:DEPENDS_ON*1..{depth}]->(root:Repository {{name: $repo_name}}) {}",
+        select_part(DEPENDENT_RELATION)
+    );
     match direction {
-        RepoDirection::Outgoing => format!(
-            "MATCH (root:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{}]->(d:Repository) {}",
-            depth, select_part
-        ),
-        RepoDirection::Incoming => format!(
-            "MATCH (d:Repository)-[:DEPENDS_ON*1..{}]->(root:Repository {{name: $repo_name}}) {}",
-            depth, select_part
-        ),
-        RepoDirection::Both => format!(
-            "MATCH (root:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{}]->(d:Repository) {} \
-             UNION \
-             MATCH (d:Repository)-[:DEPENDS_ON*1..{}]->(root:Repository {{name: $repo_name}}) {}",
-            depth, select_part, depth, select_part
-        ),
+        RepoDirection::Outgoing => outgoing,
+        RepoDirection::Incoming => incoming,
+        RepoDirection::Both => format!("{outgoing} UNION {incoming}"),
     }
 }
 
@@ -267,14 +275,13 @@ pub async fn repo_graph_handler(
             version: row.get::<String>("version").ok(),
         };
 
-        // For outgoing (or incoming), categorize by query type or fallback
-        match direction {
-            RepoDirection::Outgoing => outgoing_deps.push(node),
-            RepoDirection::Incoming => incoming_deps.push(node),
-            RepoDirection::Both => {
-                // If both, let's query relationship direction or place in outgoing as default
-                outgoing_deps.push(node);
-            }
+        if row
+            .get::<String>("relation")
+            .is_ok_and(|relation| relation == DEPENDENT_RELATION)
+        {
+            incoming_deps.push(node);
+        } else {
+            outgoing_deps.push(node);
         }
     }
 
@@ -353,6 +360,22 @@ mod tests {
 
         let q_both = build_repo_node_query(RepoDirection::Both, 2);
         assert!(q_both.contains("UNION"));
+    }
+
+    #[test]
+    fn test_build_repo_node_query_labels_each_direction() {
+        let q_out = build_repo_node_query(RepoDirection::Outgoing, 3);
+        assert!(q_out.ends_with("'dependency' AS relation"), "{q_out}");
+
+        let q_in = build_repo_node_query(RepoDirection::Incoming, 3);
+        assert!(q_in.ends_with("'dependent' AS relation"), "{q_in}");
+
+        let q_both = build_repo_node_query(RepoDirection::Both, 2);
+        let (outgoing, incoming) = q_both.split_once(" UNION ").unwrap();
+        assert!(outgoing.contains("(root:Repository {name: $repo_name})-[:DEPENDS_ON*1..2]->"));
+        assert!(outgoing.ends_with("'dependency' AS relation"), "{outgoing}");
+        assert!(incoming.contains("-[:DEPENDS_ON*1..2]->(root:Repository {name: $repo_name})"));
+        assert!(incoming.ends_with("'dependent' AS relation"), "{incoming}");
     }
 
     #[test]
