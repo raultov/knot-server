@@ -94,7 +94,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   | Field | Required | Description |
   |-------|----------|-------------|
   | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here). |
-  | `branch` | No | Branch to clone (defaults to `"main"`) |
+  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
 
@@ -103,13 +103,15 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > an `https://` URL fails with `could not read Username`, since the server has no HTTPS credentials.
 
   > **Local filesystem paths in `url`:** When `url` is an absolute path to a directory
-  > on the local filesystem (e.g. `/home/raul/workspace/my-app`), the server bypasses
+  > on the local filesystem (e.g. `/home/raul/workspace/my-app`, or the same
+  > directory as `file:///home/raul/workspace/my-app`), the server bypasses
   > `git clone` / `git fetch` and instead mirrors the source's working tree into the
   > workspace. This means **uncommitted working-tree changes in the source are
   > picked up by the next sync** — useful when indexing a repository you are
   > actively developing. A regular `git fetch` only transfers committed objects, so
   > it would miss in-flight edits. See the `Indexing local repositories` section
-  > below for the recommended Docker setup.
+  > below for the recommended Docker setup. A bare repository (path or `file://`)
+  > has no working tree, so it is cloned and fetched like a remote one.
   >
   > **Ignored artifact directories:** The local sync never copies the following
   > build / dependency / IDE directories (matched by base name anywhere in the
