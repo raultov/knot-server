@@ -29,7 +29,7 @@ impl Drop for FileLock {
 /// the same path and lock it too, so two nodes would index the same repository
 /// concurrently. The dot prefix keeps it from colliding with a repository whose
 /// generated id is `locks`.
-const LOCKS_DIR: &str = ".locks";
+pub const LOCKS_DIR: &str = ".locks";
 
 /// `<workspace>/.locks/<repo_id>.lock`
 pub fn repo_lock_path(workspace_dir: &Path, repo_id: &str) -> PathBuf {

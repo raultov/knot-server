@@ -941,9 +941,9 @@ dependencies = [
 
 [[package]]
 name = "fastembed"
-version = "7.8.0"
+version = "7.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb32b4b0b8ff326c8737805388b51cb326c698979ba1acb32412bdd3c52a274a"
+checksum = "fad22991af764f547f6d0cea10acdf16dfdf39c5918765e617aab5cd2029e1fc"
 dependencies = [
  "hf-hub",
  "ndarray",
@@ -1692,9 +1692,9 @@ dependencies = [
 
 [[package]]
 name = "knot"
-version = "1.20.1"
+version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08fd2371e93982adba81cf2bf68940a91a60429521ef25263cd46492eac82a95"
+checksum = "d22da038725151763eb9d6b318c619fe4952a1150e642b61120c1f5217dbfc06"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1735,7 +1735,6 @@ dependencies = [
  "tree-sitter-scss",
  "tree-sitter-typescript",
  "uuid",
- "walkdir",
 ]
 
 [[package]]

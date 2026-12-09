@@ -43,6 +43,11 @@ fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
 /// milliseconds; this only runs out when a holder is stuck.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The registry's files in the workspace.
+pub const REGISTRY_FILE: &str = "repos.json";
+pub const REGISTRY_LOCK_FILE: &str = "repos.json.lock";
+pub const REGISTRY_TEMP_FILE: &str = "repos.json.tmp";
+
 pub struct Registry {
     data: RegistryData,
     json_path: PathBuf,
@@ -54,8 +59,8 @@ impl Registry {
     pub fn load_or_create(workspace_dir: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(workspace_dir)?;
 
-        let json_path = workspace_dir.join("repos.json");
-        let lock_path = workspace_dir.join("repos.json.lock");
+        let json_path = workspace_dir.join(REGISTRY_FILE);
+        let lock_path = workspace_dir.join(REGISTRY_LOCK_FILE);
 
         let _lock = acquire_file_lock_waiting(&lock_path, LOCK_TIMEOUT)?;
 
@@ -111,7 +116,7 @@ impl Registry {
         let res = f(&mut self.data)?;
 
         let json = serde_json::to_string_pretty(&self.data)?;
-        let temp_path = self.json_path.with_extension("json.tmp");
+        let temp_path = self.json_path.with_file_name(REGISTRY_TEMP_FILE);
         crate::fs_utils::write_file_atomically_with_temp(&self.json_path, &temp_path, &json)?;
         Ok(res)
     }

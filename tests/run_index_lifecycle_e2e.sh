@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # E2E index lifecycle tests for knot-server: how registrations and syncs
-# reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27),
-# and what the server makes of it (issues #28-#31).
+# reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
+# knot 1.22.0, issue #36), and what the server makes of it (issues #28-#31,
+# #34, #35).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -32,6 +33,25 @@
 #      method, not onto a homonym in another package, and still lifts a Rust
 #      impl in another file onto its struct. A call to a method of a hidden
 #      interface lands on no class with the interface's name (#30).
+#   N. In a cloned Java repository, a route constant read through a
+#      committed symlink, and a constants file and an application config
+#      left untracked in the checkout by .gitignore, never reach endpoints,
+#      client calls or any entity, even when a sync re-parses their readers
+#      (knot#85, knot#86).
+#   O. this.m() bound to a grandparent's method keeps its CALLS edge after a
+#      sync re-indexes only the subclass (knot#89).
+#   P. A .csproj follows a push editing only its Directory.Packages.props,
+#      and a gitignored props file left nearer in the checkout supplies no
+#      version (knot#94, knot#98, knot#99).
+#   Q. A URL ending in '/.' or '/..', or named like an entry of the workspace,
+#      is rejected with 400, and the workspace, its parent and the other
+#      repositories' checkouts and locks are left in place (#34).
+#   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
+#      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
+#      naming the variable (#35).
+#   S. A cloned Rust crate with two directory links to itself is indexed
+#      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
+#      so it runs after the others.
 #   M. SIGTERM stops the server within 10 s while a /api/logs/stream client
 #      is connected (#28). It stops the server, so it runs last.
 
@@ -50,7 +70,10 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
-WORKSPACE_DIR="/tmp/knot-lifecycle-e2e-$$"
+# The workspace's parent belongs to the suite: Test Q checks that nothing
+# deletes it.
+SUITE_DIR="/tmp/knot-lifecycle-e2e-$$"
+WORKSPACE_DIR="$SUITE_DIR/ws"
 FIXTURE_DIR="/tmp/knot-lifecycle-e2e-fixtures-$$"
 SERVER_PORT=18088
 SERVER_PID=""
@@ -86,7 +109,7 @@ cleanup() {
     fi
     cd "$SCRIPT_DIR"
     e2e_db_down
-    rm -rf "$WORKSPACE_DIR" "$FIXTURE_DIR" 2>/dev/null || true
+    rm -rf "$SUITE_DIR" "$FIXTURE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
 
     echo ""
@@ -207,7 +230,7 @@ e2e_db_ready || exit 1
 # ── Step 2: Server ───────────────────────────────────────────
 echo -e "${YELLOW}[2/3] Starting knot-server...${NC}"
 cd "$PROJECT_ROOT"
-rm -rf "$WORKSPACE_DIR" "$FIXTURE_DIR"
+rm -rf "$SUITE_DIR" "$FIXTURE_DIR"
 mkdir -p "$WORKSPACE_DIR" "$FIXTURE_DIR"
 mkdir -p /tmp/fastembed_cache_shared
 ln -s /tmp/fastembed_cache_shared "$WORKSPACE_DIR/fastembed_cache"
@@ -579,6 +602,227 @@ expect "$(class_edges "$TYPES" c/Caller.java e/Shape.java)" -eq 0 "with interfac
 expect "$(class_edges "$CLASSES" c/Caller.java e/Shape.java)" -eq 0 \
     "with interfaces hidden: the call to d.Shape does not land on the class e.Shape"
 
+# Entities of repository $1 whose text holds $2, in Neo4j.
+entities_holding() {
+    neo4j_query_value "MATCH (e:Entity {repo_name: '$1'})
+        WHERE (e.name + coalesce(e.fqn, '') + coalesce(e.signature, '') + coalesce(e.docstring, '')
+               + coalesce(e.embed_text, '')) CONTAINS '$2' RETURN count(e)"
+}
+
+# ── Test N: gitignored and symlinked files of a cloned repository (knot#85, knot#86) ──
+echo -e "\n${CYAN}Test N: route constants and config read through a symlink or left by .gitignore never reach the index${NC}"
+RL_PKG="$FIXTURE_DIR/routeleak-src/src/main/java/com/qa/leak"
+mkdir -p "$RL_PKG/web" "$FIXTURE_DIR/routeleak-outside"
+printf 'src/main/java/com/qa/leak/Ignored.java\nsrc/main/resources/application-local.yml\n' \
+    > "$FIXTURE_DIR/routeleak-src/.gitignore"
+printf 'package com.qa.leak;\n\npublic final class Tracked {\n    public static final String BASE = "/tracked";\n}\n' \
+    > "$RL_PKG/Tracked.java"
+printf 'package com.qa.leak;\n\npublic final class Linked {\n    public static final String BASE = "/linked-marker";\n}\n' \
+    > "$FIXTURE_DIR/routeleak-outside/Linked.java"
+ln -s "$FIXTURE_DIR/routeleak-outside/Linked.java" "$RL_PKG/Linked.java"
+# order_controller <path>: one route per constants class, all ending in <path>.
+order_controller() {
+    printf 'package com.qa.leak.web;\n\nimport com.qa.leak.Ignored;\nimport com.qa.leak.Linked;\nimport com.qa.leak.Tracked;\n\n@RestController\npublic class OrderController {\n    @GetMapping(Tracked.BASE + "/%s")\n    public String tracked() {\n        return "";\n    }\n\n    @GetMapping(Linked.BASE + "/%s")\n    public String linked() {\n        return "";\n    }\n\n    @GetMapping(Ignored.BASE + "/%s")\n    public String ignored() {\n        return "";\n    }\n}\n' \
+        "$1" "$1" "$1" > "$RL_PKG/web/OrderController.java"
+}
+# billing_client <path>: a Feign client whose base URL only the ignored config sets.
+billing_client() {
+    # shellcheck disable=SC2016 # ${billing.url} is a Spring placeholder
+    printf 'package com.qa.leak;\n\n@FeignClient(name = "billing", url = "${billing.url}")\npublic interface BillingClient {\n    @GetMapping("/%s")\n    String invoices();\n}\n' \
+        "$1" > "$RL_PKG/BillingClient.java"
+}
+# Client calls of repository $1 ("GET /path", sorted, comma-separated).
+client_call_names() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/graph?relationships=ROUTES_TO&kinds=endpoints" |
+        jq -r '[.nodes[] | select(.kind == "http_client_call") | .name] | sort | join(",")'
+}
+order_controller orders
+billing_client invoices
+make_bare routeleak
+RL_ID=$(register_repo "$FIXTURE_DIR/routeleak.git")
+echo "  registered as '$RL_ID'"
+wait_indexed "$RL_ID" || exit 1
+expect "$(endpoint_names "$RL_ID")" = "GET /<Ignored.BASE>/orders,GET /<Linked.BASE>/orders,GET /tracked/orders" \
+    "clone: the symlinked constant keeps its placeholder, the tracked one resolves"
+# The checkout keeps untracked files across syncs (git pull), so a file
+# .gitignore keeps out of git can still sit next to the tracked ones.
+mkdir -p "$WORKSPACE_DIR/$RL_ID/src/main/resources"
+printf 'package com.qa.leak;\n\npublic final class Ignored {\n    public static final String BASE = "/ignored-marker";\n}\n' \
+    > "$WORKSPACE_DIR/$RL_ID/src/main/java/com/qa/leak/Ignored.java"
+printf 'billing:\n  url: https://config-marker.internal/v9\n' \
+    > "$WORKSPACE_DIR/$RL_ID/src/main/resources/application-local.yml"
+order_controller orders-v2
+billing_client invoices-v2
+push_change routeleak "edit the controller and the client only"
+if sync_and_wait "$RL_ID"; then
+    pass "sync re-parsing the controller and the client completed"
+else
+    fail "sync re-parsing the controller and the client completed"
+fi
+if [ -f "$WORKSPACE_DIR/$RL_ID/src/main/java/com/qa/leak/Ignored.java" ] &&
+    [ -f "$WORKSPACE_DIR/$RL_ID/src/main/resources/application-local.yml" ]; then
+    pass "the gitignored files stayed in the checkout through the sync"
+else
+    fail "the gitignored files stayed in the checkout through the sync"
+fi
+expect "$(endpoint_names "$RL_ID")" = "GET /<Ignored.BASE>/orders-v2,GET /<Linked.BASE>/orders-v2,GET /tracked/orders-v2" \
+    "sync: the gitignored and symlinked constants keep their placeholders"
+expect "$(client_call_names "$RL_ID")" = "GET /invoices-v2" "sync: the gitignored config gives the client no base URL"
+expect "$(entities_holding "$RL_ID" "-marker")" -eq 0 "no entity holds text of the gitignored or symlinked files"
+
+# ── Test O: this.m() bound to a grandparent's method, after a sync (knot#89) ──
+echo -e "\n${CYAN}Test O: this.m() keeps its grandparent's method after a sync re-indexes only the subclass${NC}"
+TG="$FIXTURE_DIR/tsgrand-src/src"
+mkdir -p "$TG"
+printf 'export class Page {\n  url(): string {\n    return "about:blank";\n  }\n}\n' > "$TG/Page.ts"
+printf 'import { Page } from "./Page";\n\nexport class MidPage extends Page {\n}\n' > "$TG/MidPage.ts"
+printf 'import { MidPage } from "./MidPage";\n\nexport class CdpPage extends MidPage {\n  run(): string {\n    return this.url();\n  }\n}\n' \
+    > "$TG/CdpPage.ts"
+printf 'export class Frame {\n  url(): string {\n    return "about:frame";\n  }\n}\n' > "$TG/Frame.ts"
+make_bare tsgrand
+TG_ID=$(register_repo "$FIXTURE_DIR/tsgrand.git")
+echo "  registered as '$TG_ID'"
+wait_indexed "$TG_ID" || exit 1
+# "<callers of Page.url>|<callers of Frame.url>"
+grandparent_callers() {
+    local page frame
+    page=$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=Page.url&repo=$TG_ID" | jq -r '[.calls[]?.name] | join(",")')
+    frame=$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=Frame.url&repo=$TG_ID" | jq -r '[.calls[]?.name] | join(",")')
+    echo "$page|$frame"
+}
+expect "$(grandparent_callers)" = "run|" "clone: CdpPage.run calls Page.url, not Frame.url"
+printf '\n// touched\n' >> "$TG/CdpPage.ts"
+push_change tsgrand "touch the subclass only"
+if sync_and_wait "$TG_ID"; then
+    pass "sync of the subclass completed"
+else
+    fail "sync of the subclass completed"
+fi
+expect "$(grandparent_callers)" = "run|" "sync: CdpPage.run still calls Page.url, not Frame.url"
+
+# ── Test P: a .csproj follows its Directory.Packages.props (knot#94, knot#98, knot#99) ──
+echo -e "\n${CYAN}Test P: a .csproj follows a push editing only Directory.Packages.props${NC}"
+CS="$FIXTURE_DIR/csprops-src"
+mkdir -p "$CS/src/App"
+# write_props <file> <version>: a props file pinning Newtonsoft.Json.
+write_props() {
+    printf '<Project>\n  <ItemGroup>\n    <PackageVersion Include="Newtonsoft.Json" Version="%s" />\n  </ItemGroup>\n</Project>\n' \
+        "$2" > "$1"
+}
+write_props "$CS/Directory.Packages.props" 1.0.0
+printf '<Project Sdk="Microsoft.NET.Sdk">\n  <ItemGroup>\n    <PackageReference Include="Newtonsoft.Json" />\n  </ItemGroup>\n</Project>\n' \
+    > "$CS/src/App/App.csproj"
+printf 'class Program { static void Main() {} }\n' > "$CS/src/App/Program.cs"
+printf 'src/App/Directory.Packages.props\n' > "$CS/.gitignore"
+make_bare csprops
+CS_ID=$(register_repo "$FIXTURE_DIR/csprops.git")
+echo "  registered as '$CS_ID'"
+wait_indexed "$CS_ID" || exit 1
+nuget_dependencies() {
+    neo4j_query_rows "MATCH (e:Entity {repo_name: '$CS_ID', kind: 'build_dependency'}) RETURN e.name ORDER BY e.name" |
+        paste -sd, -
+}
+expect "$(nuget_dependencies)" = "nuget:Newtonsoft.Json:1.0.0" "clone: the version comes from the root props"
+# A gitignored props file nearer the project, left in the checkout.
+write_props "$WORKSPACE_DIR/$CS_ID/src/App/Directory.Packages.props" 9.9.9-ignored-marker
+write_props "$CS/Directory.Packages.props" 2.0.0
+push_change csprops "edit the root props only"
+if sync_and_wait "$CS_ID"; then
+    pass "sync of the props edit completed"
+else
+    fail "sync of the props edit completed"
+fi
+expect "$(nuget_dependencies)" = "nuget:Newtonsoft.Json:2.0.0" "sync: the version follows the pushed props"
+expect "$(entities_holding "$CS_ID" "-marker")" -eq 0 "the gitignored props supplies no version"
+
+# ── Test Q: an id that is not a directory of its own (#34) ──
+echo -e "\n${CYAN}Test Q: a URL ending in '/.' or '/..', or named like a workspace entry, is rejected and deletes nothing${NC}"
+for DIR in dotsrc .locks; do
+    mkdir -p "$FIXTURE_DIR/$DIR/sub"
+    printf 'def dot_fixture():\n    return 1\n' > "$FIXTURE_DIR/$DIR/a.py"
+    (cd "$FIXTURE_DIR/$DIR" && git init -q -b main && git add -A && $GIT commit -qm init)
+done
+KEPT=("$SUITE_DIR/parent-sentinel.txt" "$WORKSPACE_DIR/workspace-sentinel.txt"
+    "$WORKSPACE_DIR/$CS_ID/src/App/App.csproj" "$WORKSPACE_DIR/.locks/$CS_ID.lock")
+echo keep > "$SUITE_DIR/parent-sentinel.txt"
+echo keep > "$WORKSPACE_DIR/workspace-sentinel.txt"
+for KEPT_FILE in "${KEPT[@]}"; do
+    [ -e "$KEPT_FILE" ] || fail "fixture: $KEPT_FILE exists before the registrations"
+done
+for CASE in ".|$FIXTURE_DIR/dotsrc/." "..|file://$FIXTURE_DIR/dotsrc/sub/.." \
+    "..|http://127.0.0.1:9/x/.." ".locks|$FIXTURE_DIR/.locks"; do
+    DOT_ID=${CASE%%|*}
+    URL=${CASE#*|}
+    REGISTERED=$(register_url "$URL")
+    case "$REGISTERED" in
+        "400 "*"ID '$DOT_ID'"*) pass "registering $URL answers 400 naming the id '$DOT_ID'" ;;
+        *) fail "registering $URL answers 400 naming the id '$DOT_ID' (got: $REGISTERED)" ;;
+    esac
+done
+# A job of an accepted registration would run now: wait until none is left.
+for _ in $(seq 1 60); do
+    BUSY=$(curl -sf "$BASE_URL/api/repos" |
+        jq '[.repositories[] | select(.status | IN("pending", "queued", "cloning", "pulling", "indexing"))] | length')
+    [ "${BUSY:-1}" = 0 ] && break
+    sleep 1
+done
+for KEPT_FILE in "${KEPT[@]}"; do
+    if [ -e "$KEPT_FILE" ]; then
+        pass "$KEPT_FILE left in place"
+    else
+        fail "$KEPT_FILE left in place"
+    fi
+done
+expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
+    = 0 "no repository registered under '.', '..' or '.locks'"
+
+# ── Test R: a count or period of 0 (#35) ──
+echo -e "\n${CYAN}Test R: a queue, batch, concurrency or poll interval of 0 stops the server at startup${NC}"
+for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER_BATCH_SIZE \
+    KNOT_SERVER_INGEST_CONCURRENCY; do
+    ZERO_LOG="$SUITE_DIR/zero-$VAR.log"
+    ZERO_EXIT=0
+    env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
+        KNOT_SERVER_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
+        KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
+        KNOT_SERVER_NEO4J_USER="$NEO4J_USER" \
+        KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
+        KNOT_SERVER_PORT=$((SERVER_PORT + 1)) \
+        KNOT_WORKSPACE_DIR="$SUITE_DIR/zero-ws" \
+        "$VAR=0" \
+        timeout 20 "$KNOT_SERVER_BIN" > "$ZERO_LOG" 2>&1 || ZERO_EXIT=$?
+    expect "$ZERO_EXIT" = 2 "$VAR=0: the server exits at startup with code 2"
+    if grep -q "$VAR must be 1 or more" "$ZERO_LOG"; then
+        pass "$VAR=0: the error names the variable and its minimum"
+    else
+        fail "$VAR=0: the error names the variable and its minimum (got: $(head -c 300 "$ZERO_LOG"))"
+    fi
+done
+
+# ── Test S: a Rust crate linking to itself twice (knot#87) ──
+echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
+RS="$FIXTURE_DIR/rustloop-src"
+mkdir -p "$RS/src"
+printf '[package]\nname = "loopy"\nversion = "0.1.0"\nedition = "2021"\n' > "$RS/Cargo.toml"
+printf 'pub fn probe() -> u32 {\n    1\n}\n' > "$RS/src/lib.rs"
+ln -s . "$RS/linka"
+ln -s . "$RS/linkb"
+make_bare rustloop
+RS_ID=$(register_repo "$FIXTURE_DIR/rustloop.git")
+echo "  registered as '$RS_ID'"
+if wait_indexed "$RS_ID"; then
+    pass "the crate is indexed"
+else
+    fail "the crate is indexed"
+fi
+if [ -L "$WORKSPACE_DIR/$RS_ID/linka" ] && [ -L "$WORKSPACE_DIR/$RS_ID/linkb" ]; then
+    pass "the checkout holds both links"
+else
+    fail "the checkout holds both links"
+fi
+expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: '$RS_ID', fqn: 'loopy::probe'}) RETURN count(e)")" -eq 1 \
+    "src/lib.rs indexed as loopy::probe"
+
 # ── Test M: SIGTERM with an open log stream (#28); stops the server, keep last ──
 echo -e "\n${CYAN}Test M: SIGTERM stops the server while a /api/logs/stream client is connected${NC}"
 STREAM_HEADERS="$FIXTURE_DIR/stream-headers.txt"
@@ -638,6 +882,12 @@ echo "  - A cloned repository with a corrupt index state re-indexes in full"
 echo "  - A path or file:// URL ending in '/' registers under the directory's id"
 echo "  - /graph/repos with the default direction labels dependents and dependencies"
 echo "  - The class overview lifts a method call onto the callee's own class"
+echo "  - Gitignored and symlinked files feed no route, client call or entity"
+echo "  - this.m() keeps its grandparent's method after a subclass-only sync"
+echo "  - A .csproj follows a push editing only Directory.Packages.props"
+echo "  - A URL ending in '/.' or '/..' is rejected and deletes nothing"
+echo "  - A queue, batch, concurrency or poll interval of 0 stops the server at startup"
+echo "  - A Rust crate linking to itself twice is indexed"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then

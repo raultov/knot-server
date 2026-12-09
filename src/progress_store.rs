@@ -74,9 +74,12 @@ pub fn format_stage(stage: knot::pipeline::progress::IndexingStage) -> String {
         .unwrap_or_else(|| "idle".to_string())
 }
 
+/// Directory of the snapshots in the workspace.
+pub const PROGRESS_DIR: &str = "progress";
+
 /// `<workspace>/progress`
 pub fn progress_dir(workspace: &Path) -> PathBuf {
-    workspace.join("progress")
+    workspace.join(PROGRESS_DIR)
 }
 
 /// `<workspace>/progress/<repo_id>.json`

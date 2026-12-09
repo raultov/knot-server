@@ -501,6 +501,10 @@ async fn process_repository(
     state: &Arc<crate::models::AppState>,
     job: &IndexJob,
 ) -> anyhow::Result<()> {
+    // 0. Every step below may wipe the local directory (issue #34).
+    crate::models::validate_repo_dir(&state.workspace_dir, repo)
+        .map_err(|reason| anyhow::anyhow!("refusing to process '{}': {reason}", repo.id))?;
+
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
@@ -715,6 +719,42 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    /// Issue #34: an entry whose local path is not its own directory in the
+    /// workspace fails before anything is wiped or synced into it.
+    #[tokio::test]
+    async fn test_process_repository_refuses_a_directory_not_its_own() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let source = dir.path().join("src").join("app");
+        let kept = [
+            workspace.join("victim").join("a.py"),
+            dir.path().join("outside").join("app").join("a.py"),
+        ];
+        for file in kept.iter().chain([&source.join("a.py")]) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"keep").unwrap();
+        }
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        let state = create_test_state(&workspace).await;
+
+        for (id, local_path) in [
+            (".", workspace.join(".")),
+            ("app", dir.path().join("outside").join("app")),
+        ] {
+            let mut repo = make_test_repo(id, &local_path, RepoStatus::Cloning);
+            repo.url = source.to_string_lossy().into_owned();
+            let job = IndexJob::Clone { repo_id: id.into() };
+            let error = process_repository(&repo, &state, &job).await.unwrap_err();
+            assert!(
+                error.to_string().contains("refusing to process"),
+                "{error:#}"
+            );
+        }
+        for file in &kept {
+            assert!(file.exists(), "{} was removed", file.display());
+        }
     }
 
     #[tokio::test]

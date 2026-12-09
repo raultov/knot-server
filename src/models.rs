@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
@@ -300,6 +301,104 @@ pub fn repo_local_path(workspace_dir: &str, repo_id: &str) -> String {
         .into_owned()
 }
 
+/// What the server itself keeps in the workspace, next to the repositories.
+const RESERVED_WORKSPACE_NAMES: [&str; 6] = [
+    crate::locking::LOCKS_DIR,
+    crate::progress_store::PROGRESS_DIR,
+    crate::FASTEMBED_CACHE_DIR,
+    crate::registry::REGISTRY_FILE,
+    crate::registry::REGISTRY_LOCK_FILE,
+    crate::registry::REGISTRY_TEMP_FILE,
+];
+
+/// Checks that `id` names a directory of its own directly under the workspace,
+/// and says why not otherwise (issue #34). Jobs wipe that directory, so `.`
+/// would wipe the workspace, with every other repository, and `..` its parent.
+pub fn validate_repo_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("the repository ID is empty".into());
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "the repository ID '{id}' may only contain letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if id == "." || id == ".." {
+        return Err(format!(
+            "the repository ID '{id}' names the workspace itself or its parent"
+        ));
+    }
+    // Windows drops trailing dots from a name: `app.` is `app`, `...` is `.`.
+    if id.ends_with('.') {
+        return Err(format!(
+            "the repository ID '{id}' ends with '.', which Windows drops from directory names"
+        ));
+    }
+    let folded = fold_to_ascii(id);
+    if let Some(name) = RESERVED_WORKSPACE_NAMES
+        .iter()
+        .find(|name| **name == folded)
+    {
+        return Err(format!(
+            "the repository ID '{id}' is reserved for the workspace's own '{name}'"
+        ));
+    }
+    Ok(())
+}
+
+/// `id` in lower case, as a case-insensitive file system (macOS, Windows)
+/// may compare it with an ASCII name: the only other letters whose case
+/// folding, upper case or canonical form is ASCII are folded too, so that
+/// `.loc\u{212A}s` (Kelvin sign) cannot name `.locks`.
+fn fold_to_ascii(id: &str) -> String {
+    let mut folded = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '\u{DF}' | '\u{1E9E}' => folded.push_str("ss"),
+            '\u{131}' => folded.push('i'),
+            '\u{17F}' => folded.push('s'),
+            '\u{212A}' => folded.push('k'),
+            '\u{FB00}' => folded.push_str("ff"),
+            '\u{FB01}' => folded.push_str("fi"),
+            '\u{FB02}' => folded.push_str("fl"),
+            '\u{FB03}' => folded.push_str("ffi"),
+            '\u{FB04}' => folded.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => folded.push_str("st"),
+            c => folded.push(c.to_ascii_lowercase()),
+        }
+    }
+    folded
+}
+
+/// Checks that `entry` has a valid id ([`validate_repo_id`]) and that its
+/// local path, which jobs wipe and rewrite, is that id's directory in
+/// `workspace_dir`, however either path is spelled.
+pub fn validate_repo_dir(workspace_dir: &str, entry: &RepoEntry) -> Result<(), String> {
+    validate_repo_id(&entry.id)?;
+    let local_path = Path::new(&entry.local_path);
+    let in_workspace = local_path.file_name() == Some(OsStr::new(&entry.id))
+        && local_path
+            .parent()
+            .is_some_and(|parent| same_dir(parent, Path::new(workspace_dir)));
+    if !in_workspace {
+        return Err(format!(
+            "the local path {} is not {}, the repository's directory in the workspace",
+            entry.local_path,
+            repo_local_path(workspace_dir, &entry.id)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` name the same directory, also through a symlink or a
+/// relative path.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub struct AppState {
     pub vector_db: Arc<VectorDb>,
     pub graph_db: Arc<GraphDb>,
@@ -408,6 +507,109 @@ mod tests {
     fn test_repo_local_path() {
         let path = repo_local_path("/var/lib/knot/repos", "my-repo");
         assert_eq!(path, "/var/lib/knot/repos/my-repo");
+    }
+
+    #[test]
+    fn test_validate_repo_id_accepts_directories_of_their_own() {
+        for id in [
+            "my-repo",
+            "knot_server",
+            "app.v2",
+            ".github",
+            "..hidden",
+            "ñandú",
+            "straße",
+            "locks",
+            "progress-ui",
+        ] {
+            assert_eq!(validate_repo_id(id), Ok(()), "{id}");
+        }
+    }
+
+    #[test]
+    fn test_validate_repo_id_rejects_ids_without_a_directory_of_their_own() {
+        for id in [
+            "",
+            ".",
+            "..",
+            "...",
+            "app.",
+            "a/b",
+            r"a\b",
+            "a b",
+            ".locks",
+            ".LOCKS",
+            "progress",
+            "Progress",
+            "fastembed_cache",
+            "repos.json",
+            "repos.json.lock",
+            "repos.json.tmp",
+            // Folded to the reserved names by case-insensitive file systems.
+            ".loc\u{212A}s",
+            "progre\u{17F}s",
+            "fa\u{FB06}embed_cache",
+        ] {
+            assert!(validate_repo_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    /// Issue #34: URLs whose last part is `.` or `..`.
+    #[test]
+    fn test_dot_urls_generate_rejected_ids() {
+        for (url, id) in [
+            ("/src/app/.", "."),
+            ("file:///src/app/sub/..", ".."),
+            ("http://host/x/..", ".."),
+        ] {
+            assert_eq!(generated_id(url), id, "{url}");
+            let reason = validate_repo_id(id).unwrap_err();
+            assert!(reason.contains("names the workspace itself"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn test_validate_repo_dir_requires_the_ids_own_directory() {
+        let entry = |id: &str, local_path: &str| RepoEntry {
+            id: id.into(),
+            url: "u".into(),
+            auth_type: AuthType::Ssh,
+            local_path: local_path.into(),
+            branch: "main".into(),
+            webhook_secret: None,
+            last_indexed: None,
+            status: RepoStatus::Indexed,
+            last_error: None,
+            pending_job: None,
+        };
+        assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
+        assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
+        for (id, local_path) in [
+            ("app", "/old/app"),
+            ("app", "/ws"),
+            ("app", "/ws/other"),
+            (".", "/ws/."),
+            ("..", "/ws/.."),
+        ] {
+            assert!(
+                validate_repo_dir("/ws", &entry(id, local_path)).is_err(),
+                "{id} at {local_path}"
+            );
+        }
+
+        // Another spelling of the workspace is the same directory.
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        let ws = workspace.to_string_lossy();
+        let respelled = dir.path().join("other").join("..").join("ws").join("app");
+        assert_eq!(
+            validate_repo_dir(&ws, &entry("app", &respelled.to_string_lossy())),
+            Ok(())
+        );
+        let elsewhere = dir.path().join("other").join("app");
+        assert!(validate_repo_dir(&ws, &entry("app", &elsewhere.to_string_lossy())).is_err());
     }
 
     #[test]

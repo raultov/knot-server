@@ -62,7 +62,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, a local path that does not exist, or an `auth_type` that contradicts the URL scheme", body = ErrorResponse),
+        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, or a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries)", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -192,10 +192,11 @@ fn validate_register_request(
 
     let id = body.generate_id();
     tracing::Span::current().record("repo_id", id.as_str());
-    if id.is_empty() {
+    if let Err(reason) = crate::models::validate_repo_id(&id) {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
-            "Generated repository ID is empty (invalid URL format)",
+            // Not the URL itself: it may carry credentials.
+            format!("Invalid repository URL: {reason}"),
         )));
     }
     Ok((id, auth_type))
@@ -510,6 +511,34 @@ mod tests {
         assert!(state.registry.lock().unwrap().get("private").is_none());
     }
 
+    /// Issue #34: an id that is not a directory of its own in the workspace
+    /// is rejected before anything is stored or enqueued.
+    #[tokio::test]
+    async fn test_register_rejects_ids_without_a_directory_of_their_own() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(&dir.path().join("ws")).await;
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("app").join("sub")).unwrap();
+        std::fs::create_dir_all(src.join(".locks")).unwrap();
+        let src = src.to_string_lossy();
+
+        for (url, id) in [
+            (format!("{src}/app/."), "."),
+            (format!("{src}/app/sub/.."), ".."),
+            ("http://host/x/..".to_string(), ".."),
+            (format!("{src}/.locks"), ".locks"),
+        ] {
+            let response =
+                register_repo_handler(State(state.clone()), Json(request(&url, None))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{url}");
+            let json = json_body(response).await;
+            let error = json["error"].as_str().unwrap();
+            assert!(error.contains(&format!("ID '{id}'")), "{error}");
+        }
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().list().is_empty());
+    }
+
     /// Issue #14: an omitted `auth_type` is inferred from the URL.
     #[tokio::test]
     async fn test_register_infers_auth_type_from_url() {
@@ -642,5 +671,38 @@ mod tests {
             !lock_path.exists(),
             "lock file should be removed after delete"
         );
+    }
+
+    /// Issue #34: a repository an earlier version registered under `.` or
+    /// `..` can be deleted, and the delete leaves the workspace alone.
+    #[tokio::test]
+    async fn test_delete_of_an_id_without_a_directory_of_its_own_keeps_the_workspace() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let kept = [
+            workspace.join("victim").join("a.py"),
+            dir.path().join("outside.txt"),
+        ];
+        for file in &kept {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"keep").unwrap();
+        }
+        let state = create_test_state(&workspace).await;
+
+        for id in [".", ".."] {
+            let local_path = crate::models::repo_local_path(&state.workspace_dir, id);
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .add_or_replace(indexed_entry(id, "/src/app", &local_path))
+                .unwrap();
+            let response = delete_repo_handler(State(state.clone()), Path(id.into())).await;
+            assert_eq!(response.status(), StatusCode::OK, "{id}");
+        }
+        assert!(state.registry.lock().unwrap().list().is_empty());
+        for file in &kept {
+            assert!(file.exists(), "{} was removed", file.display());
+        }
     }
 }
