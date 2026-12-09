@@ -71,13 +71,28 @@ pub struct ServerConfig {
     #[arg(long, env = "KNOT_SERVER_RAYON_THREADS")]
     pub rayon_threads: Option<usize>,
 
-    #[arg(long, env = "KNOT_SERVER_BATCH_SIZE", default_value_t = 128)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_BATCH_SIZE",
+        default_value_t = 128,
+        value_parser = at_least_one::<usize>("KNOT_SERVER_BATCH_SIZE")
+    )]
     pub batch_size: usize,
 
-    #[arg(long, env = "KNOT_SERVER_INGEST_CONCURRENCY", default_value_t = 4)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_INGEST_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = at_least_one::<usize>("KNOT_SERVER_INGEST_CONCURRENCY")
+    )]
     pub ingest_concurrency: usize,
 
-    #[arg(long, env = "KNOT_SERVER_POLL_INTERVAL_SECS", default_value_t = 86400)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_POLL_INTERVAL_SECS",
+        default_value_t = 86400,
+        value_parser = at_least_one::<u64>("KNOT_SERVER_POLL_INTERVAL_SECS")
+    )]
     pub poll_interval_secs: u64,
 
     #[arg(
@@ -93,14 +108,19 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS",
         default_value_t = 60,
-        value_parser = clap::value_parser!(u64).range(1..)
+        value_parser = at_least_one::<u64>("KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS")
     )]
     pub stuck_check_interval_secs: u64,
 
     #[arg(long, env = "KNOT_SERVER_MAX_INDEX_AGE_SECS", default_value_t = 86400)]
     pub max_index_age_secs: u64,
 
-    #[arg(long, env = "KNOT_SERVER_QUEUE_CAPACITY", default_value_t = 16)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_QUEUE_CAPACITY",
+        default_value_t = 16,
+        value_parser = at_least_one::<usize>("KNOT_SERVER_QUEUE_CAPACITY")
+    )]
     pub queue_capacity: usize,
 
     #[arg(long, env = "KNOT_SERVER_METRICS_ENABLED", default_value_t = true)]
@@ -137,9 +157,26 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_LOG_BUFFER_LINES",
         default_value_t = crate::log_buffer::DEFAULT_BUFFER_LINES,
-        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        value_parser = at_least_one::<usize>("KNOT_SERVER_LOG_BUFFER_LINES")
     )]
     pub log_buffer_lines: usize,
+}
+
+/// Parser for a setting that must be 1 or more: at 0, a queue, a batch, a
+/// concurrency limit or a period has no room and the server panics or hangs
+/// (issue #35). The message names `env`, where operators set these.
+fn at_least_one<T: TryFrom<u64>>(
+    env: &'static str,
+) -> impl Fn(&str) -> Result<T, String> + Clone + Send + Sync + 'static {
+    move |value| {
+        let n: u64 = value
+            .parse()
+            .map_err(|e| format!("{env} must be a whole number of 1 or more: {e}"))?;
+        if n == 0 {
+            return Err(format!("{env} must be 1 or more"));
+        }
+        T::try_from(n).map_err(|_| format!("{env} is too large"))
+    }
 }
 
 impl ServerConfig {
@@ -379,6 +416,38 @@ mod tests {
             "0",
         ];
         assert!(ServerConfig::try_parse_from(args).is_err());
+    }
+
+    /// Issue #35: 0 left a queue, a batch, a concurrency limit or a timer
+    /// with no room, and the server panicked or hung.
+    #[test]
+    fn test_counts_and_periods_reject_zero_naming_their_variable() {
+        let command = ServerConfig::command();
+        for flag in [
+            "batch-size",
+            "ingest-concurrency",
+            "poll-interval-secs",
+            "stuck-check-interval-secs",
+            "queue-capacity",
+            "log-buffer-lines",
+        ] {
+            let env = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(flag))
+                .and_then(|arg| arg.get_env())
+                .unwrap_or_else(|| panic!("--{flag} has an environment variable"))
+                .to_string_lossy()
+                .into_owned();
+            let parse = |value: &str| {
+                let arg = format!("--{flag}={value}");
+                ServerConfig::try_parse_from(["knot-server", "--neo4j-password", "secret", &arg])
+            };
+            let err = parse("0").unwrap_err().to_string();
+            assert!(err.contains(&format!("{env} must be 1 or more")), "{err}");
+            let err = parse("-1").unwrap_err().to_string();
+            assert!(err.contains(&env), "{err}");
+            assert!(parse("1").is_ok(), "--{flag} 1");
+        }
     }
 
     #[test]
