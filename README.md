@@ -22,6 +22,15 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > parser/Javadoc fixes. **Existing Groovy repositories must be re-indexed**
 > (`POST /api/repos/{id}/sync`) for the new entities and `OVERRIDES` edges
 > to materialize. See the [CHANGELOG](CHANGELOG.md) for details.
+>
+> ⚠️ **Upgrading to knot 1.22.0 — re-register the affected repos.** A sync
+> re-indexes only the files that changed, so until their files change, Rust
+> repositories keep the old FQNs of methods in `impl` blocks of child modules,
+> and Java/Kotlin repositories keep routes and HTTP client links read from
+> gitignored or symlinked files. To rebuild one from scratch, register it again
+> (`POST /api/repos`) with its **original** `url`, `branch`, `auth_type` and
+> `webhook_secret`: a registration replaces all four, and its clone wipes the
+> index and the checkout before rebuilding them. See the [CHANGELOG](CHANGELOG.md).
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -93,7 +102,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
   | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
@@ -1021,13 +1030,13 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_EMBED_MODEL` | `AllMiniLML6V2` | Embedding model used for **both** indexing and query embedding, owned by `knot`. The supported set is closed to exactly two models: `AllMiniLML6V2` (384, default) and `BGEBaseENV15` (768). The vector **dimension** and the default collection are derived from the model; changing the model requires a full re-index. |
 | `KNOT_SERVER_EMBED_DIM` | *(deprecated)* | **Deprecated.** The dimension is derived from `KNOT_EMBED_MODEL`. An agreeing value still parses and warns; a contradicting one aborts. Removed in the next major. |
 | `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). |
-| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. |
-| `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. |
-| `KNOT_SERVER_POLL_INTERVAL_SECS` | `86400` (24h) | How often the background scheduler runs |
+| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1`. |
+| `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1`. |
+| `KNOT_SERVER_POLL_INTERVAL_SECS` | `86400` (24h) | How often the background scheduler runs. Must be at least `1`. |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed |
 | `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. Only a repository still in `cloning` / `pulling` / `indexing` can have an orphaned lock: its lock file is removed and the repository re-queued. A lock file that a live worker still holds is never removed, however old, and the file every finished job leaves on an idle repository is left alone. |
 | `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS` | `60` | How often the server looks for repositories stuck in `cloning` / `pulling` / `indexing` with no worker holding their lock (left by a crashed node). A repository seen stuck on two consecutive checks is re-enqueued. Must be at least `1`. |
-| `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. |
+| `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. Must be at least `1`. |
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
@@ -1453,7 +1462,10 @@ embedding model and its native dimension (e.g. `BGEBaseENV15 · 768 dims`).
 
 `knot-server` is designed to run in horizontal scale-out clusters. Multiple instances
 share a common workspace directory (NFS, EFS, or Kubernetes RWX PVC) and coordinate
-via file-based locks — no distributed consensus protocol required.
+via file-based locks — no distributed consensus protocol required. Mount it at the same
+path and set the same `KNOT_WORKSPACE_DIR` on every node: the registry stores each
+repository's directory as `<workspace>/<id>`, and a node refuses to run a job for a
+directory that is not in its own workspace, since the job wipes it.
 
 A worker holds a repository's lock for the whole job, so the lock tells live work apart
 from an interrupted job: on startup a node only re-enqueues the unfinished repositories
