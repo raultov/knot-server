@@ -383,8 +383,11 @@ async fn setup_neo4j(uri: &str, user: &str, pass: &str) -> GraphDb {
     graph_db
 }
 
+/// Directory of the embedding model cache in the workspace.
+const FASTEMBED_CACHE_DIR: &str = "fastembed_cache";
+
 fn setup_fastembed_cache(workspace_dir: &str) -> anyhow::Result<std::path::PathBuf> {
-    let fastembed_cache_dir = Path::new(workspace_dir).join("fastembed_cache");
+    let fastembed_cache_dir = Path::new(workspace_dir).join(FASTEMBED_CACHE_DIR);
     let cache_str = fastembed_cache_dir
         .to_str()
         .expect("workspace_dir contains invalid UTF-8");
