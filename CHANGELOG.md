@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-10
+
 ### Security
 - **A local source inside the workspace is no longer deleted** ([#37](https://github.com/raultov/knot-server/issues/37)). A working tree or bare repository registered from `<workspace>/<id>`, which is the repository's own directory there, was wiped with its `.git` history by the first job, before the copy's same-path guard ran. A source anywhere inside that directory was wiped the same way. Registration now answers `400` for a local source that is, or lies inside, `<workspace>/<id>`, or is the workspace itself. Jobs check this before taking the lock and again once they hold it, so a source moved into place while a job waited is caught too. A cleanup (the failure of a never-indexed repository, a delete) leaves such a directory in place. Directories are compared by identity (device and inode), so a symlinked or relative spelling of the workspace, a letter case that a case-insensitive file system ignores, or a bind mount does not hide the overlap.
 - **An empty `webhook_secret` is no secret** ([#38](https://github.com/raultov/knot-server/issues/38)). `"webhook_secret": ""` was stored as the secret, so anyone could trigger syncs with an empty `X-Gitlab-Token`, or with an HMAC keyed with `""`. Registration now answers `400` for a secret that is empty or only whitespace. A blank secret stored by an earlier version counts as none: `has_webhook_secret` is `false` and deliveries get `401`.
