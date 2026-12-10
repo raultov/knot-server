@@ -192,6 +192,7 @@ pub(crate) async fn handle_job_failure(
     crate::cleanup::cleanup_repo_artifacts(
         state,
         &repo.id,
+        Some(&repo.url),
         CleanupScope {
             databases: wipe,
             local_dir: wipe,
@@ -279,6 +280,7 @@ async fn wipe_before_action(
         crate::cleanup::cleanup_repo_artifacts(
             state,
             &repo.id,
+            Some(&repo.url),
             CleanupScope {
                 databases: true,
                 local_dir: true,
@@ -501,7 +503,7 @@ async fn process_repository(
     state: &Arc<crate::models::AppState>,
     job: &IndexJob,
 ) -> anyhow::Result<()> {
-    // 0. Every step below may wipe the local directory (issue #34).
+    // 0. Every step below may wipe the local directory (issues #34, #37).
     crate::models::validate_repo_dir(&state.workspace_dir, repo)
         .map_err(|reason| anyhow::anyhow!("refusing to process '{}': {reason}", repo.id))?;
 
@@ -754,6 +756,65 @@ mod tests {
         }
         for file in &kept {
             assert!(file.exists(), "{} was removed", file.display());
+        }
+    }
+
+    /// Issue #37: a never-indexed repository whose local source is its own
+    /// directory in the workspace (a working tree or a bare repository), or
+    /// lies inside it, fails without the job or its failure handling
+    /// deleting the source.
+    #[tokio::test]
+    async fn test_job_keeps_a_local_source_in_the_repo_dir() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let tree = workspace.join("insrc");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        let bare = workspace.join("bare");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let nested = workspace.join("outer").join("x").join("outer");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        let sources = [
+            ("insrc", tree.to_string_lossy().into_owned(), tree.clone()),
+            ("bare", format!("file://{}", bare.display()), bare.clone()),
+            (
+                "outer",
+                nested.to_string_lossy().into_owned(),
+                nested.clone(),
+            ),
+        ];
+        for (_, _, source) in &sources {
+            std::fs::write(source.join("keep.txt"), b"keep").unwrap();
+        }
+
+        for (id, url, _) in &sources {
+            let local_path = workspace.join(id);
+            let mut repo = make_test_repo(id, &local_path, RepoStatus::Cloning);
+            repo.url = url.clone();
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .add_or_replace(repo.clone())
+                .unwrap();
+            let job = IndexJob::Clone {
+                repo_id: (*id).into(),
+            };
+            let error = process_repository(&repo, &state, &job).await.unwrap_err();
+            assert!(error.to_string().contains("the local source"), "{error:#}");
+            handle_job_failure(&state, &repo, format!("{error:#}")).await;
+        }
+        for (_, _, source) in &sources {
+            assert!(
+                source.join("keep.txt").exists(),
+                "{} was removed",
+                source.display()
+            );
         }
     }
 

@@ -111,6 +111,37 @@ fn is_bare_git_repo(p: &Path) -> bool {
         && p.join("refs").is_dir()
 }
 
+/// Checks that the local source `src` lies outside `dst`, the repository's
+/// directory in the workspace, and says why not otherwise. Jobs wipe `dst`
+/// and rewrite it, so a source that is `dst` or lies inside it would be
+/// deleted (issue #37); the workspace itself (`dst`'s parent) is no source
+/// either. A source that does not exist passes: reading it reports that.
+pub fn check_source_location(src: &Path, dst: &Path) -> Result<(), String> {
+    let Ok(source) = fs::canonicalize(src) else {
+        return Ok(());
+    };
+    if fs::canonicalize(dst).is_ok_and(|dir| source.starts_with(dir)) {
+        return Err(format!(
+            "the local source {} is or lies inside {}, the repository's directory \
+             in the workspace, which the server wipes and rewrites; move the source \
+             out of the workspace",
+            src.display(),
+            dst.display()
+        ));
+    }
+    if dst
+        .parent()
+        .and_then(|workspace| fs::canonicalize(workspace).ok())
+        .is_some_and(|workspace| workspace == source)
+    {
+        return Err(format!(
+            "the local source {} is the workspace itself",
+            src.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
     let src_path = PathBuf::from(src);
     let dst_path = PathBuf::from(dst);
@@ -119,24 +150,10 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
         anyhow::bail!("Source path is not a directory: {}", src);
     }
 
-    // Refuse to copy a directory onto itself. `fs::copy(file, file)` opens
-    // the destination with O_TRUNC and then reads from the same file
-    // descriptor, leaving every file empty. This happens whenever the
-    // caller puts the source repo inside the knot-server workspace and
-    // the registry derives `local_path = workspace/<id>` from the same
-    // basename. Bail with a clear error instead of corrupting the
-    // user's source tree.
-    let src_canon = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-    let dst_canon = fs::canonicalize(&dst_path).unwrap_or_else(|_| dst_path.clone());
-    if src_canon == dst_canon {
-        anyhow::bail!(
-            "local sync source and destination resolve to the same path ({}); \
-             place the source repo outside the knot-server workspace, or \
-             register a URL whose basename does not collide with the \
-             workspace dir layout",
-            src_canon.display()
-        );
-    }
+    // The job checks this before wiping `dst`; checked again here because
+    // copying a directory onto itself empties every file, and pruning a
+    // directory that holds the source deletes it.
+    check_source_location(&src_path, &dst_path).map_err(anyhow::Error::msg)?;
 
     // Fail fast on a truly unreadable repo root. Subtrees that become
     // unreadable during recursion are handled inside `copy_tree` (best-effort, with a warning) so
@@ -595,7 +612,7 @@ mod tests {
         assert!(result.is_err(), "expected same-path sync to fail loudly");
         let msg = result.unwrap_err().to_string();
         assert!(
-            msg.contains("same path") || msg.contains("outside"),
+            msg.contains("is or lies inside"),
             "error message should explain the cause, got: {msg}"
         );
 
@@ -604,6 +621,77 @@ mod tests {
             fs::read_to_string(dir.path().join("important.java")).unwrap(),
             "class Important {}"
         );
+    }
+
+    /// Issue #37: a source the job's wipe would delete is refused, however
+    /// it is spelled; a source elsewhere, or missing, is not.
+    #[test]
+    fn test_check_source_location_refuses_a_source_the_wipe_would_delete() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let dst = workspace.join("app");
+        fs::create_dir_all(dst.join("sub").join("app")).unwrap();
+        fs::create_dir_all(dir.path().join("src").join("app")).unwrap();
+        let spelled = workspace.join("..").join("ws").join("app");
+
+        for (src, refused) in [
+            (dst.clone(), "is or lies inside"),
+            (spelled.clone(), "is or lies inside"),
+            (dst.join("sub").join("app"), "is or lies inside"),
+            (workspace.clone(), "is the workspace itself"),
+        ] {
+            let err = check_source_location(&src, &dst).unwrap_err();
+            assert!(err.contains(refused), "{}: {err}", src.display());
+        }
+        assert!(check_source_location(&dst, &spelled).is_err());
+
+        for src in [
+            dir.path().join("src").join("app"),
+            dir.path().join("missing").join("app"),
+            dir.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                check_source_location(&src, &dst),
+                Ok(()),
+                "{}",
+                src.display()
+            );
+        }
+        let not_yet_cloned = workspace.join("other");
+        assert_eq!(
+            check_source_location(&dir.path().join("src").join("app"), &not_yet_cloned),
+            Ok(())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_source_location_sees_through_a_symlinked_workspace() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(workspace.join("app")).unwrap();
+        std::os::unix::fs::symlink(&workspace, dir.path().join("link")).unwrap();
+
+        let src = dir.path().join("link").join("app");
+        assert!(check_source_location(&src, &workspace.join("app")).is_err());
+        assert!(check_source_location(&workspace.join("app"), &src).is_err());
+    }
+
+    #[test]
+    fn test_sync_refuses_a_source_inside_the_destination() {
+        let dir = TempDir::new().unwrap();
+        let dst = dir.path().join("ws").join("app");
+        let src = dst.join("nested").join("app");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.py"), "def f(): pass\n").unwrap();
+        fs::write(dst.join("keep.txt"), "keep").unwrap();
+
+        let err = sync_local_working_tree(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is or lies inside"), "{err}");
+        assert!(src.join("a.py").exists());
+        assert!(dst.join("keep.txt").exists());
     }
 
     #[test]

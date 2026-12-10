@@ -164,15 +164,15 @@ impl Registry {
         })
     }
 
-    pub fn remove(&mut self, id: &str) -> anyhow::Result<()> {
+    /// Remove the repository `id` and return its entry.
+    pub fn remove(&mut self, id: &str) -> anyhow::Result<RepoEntry> {
         self.mutate(|data| {
             let index = data
                 .repositories
                 .iter()
                 .position(|r| r.id == id)
                 .ok_or_else(|| anyhow::anyhow!("Repository '{}' not found", id))?;
-            data.repositories.remove(index);
-            Ok(())
+            Ok(data.repositories.remove(index))
         })
     }
 
