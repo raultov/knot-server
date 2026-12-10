@@ -372,7 +372,7 @@ fn build_knot_config(
     state: &Arc<crate::models::AppState>,
 ) -> knot::config::Config {
     knot::config::Config {
-        repo_path: repo.local_path.clone(),
+        repo_path: knot_repo_path(&repo.local_path),
         repo_name: repo.id.clone(),
         qdrant_url: state.qdrant_url.clone(),
         qdrant_collection: state.qdrant_collection.clone(),
@@ -396,6 +396,17 @@ fn build_knot_config(
         include_config_files: false,
         embedder_reset_interval: 0,
     }
+}
+
+/// The repository path to give knot: canonicalised, as knot's own CLI does.
+/// knot strips its canonical form from the paths its walk yields, so a
+/// relative or symlinked spelling left file paths stored with the workspace
+/// in front, and lookups by repo-relative path found nothing (issue #42).
+fn knot_repo_path(local_path: &str) -> String {
+    std::fs::canonicalize(local_path).map_or_else(
+        |_| local_path.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// Log the outcome of loading the `IndexState`, preserving the original
@@ -649,6 +660,36 @@ mod tests {
         assert_ne!(knot_cfg.embed_model, env_model);
         assert_eq!(knot_cfg.embed_dim, state.embed_dim);
         assert_eq!(knot_cfg.qdrant_collection, state.qdrant_collection);
+    }
+
+    /// Issue #42: knot gets the canonical repository path, whatever spelling
+    /// the registry holds, and the stored one when there is no directory yet.
+    #[tokio::test]
+    async fn test_build_knot_config_gives_knot_the_canonical_repo_path() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("probe")).unwrap();
+        let state = create_test_state(&workspace).await;
+        let canonical = std::fs::canonicalize(workspace.join("probe")).unwrap();
+
+        let mut spellings = vec![workspace.join("..").join("workspace").join("probe")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&workspace, dir.path().join("link")).unwrap();
+            spellings.push(dir.path().join("link").join("probe"));
+        }
+        for spelling in spellings {
+            let repo = make_test_repo("probe", &spelling, RepoStatus::Indexed);
+            let knot_cfg = build_knot_config(&repo, &state);
+            assert_eq!(Path::new(&knot_cfg.repo_path), canonical, "{spelling:?}");
+        }
+
+        let missing = workspace.join("missing");
+        let repo = make_test_repo("missing", &missing, RepoStatus::Indexed);
+        assert_eq!(
+            build_knot_config(&repo, &state).repo_path,
+            missing.to_string_lossy()
+        );
     }
 
     #[tokio::test]
