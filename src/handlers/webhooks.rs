@@ -41,7 +41,10 @@ pub async fn webhook_handler(
     let (webhook_secret, branch) = {
         let mut registry = state.registry.lock().unwrap();
         match registry.get(&id) {
-            Some(entry) => (entry.webhook_secret.clone(), entry.branch.clone()),
+            Some(entry) => (
+                entry.configured_webhook_secret().map(str::to_owned),
+                entry.branch.clone(),
+            ),
             None => {
                 return error_response(
                     StatusCode::NOT_FOUND,
@@ -321,5 +324,43 @@ mod tests {
             .clone();
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert!(entry.pending_job.is_some());
+    }
+
+    /// Issue #38: a blank secret stored by an earlier version is no secret:
+    /// deliveries signed with it are refused like unsigned ones.
+    #[tokio::test]
+    async fn test_blank_stored_secret_refuses_deliveries_signed_with_it() {
+        let (_dir, state, mut rx) = state_with_repo().await;
+        let body = push_body(Provider::GitHub, "main");
+        for blank in ["", " "] {
+            let mut repo = state
+                .registry
+                .lock()
+                .unwrap()
+                .get("hooked")
+                .unwrap()
+                .clone();
+            repo.webhook_secret = Some(blank.into());
+            state.registry.lock().unwrap().add_or_replace(repo).unwrap();
+
+            let sig = format!(
+                "sha256={}",
+                hex::encode(crate::webhook::compute_hmac_sha256(blank, &body))
+            );
+            let mut github = HeaderMap::new();
+            github.insert("X-Hub-Signature-256", HeaderValue::from_str(&sig).unwrap());
+            github.insert("X-GitHub-Event", HeaderValue::from_static("push"));
+            let mut gitlab = HeaderMap::new();
+            gitlab.insert("X-Gitlab-Token", HeaderValue::from_str(blank).unwrap());
+            gitlab.insert("X-Gitlab-Event", HeaderValue::from_static("Push Hook"));
+            for headers in [github, gitlab] {
+                assert_eq!(
+                    deliver(&state, headers, &body).await,
+                    StatusCode::UNAUTHORIZED,
+                    "{blank:?}"
+                );
+            }
+        }
+        assert!(rx.try_recv().is_err(), "no job may be enqueued");
     }
 }

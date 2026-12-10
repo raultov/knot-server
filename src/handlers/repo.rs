@@ -62,7 +62,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe)", body = ErrorResponse),
+        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty or only whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -178,6 +178,19 @@ fn validate_register_request(
     let auth_type = body
         .resolve_auth_type()
         .map_err(|msg| HandlerError::from(error_response(StatusCode::BAD_REQUEST, msg)))?;
+
+    // Anyone can sign a delivery with a blank secret (issue #38).
+    if body
+        .webhook_secret
+        .as_deref()
+        .is_some_and(crate::models::is_blank_secret)
+    {
+        return Err(HandlerError::from(error_response(
+            StatusCode::BAD_REQUEST,
+            "webhook_secret cannot be empty or only whitespace; omit it to register \
+             without webhooks",
+        )));
+    }
 
     // Reject a missing local source up front: re-registering it would enqueue
     // a job that can only fail.
@@ -489,6 +502,41 @@ mod tests {
         }
         assert!(!one.to_string().contains("s3cret"));
         assert!(!all.to_string().contains("s3cret"));
+    }
+
+    /// Issue #38: a blank webhook secret is rejected before anything is
+    /// stored or enqueued; one an earlier version stored counts as none.
+    #[tokio::test]
+    async fn test_blank_webhook_secret_is_no_secret() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
+
+        for blank in ["", " ", "\t\n"] {
+            let mut body = request("git@github.com:org/blank.git", None);
+            body.webhook_secret = Some(blank.into());
+            let response = register_repo_handler(State(state.clone()), Json(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{blank:?}");
+            let json = json_body(response).await;
+            assert!(
+                json["error"].as_str().unwrap().contains("webhook_secret"),
+                "{json}"
+            );
+        }
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().list().is_empty());
+
+        let local_path = crate::models::repo_local_path(&state.workspace_dir, "blank");
+        let mut entry = indexed_entry("blank", "git@github.com:org/blank.git", &local_path);
+        entry.webhook_secret = Some(String::new());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(entry)
+            .unwrap();
+        let one =
+            json_body(get_repo_handler(State(state.clone()), Path("blank".into())).await).await;
+        assert_eq!(one["has_webhook_secret"], false);
     }
 
     /// Issue #14: an `auth_type` that contradicts the URL is rejected before
