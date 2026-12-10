@@ -1,13 +1,27 @@
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 
 use crate::handlers::models::*;
 use crate::models::AppState;
 use crate::webhook::{Provider, WebhookAction, decide_webhook_action};
+
+/// The largest webhook delivery accepted: GitHub caps payloads at 25 MB, and
+/// axum's default of 2 MiB refused larger pushes with 413 (issue #41). The
+/// body is read whole before its signature can be checked.
+pub const WEBHOOK_BODY_LIMIT: usize = 25 * 1024 * 1024;
+
+/// The webhook route, with its body limit ([`WEBHOOK_BODY_LIMIT`]).
+pub fn webhook_routes() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(webhook_handler))
+        .layer(DefaultBodyLimit::max(WEBHOOK_BODY_LIMIT))
+}
 
 #[utoipa::path(
     post,
@@ -20,8 +34,9 @@ use crate::webhook::{Provider, WebhookAction, decide_webhook_action};
     responses(
         (status = 200, description = "Signature valid, but the event is not a push to the tracked branch (e.g. `ping`): nothing enqueued", body = serde_json::Value),
         (status = 202, description = "Push to the tracked branch: indexing job enqueued, already queued, or deferred until the running job ends", body = serde_json::Value),
-        (status = 401, description = "Invalid or missing webhook signature", body = ErrorResponse),
+        (status = 401, description = "Invalid or missing webhook signature, or no webhook secret configured", body = ErrorResponse),
         (status = 404, description = "Repository not found", body = ErrorResponse),
+        (status = 413, description = "Body larger than 25 MiB (GitHub's payload cap)"),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Validates payload signatures and triggers incremental re-indexing on a push to the tracked branch (`refs/heads/<branch>`, or `refs/tags/<branch>` for a tag): GitHub `X-GitHub-Event: push`, GitLab `X-Gitlab-Event: Push Hook` / `Tag Push Hook`, Bitbucket `X-Event-Key: repo:push` with a `push.changes[].new.name` equal to the branch. Any other signed event (including GitHub's `ping`) returns 200 and enqueues nothing. A delivery without an event header still triggers a sync. An invalid signature returns 401 before the event is inspected.",
@@ -324,6 +339,38 @@ mod tests {
             .clone();
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert!(entry.pending_job.is_some());
+    }
+
+    /// Issue #41: a signed push up to 25 MiB is accepted through the route;
+    /// a larger body gets 413 before anything is enqueued.
+    #[tokio::test]
+    async fn test_route_accepts_pushes_up_to_the_body_limit() {
+        use tower::util::ServiceExt;
+
+        let (_dir, state, mut rx) = state_with_repo().await;
+        let (router, api) = webhook_routes().split_for_parts();
+        assert!(api.paths.paths.contains_key("/api/webhook/{id}"));
+        let app = router.with_state(state);
+
+        for (size, want) in [
+            (3 * 1024 * 1024, StatusCode::ACCEPTED),
+            (WEBHOOK_BODY_LIMIT + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut body = br#"{"ref":"refs/heads/main","pad":""#.to_vec();
+            body.resize(size - 2, b'x');
+            body.extend_from_slice(br#""}"#);
+            let mut request = axum::http::Request::post("/api/webhook/hooked")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(signed(Provider::GitHub, "push", &body));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), want, "{size} bytes");
+            rx.try_recv().ok();
+        }
+        assert!(rx.try_recv().is_err(), "the oversized push enqueued a job");
     }
 
     /// Issue #38: a blank secret stored by an earlier version is no secret:
