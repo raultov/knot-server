@@ -228,7 +228,7 @@ async fn main() -> anyhow::Result<()> {
         .routes(routes!(handlers::graph_handler))
         .routes(routes!(handlers::graph_expand_handler))
         .routes(routes!(handlers::repo_graph_handler))
-        .routes(routes!(handlers::webhook_handler))
+        .merge(handlers::webhook_routes())
         .routes(routes!(handlers::health_handler))
         .routes(routes!(handlers::logs_handler))
         .routes(routes!(handlers::logs_stream_handler));

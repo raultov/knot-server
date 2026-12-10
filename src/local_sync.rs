@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use same_file::Handle;
 
 /// Names of directories that are never copied from `src` to `dst` during a
 /// local sync. These are universally generated build/IDE/dependency outputs
@@ -111,6 +112,63 @@ fn is_bare_git_repo(p: &Path) -> bool {
         && p.join("refs").is_dir()
 }
 
+/// Checks that the local source `src` lies outside `dst`, the repository's
+/// directory in the workspace, and says why not otherwise. Jobs wipe `dst`
+/// and rewrite it, so a source that is `dst` or lies inside it would be
+/// deleted (issue #37); the workspace itself (`dst`'s parent) is no source
+/// either. A source that does not exist passes: reading it reports that.
+pub fn check_source_location(src: &Path, dst: &Path) -> Result<(), String> {
+    let Ok(source) = fs::canonicalize(src) else {
+        return Ok(());
+    };
+    if is_within(&source, dst) {
+        return Err(format!(
+            "the local source {} is or lies inside {}, the repository's directory \
+             in the workspace, which the server wipes and rewrites; move the source \
+             out of the workspace",
+            src.display(),
+            dst.display()
+        ));
+    }
+    if dst
+        .parent()
+        .is_some_and(|workspace| is_same_dir(&source, workspace))
+    {
+        return Err(format!(
+            "the local source {} is the workspace itself",
+            src.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the canonical path `path` is the directory `dir` or lies inside it.
+/// Compared both by spelling and by identity ([`is_handle_of`]): identity sees
+/// through spellings that canonicalisation may leave apart, and spelling
+/// still works for a directory that cannot be opened.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    fs::canonicalize(dir).is_ok_and(|canonical| path.starts_with(canonical))
+        || Handle::from_path(dir).is_ok_and(|dir| {
+            path.ancestors()
+                .any(|ancestor| is_handle_of(ancestor, &dir))
+        })
+}
+
+/// Whether the canonical path `path` is the directory `dir`, compared as in
+/// [`is_within`].
+fn is_same_dir(path: &Path, dir: &Path) -> bool {
+    fs::canonicalize(dir).is_ok_and(|canonical| canonical == path)
+        || Handle::from_path(dir).is_ok_and(|dir| is_handle_of(path, &dir))
+}
+
+/// Whether `path` names the directory `handle` was opened on. Directories are
+/// compared by identity (device and inode, or volume and file index), not by
+/// spelling, so neither a letter case that a case-insensitive file system
+/// ignores nor a bind mount hides that two paths are the same directory.
+fn is_handle_of(path: &Path, handle: &Handle) -> bool {
+    Handle::from_path(path).is_ok_and(|other| other == *handle)
+}
+
 pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
     let src_path = PathBuf::from(src);
     let dst_path = PathBuf::from(dst);
@@ -119,22 +177,19 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
         anyhow::bail!("Source path is not a directory: {}", src);
     }
 
-    // Refuse to copy a directory onto itself. `fs::copy(file, file)` opens
-    // the destination with O_TRUNC and then reads from the same file
-    // descriptor, leaving every file empty. This happens whenever the
-    // caller puts the source repo inside the knot-server workspace and
-    // the registry derives `local_path = workspace/<id>` from the same
-    // basename. Bail with a clear error instead of corrupting the
-    // user's source tree.
-    let src_canon = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-    let dst_canon = fs::canonicalize(&dst_path).unwrap_or_else(|_| dst_path.clone());
-    if src_canon == dst_canon {
-        anyhow::bail!(
-            "local sync source and destination resolve to the same path ({}); \
-             place the source repo outside the knot-server workspace, or \
-             register a URL whose basename does not collide with the \
-             workspace dir layout",
-            src_canon.display()
+    // The job checks this before wiping `dst`; checked again here because
+    // copying a directory onto itself empties every file, and pruning a
+    // directory that holds the source deletes it.
+    check_source_location(&src_path, &dst_path).map_err(anyhow::Error::msg)?;
+    let tree = SourceTree {
+        root: &src_path,
+        workspace: workspace_within(&src_path, &dst_path),
+    };
+    if tree.workspace.is_some() {
+        tracing::info!(
+            "the local source {} holds the workspace {}: it is not mirrored",
+            src,
+            dst_path.parent().unwrap_or(&dst_path).display()
         );
     }
 
@@ -148,10 +203,40 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
 
     fs::create_dir_all(&dst_path)?;
     let gitignore = build_gitignore(&src_path, &src_path);
-    copy_tree(&src_path, &dst_path, &src_path, &gitignore)?;
-    prune_tree(&src_path, &dst_path, &src_path, &gitignore)?;
+    copy_tree(&src_path, &dst_path, &tree, &gitignore)?;
+    prune_tree(&src_path, &dst_path, &tree, &gitignore)?;
 
     Ok(())
+}
+
+/// The source tree a local sync mirrors.
+struct SourceTree<'a> {
+    root: &'a Path,
+    /// The workspace, when the source holds it: it holds the mirror itself,
+    /// the registry and the other repositories, so mirroring it would copy
+    /// the mirror into itself until the path got too long (issue #39).
+    workspace: Option<Handle>,
+}
+
+impl SourceTree<'_> {
+    /// Whether the directory `src_child` is the workspace.
+    fn is_workspace(&self, src_child: &Path) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| is_handle_of(src_child, workspace))
+    }
+}
+
+/// The workspace (`dst`'s parent), when it lies inside `src`.
+fn workspace_within(src: &Path, dst: &Path) -> Option<Handle> {
+    let workspace_dir = fs::canonicalize(dst.parent()?).ok()?;
+    let source = Handle::from_path(src).ok()?;
+    workspace_dir
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| is_handle_of(ancestor, &source))
+        .then(|| Handle::from_path(&workspace_dir).ok())
+        .flatten()
 }
 
 /// Attempt to read a directory, handling the permission-denied case gracefully.
@@ -197,15 +282,19 @@ fn classify_entry(
     Some((entry, file_type))
 }
 
-/// Return `true` when `src_child` should be skipped: gitignore-matched paths
-/// or symlinks (which are never followed to avoid out-of-tree traversal).
+/// Return `true` when `src_child` should be skipped: the workspace,
+/// gitignore-matched paths or symlinks (which are never followed to avoid
+/// out-of-tree traversal).
 fn should_skip_entry(
     src_child: &Path,
     file_type: &fs::FileType,
-    src_root: &Path,
+    tree: &SourceTree,
     gitignore: &Gitignore,
 ) -> bool {
-    if let Ok(relative) = src_child.strip_prefix(src_root) {
+    if file_type.is_dir() && tree.is_workspace(src_child) {
+        return true;
+    }
+    if let Ok(relative) = src_child.strip_prefix(tree.root) {
         let m = gitignore.matched_path_or_any_parents(relative, file_type.is_dir());
         if m.is_ignore() {
             tracing::debug!(
@@ -229,7 +318,7 @@ fn should_skip_entry(
 
 /// Mirror a source directory into `dst_child`. Probes the source before
 /// creating the destination so no empty directory is left behind on EACCES.
-fn sync_dir_child(src_child: &Path, dst_child: &Path, src_root: &Path) {
+fn sync_dir_child(src_child: &Path, dst_child: &Path, tree: &SourceTree) {
     // `{e}` already carries the errno, so a single message covers both
     // PermissionDenied and other errors without redundancy.
     if let Err(e) = fs::read_dir(src_child) {
@@ -256,8 +345,8 @@ fn sync_dir_child(src_child: &Path, dst_child: &Path, src_root: &Path) {
     if let Err(e) = copy_tree(
         src_child,
         dst_child,
-        src_root,
-        &build_gitignore(src_root, src_child),
+        tree,
+        &build_gitignore(tree.root, src_child),
     ) {
         tracing::warn!("error syncing subtree {}: {e:#}", src_child.display());
     }
@@ -286,7 +375,12 @@ fn copy_file_child(src_child: &Path, dst_child: &Path) {
     }
 }
 
-fn copy_tree(src: &Path, dst: &Path, src_root: &Path, gitignore: &Gitignore) -> anyhow::Result<()> {
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    tree: &SourceTree,
+    gitignore: &Gitignore,
+) -> anyhow::Result<()> {
     let Some(entries) = read_dir_or_skip(src)? else {
         return Ok(());
     };
@@ -306,14 +400,14 @@ fn copy_tree(src: &Path, dst: &Path, src_root: &Path, gitignore: &Gitignore) -> 
         }
 
         let src_child = entry.path();
-        if should_skip_entry(&src_child, &file_type, src_root, gitignore) {
+        if should_skip_entry(&src_child, &file_type, tree, gitignore) {
             continue;
         }
 
         let dst_child = dst.join(&name);
 
         if file_type.is_dir() {
-            sync_dir_child(&src_child, &dst_child, src_root);
+            sync_dir_child(&src_child, &dst_child, tree);
         } else if file_type.is_file() {
             copy_file_child(&src_child, &dst_child);
         } else {
@@ -376,7 +470,7 @@ fn ensure_writable(perms: &mut fs::Permissions) {
 fn prune_tree(
     src: &Path,
     dst: &Path,
-    src_root: &Path,
+    tree: &SourceTree,
     gitignore: &Gitignore,
 ) -> anyhow::Result<()> {
     if !dst.is_dir() {
@@ -400,7 +494,7 @@ fn prune_tree(
         let dst_child = entry.path();
         let src_child = src.join(&name);
 
-        if let Ok(relative) = src_child.strip_prefix(src_root) {
+        if let Ok(relative) = src_child.strip_prefix(tree.root) {
             let m = gitignore.matched_path_or_any_parents(relative, file_type.is_dir());
             if m.is_ignore() {
                 if file_type.is_dir() {
@@ -412,7 +506,7 @@ fn prune_tree(
             }
         }
 
-        if !src_child.exists() {
+        if (file_type.is_dir() && tree.is_workspace(&src_child)) || !src_child.exists() {
             if file_type.is_dir() {
                 fs::remove_dir_all(&dst_child)?;
             } else {
@@ -422,8 +516,8 @@ fn prune_tree(
         }
 
         if file_type.is_dir() && src_child.is_dir() {
-            let child_gitignore = build_gitignore(src_root, &src_child);
-            prune_tree(&src_child, &dst_child, src_root, &child_gitignore)?;
+            let child_gitignore = build_gitignore(tree.root, &src_child);
+            prune_tree(&src_child, &dst_child, tree, &child_gitignore)?;
         }
     }
     Ok(())
@@ -595,7 +689,7 @@ mod tests {
         assert!(result.is_err(), "expected same-path sync to fail loudly");
         let msg = result.unwrap_err().to_string();
         assert!(
-            msg.contains("same path") || msg.contains("outside"),
+            msg.contains("is or lies inside"),
             "error message should explain the cause, got: {msg}"
         );
 
@@ -604,6 +698,134 @@ mod tests {
             fs::read_to_string(dir.path().join("important.java")).unwrap(),
             "class Important {}"
         );
+    }
+
+    /// Issue #37: a source the job's wipe would delete is refused, however
+    /// it is spelled; a source elsewhere, or missing, is not.
+    #[test]
+    fn test_check_source_location_refuses_a_source_the_wipe_would_delete() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let dst = workspace.join("app");
+        fs::create_dir_all(dst.join("sub").join("app")).unwrap();
+        fs::create_dir_all(dir.path().join("src").join("app")).unwrap();
+        let spelled = workspace.join("..").join("ws").join("app");
+
+        for (src, refused) in [
+            (dst.clone(), "is or lies inside"),
+            (spelled.clone(), "is or lies inside"),
+            (dst.join("sub").join("app"), "is or lies inside"),
+            (workspace.clone(), "is the workspace itself"),
+        ] {
+            let err = check_source_location(&src, &dst).unwrap_err();
+            assert!(err.contains(refused), "{}: {err}", src.display());
+        }
+        assert!(check_source_location(&dst, &spelled).is_err());
+
+        for src in [
+            dir.path().join("src").join("app"),
+            dir.path().join("missing").join("app"),
+            dir.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                check_source_location(&src, &dst),
+                Ok(()),
+                "{}",
+                src.display()
+            );
+        }
+        let not_yet_cloned = workspace.join("other");
+        assert_eq!(
+            check_source_location(&dir.path().join("src").join("app"), &not_yet_cloned),
+            Ok(())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_check_source_location_sees_through_a_symlinked_workspace() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(workspace.join("app")).unwrap();
+        std::os::unix::fs::symlink(&workspace, dir.path().join("link")).unwrap();
+
+        let src = dir.path().join("link").join("app");
+        assert!(check_source_location(&src, &workspace.join("app")).is_err());
+        assert!(check_source_location(&workspace.join("app"), &src).is_err());
+    }
+
+    #[test]
+    fn test_sync_refuses_a_source_inside_the_destination() {
+        let dir = TempDir::new().unwrap();
+        let dst = dir.path().join("ws").join("app");
+        let src = dst.join("nested").join("app");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.py"), "def f(): pass\n").unwrap();
+        fs::write(dst.join("keep.txt"), "keep").unwrap();
+
+        let err = sync_local_working_tree(src.to_str().unwrap(), dst.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is or lies inside"), "{err}");
+        assert!(src.join("a.py").exists());
+        assert!(dst.join("keep.txt").exists());
+    }
+
+    /// Issue #39: a source that holds the workspace is mirrored without it,
+    /// so the mirror holds one copy of the source and none of the registry,
+    /// the locks or the other repositories; a copy left by an earlier
+    /// version is pruned.
+    #[test]
+    fn test_sync_skips_the_workspace_inside_the_source() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        for workspace in [src.join("ws"), src.join("deep").join("ws")] {
+            let dst = workspace.join("app");
+            for file in [
+                src.join("a.py"),
+                workspace.join("repos.json"),
+                workspace.join(".locks").join("app.lock"),
+                workspace.join("other").join("b.py"),
+            ] {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, "x").unwrap();
+            }
+            let stale = dst.join(workspace.strip_prefix(&src).unwrap());
+            fs::create_dir_all(stale.join("app")).unwrap();
+            fs::write(stale.join("repos.json"), "x").unwrap();
+
+            for _ in 0..2 {
+                sync_local_working_tree(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+                assert!(dst.join("a.py").exists());
+                assert!(!stale.exists(), "{} was mirrored", stale.display());
+            }
+            let mirrored: Vec<_> = ignore::WalkBuilder::new(&dst)
+                .standard_filters(false)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name() == "a.py" || e.file_name() == "repos.json")
+                .map(|e| e.into_path())
+                .collect();
+            assert_eq!(mirrored, vec![dst.join("a.py")], "{}", workspace.display());
+            fs::remove_dir_all(&src).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sync_skips_the_workspace_of_a_source_reached_through_a_symlink() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        let dst = src.join("ws").join("app");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.py"), "x").unwrap();
+        fs::write(src.join("ws").join("repos.json"), "x").unwrap();
+        std::os::unix::fs::symlink(&src, dir.path().join("link")).unwrap();
+
+        let link = dir.path().join("link");
+        sync_local_working_tree(link.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+        assert!(dst.join("a.py").exists());
+        assert!(!dst.join("ws").exists());
     }
 
     #[test]
@@ -820,6 +1042,20 @@ mod tests {
     mod readonly_tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
+
+        /// Issue #37: a repository directory that cannot be opened for
+        /// reading still refuses a source inside it.
+        #[test]
+        fn test_check_source_location_refuses_inside_an_unreadable_dst() {
+            let dir = TempDir::new().unwrap();
+            let dst = dir.path().join("ws").join("app");
+            let src = dst.join("inner").join("app");
+            fs::create_dir_all(&src).unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o300)).unwrap();
+            let result = check_source_location(&src, &dst);
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(result.unwrap_err().contains("is or lies inside"));
+        }
 
         /// First sync must succeed even when the source file is read-only.
         /// `fs::copy` will mirror the `0o444` permission to the destination;

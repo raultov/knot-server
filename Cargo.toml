@@ -46,9 +46,10 @@ lto = "thin"
 ort-load-dynamic = ["knot/ort-load-dynamic"]
 
 [dependencies]
-knot = "1.22.0"
+knot = "1.23.0"
 rust-mcp-sdk = "1.1"
 ignore = "0.4"
+same-file = "1"
 axum = "0.8.9"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
@@ -76,5 +77,6 @@ tracing-opentelemetry = "0.33"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 metrics-util = "0.20.4"

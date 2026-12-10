@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # E2E index lifecycle tests for knot-server: how registrations and syncs
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
-# knot 1.22.0, issue #36), and what the server makes of it (issues #28-#31,
-# #34, #35).
+# knot 1.22.0, issue #36; knot 1.23.0), and what the server makes of it
+# (issues #28-#31, #34, #35, #37-#39, #41, #42).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -49,6 +49,23 @@
 #   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
 #      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
 #      naming the variable (#35).
+#   T. A local source at <workspace>/<id> (a working tree or a bare
+#      repository), or inside it, is rejected with 400 and left in place
+#      (#37).
+#   U. A blank webhook_secret is rejected with 400 (#38).
+#   V. A signed push of 3 MiB is accepted and synced; one over 25 MiB gets
+#      413 (#41).
+#   W. A second server, whose relative KNOT_WORKSPACE_DIR lies inside a local
+#      source: the source is mirrored once, without the workspace (#39), its
+#      file paths are repo-relative and explore finds them (#42), and a blank
+#      webhook secret left in its registry by an earlier version counts as
+#      none (#38).
+#   X. A third server, whose KNOT_WORKSPACE_DIR is reached through a symlink:
+#      file paths are repo-relative and explore finds them (#42).
+#   Z. A fourth server: a file nested 20,000 levels deep is skipped with a
+#      warning and the rest of its repository indexed (knot 1.23.0,
+#      knot#109). knot-server parses in-process, and knot 1.22.0 overflowed
+#      the stack of a fresh server's parse thread, which aborted the server.
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -78,6 +95,10 @@ FIXTURE_DIR="/tmp/knot-lifecycle-e2e-fixtures-$$"
 SERVER_PORT=18088
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-lifecycle-e2e-$$.log"
+# A second server of Tests W, X and Z.
+SIDE_PID=""
+# The server wait_indexed gives up on when it exits.
+WATCH_PID=""
 
 NEO4J_URI="bolt://localhost:17687"
 NEO4J_USER="neo4j"
@@ -85,6 +106,8 @@ NEO4J_PASSWORD="e2e_test_password"
 QDRANT_URL="http://localhost:16334"
 QDRANT_COLLECTION="knot_lifecycle_e2e"
 BASE_URL="http://localhost:$SERVER_PORT"
+MAIN_URL="$BASE_URL"
+MAIN_LOG="$SERVER_LOG"
 
 GIT="git -c user.email=e2e@knot-server.local -c user.name=knot-server-e2e"
 
@@ -103,14 +126,16 @@ fail() {
 
 cleanup() {
     local exit_code=$?
-    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        kill "$SERVER_PID" 2>/dev/null || true
-        wait "$SERVER_PID" 2>/dev/null || true
-    fi
+    for PID in "$SERVER_PID" "$SIDE_PID"; do
+        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+            kill "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+        fi
+    done
     cd "$SCRIPT_DIR"
     e2e_db_down
     rm -rf "$SUITE_DIR" "$FIXTURE_DIR" 2>/dev/null || true
-    rm -f "$SERVER_LOG"
+    rm -f "$MAIN_LOG"
 
     echo ""
     if [ "$FAILED" -gt 0 ]; then
@@ -179,6 +204,10 @@ wait_indexed() {
             echo -e "${RED}'$repo_id' failed:${NC} $(echo "$json" | jq -r '.last_error // ""')"
             tail -30 "$SERVER_LOG"
             return 1
+        elif [ -n "$WATCH_PID" ] && ! kill -0 "$WATCH_PID" 2>/dev/null; then
+            echo -e "${RED}the server exited while '$repo_id' was being indexed${NC}"
+            tail -30 "$SERVER_LOG"
+            return 1
         fi
         sleep 1
     done
@@ -218,6 +247,101 @@ endpoint_names() {
         jq -r '[.nodes[] | select(.kind == "http_endpoint") | .name] | sort | join(",")'
 }
 
+# register_json <body>: "<http code> <id or error>" of the registration.
+register_json() {
+    local response
+    response=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' -d "$1")
+    echo "${response##*$'\n'} $(jq -r '.id // .error' <<<"${response%$'\n'*}" 2>/dev/null)"
+}
+
+# expect_kept <file>...: each file is still there.
+expect_kept() {
+    local file
+    for file in "$@"; do
+        if [ -e "$file" ]; then
+            pass "$file left in place"
+        else
+            fail "$file left in place"
+        fi
+    done
+}
+
+# Wait until no repository has a job queued or running.
+wait_idle() {
+    local busy _
+    for _ in $(seq 1 60); do
+        busy=$(curl -sf "$BASE_URL/api/repos" |
+            jq '[.repositories[] | select(.status | IN("pending", "queued", "cloning", "pulling", "indexing"))] | length')
+        [ "${busy:-1}" = 0 ] && return 0
+        sleep 1
+    done
+}
+
+# Entities named $3 that explore lists for path $2 of repository $1.
+explored() {
+    curl -s -G --data-urlencode "path=$2" "$BASE_URL/api/repos/$1/explore" |
+        jq --arg n "$3" '[.entities[]? | select(.name == $n)] | length'
+}
+
+# The stored file path of the entity named $2 in repository $1.
+stored_file_path() {
+    neo4j_query_value "MATCH (e:Entity {repo_name: '$1', name: '$2'}) RETURN e.file_path LIMIT 1"
+}
+
+# A git working tree at $1 holding $2 (a Python function's name) in a.py.
+make_tree() {
+    mkdir -p "$1"
+    printf 'def %s():\n    return 1\n' "$2" > "$1/a.py"
+    (cd "$1" && git init -q -b main && git add a.py && $GIT commit -qm init)
+}
+
+# deliver_push <repo id> <secret> <body file>: http code of a GitHub push
+# delivery signed with <secret>.
+deliver_push() {
+    local sig
+    sig=$(openssl dgst -sha256 -hmac "$2" -r "$3" | cut -d' ' -f1)
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/webhook/$1" \
+        -H 'Content-Type: application/json' -H 'X-GitHub-Event: push' \
+        -H "X-Hub-Signature-256: sha256=$sig" --data-binary @"$3"
+}
+
+# start_side_server <port> <dir> <KNOT_WORKSPACE_DIR> <log>: another server on
+# the suite's databases, run from <dir>. BASE_URL, SERVER_LOG and
+# wait_indexed point at it until stop_side_server.
+start_side_server() {
+    (cd "$2" && exec env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
+        KNOT_SERVER_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
+        KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
+        KNOT_SERVER_NEO4J_USER="$NEO4J_USER" \
+        KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
+        KNOT_SERVER_PORT="$1" \
+        KNOT_WORKSPACE_DIR="$3" \
+        RUST_LOG=info \
+        "$KNOT_SERVER_BIN") > "$4" 2>&1 &
+    SIDE_PID=$!
+    WATCH_PID=$SIDE_PID
+    BASE_URL="http://localhost:$1"
+    SERVER_LOG="$4"
+    local _
+    for _ in $(seq 1 90); do
+        curl -sf "$BASE_URL/api/health" >/dev/null 2>&1 && return 0
+        kill -0 "$SIDE_PID" 2>/dev/null || break
+        sleep 1
+    done
+    echo -e "${RED}the server on port $1 did not start${NC}"
+    tail -30 "$4"
+    return 1
+}
+
+stop_side_server() {
+    kill "$SIDE_PID" 2>/dev/null || true
+    wait "$SIDE_PID" 2>/dev/null || true
+    SIDE_PID=""
+    WATCH_PID=$SERVER_PID
+    BASE_URL="$MAIN_URL"
+    SERVER_LOG="$MAIN_LOG"
+}
+
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server Index Lifecycle E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -247,6 +371,7 @@ KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 RUST_LOG=info \
     "$KNOT_SERVER_BIN" > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
+WATCH_PID=$SERVER_PID
 
 echo -n "  Waiting for knot-server on port $SERVER_PORT..."
 for i in $(seq 1 90); do
@@ -525,10 +650,7 @@ fi
 echo -e "\n${CYAN}Test J: a path or file:// URL ending in '/' registers under the directory's id${NC}"
 # register_url <url>: "<http code> <id or error>" of the registration.
 register_url() {
-    local response
-    response=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' \
-        -d "$(jq -n --arg url "$1" '{url: $url, branch: "main"}')")
-    echo "${response##*$'\n'} $(jq -r '.id // .error' <<<"${response%$'\n'*}" 2>/dev/null)"
+    register_json "$(jq -n --arg url "$1" '{url: $url, branch: "main"}')"
 }
 for URL in "$FIXTURE_DIR/worktree/" "file://$FIXTURE_DIR/worktree/"; do
     BEFORE=$(curl -sf "$BASE_URL/api/repos/$WT_ID" | jq -r '.last_indexed // ""')
@@ -760,19 +882,8 @@ for CASE in ".|$FIXTURE_DIR/dotsrc/." "..|file://$FIXTURE_DIR/dotsrc/sub/.." \
     esac
 done
 # A job of an accepted registration would run now: wait until none is left.
-for _ in $(seq 1 60); do
-    BUSY=$(curl -sf "$BASE_URL/api/repos" |
-        jq '[.repositories[] | select(.status | IN("pending", "queued", "cloning", "pulling", "indexing"))] | length')
-    [ "${BUSY:-1}" = 0 ] && break
-    sleep 1
-done
-for KEPT_FILE in "${KEPT[@]}"; do
-    if [ -e "$KEPT_FILE" ]; then
-        pass "$KEPT_FILE left in place"
-    else
-        fail "$KEPT_FILE left in place"
-    fi
-done
+wait_idle
+expect_kept "${KEPT[@]}"
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
     = 0 "no repository registered under '.', '..' or '.locks'"
 
@@ -798,6 +909,163 @@ for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER
         fail "$VAR=0: the error names the variable and its minimum (got: $(head -c 300 "$ZERO_LOG"))"
     fi
 done
+
+# ── Test T: a local source the job's wipe would delete (#37) ──
+echo -e "\n${CYAN}Test T: a local source at or inside <workspace>/<id> is rejected and left in place${NC}"
+make_tree "$WORKSPACE_DIR/insrc" insrc_fixture
+make_tree "$WORKSPACE_DIR/nestsrc/inner/nestsrc" nestsrc_fixture
+git init -q --bare "$WORKSPACE_DIR/inbare"
+git -C "$WORKSPACE_DIR/insrc" push -q "$WORKSPACE_DIR/inbare" main
+for URL in "$WORKSPACE_DIR/insrc" "file://$WORKSPACE_DIR/inbare" "$WORKSPACE_DIR/nestsrc/inner/nestsrc"; do
+    REGISTERED=$(register_url "$URL")
+    case "$REGISTERED" in
+        "400 "*"the local source"*) pass "registering $URL answers 400 naming the local source" ;;
+        *) fail "registering $URL answers 400 naming the local source (got: $REGISTERED)" ;;
+    esac
+done
+wait_idle
+expect_kept "$WORKSPACE_DIR/insrc/a.py" "$WORKSPACE_DIR/insrc/.git/HEAD" "$WORKSPACE_DIR/inbare/HEAD" \
+    "$WORKSPACE_DIR/nestsrc/inner/nestsrc/a.py"
+expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN("insrc", "inbare", "nestsrc"))] | length')" \
+    = 0 "no repository registered for them"
+
+# ── Test U: a blank webhook secret (#38) ──
+echo -e "\n${CYAN}Test U: an empty or whitespace-only webhook_secret is rejected${NC}"
+make_tree "$FIXTURE_DIR/blanksecret" blanksecret_fixture
+for SECRET in "" "  "; do
+    REGISTERED=$(register_json "$(jq -n --arg url "$FIXTURE_DIR/blanksecret" --arg s "$SECRET" \
+        '{url: $url, branch: "main", webhook_secret: $s}')")
+    case "$REGISTERED" in
+        "400 "*webhook_secret*) pass "webhook_secret '$SECRET' answers 400" ;;
+        *) fail "webhook_secret '$SECRET' answers 400 (got: $REGISTERED)" ;;
+    esac
+done
+wait_idle
+expect "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/repos/blanksecret")" = 404 \
+    "no repository registered with a blank secret"
+
+# ── Test V: a webhook delivery over 2 MiB (#41) ──
+echo -e "\n${CYAN}Test V: a signed 3 MiB push syncs, a push over 25 MiB answers 413${NC}"
+make_tree "$FIXTURE_DIR/bighook" bighook_fixture
+BIG_SECRET=lifecycle-big-secret
+REGISTERED=$(register_json "$(jq -n --arg url "$FIXTURE_DIR/bighook" --arg s "$BIG_SECRET" \
+    '{url: $url, branch: "main", webhook_secret: $s}')")
+expect "$REGISTERED" = "202 bighook" "registered with a webhook secret"
+wait_indexed bighook || exit 1
+for PAD in 3145728 26214400; do
+    { printf '{"ref":"refs/heads/main","pad":"'; head -c "$PAD" /dev/zero | tr '\0' x; printf '"}'; } \
+        > "$FIXTURE_DIR/push-$PAD.json"
+done
+BEFORE=$(curl -sf "$BASE_URL/api/repos/bighook" | jq -r '.last_indexed // ""')
+sleep 1 # last_indexed has a 1 s granularity
+CODE=$(deliver_push bighook "$BIG_SECRET" "$FIXTURE_DIR/push-3145728.json")
+expect "$CODE" = 202 "a signed 3 MiB push answers 202"
+if [ "$CODE" = 202 ] && wait_indexed bighook "$BEFORE"; then
+    pass "the 3 MiB push synced the repository"
+else
+    fail "the 3 MiB push synced the repository"
+fi
+expect "$(deliver_push bighook "$BIG_SECRET" "$FIXTURE_DIR/push-26214400.json")" = 413 \
+    "a push over 25 MiB answers 413"
+
+# ── Test W: a relative workspace inside a local source (#39, #42, #38) ──
+echo -e "\n${CYAN}Test W: a server whose relative workspace lies inside a local source${NC}"
+HOLDER="$FIXTURE_DIR/holder"
+make_tree "$HOLDER" holder_fixture
+mkdir -p "$HOLDER/ws"
+ln -s /tmp/fastembed_cache_shared "$HOLDER/ws/fastembed_cache"
+# A repository registered with a blank secret by an earlier version.
+make_tree "$FIXTURE_DIR/blankhook" blankhook_fixture
+jq -n --arg url "$FIXTURE_DIR/blankhook" --arg lp "$HOLDER/ws/blankhook" \
+    --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{repositories: [{id: "blankhook", url: $url, auth_type: "ssh", local_path: $lp, branch: "main",
+      webhook_secret: "", status: "indexed", last_indexed: $now}]}' > "$HOLDER/ws/repos.json"
+if start_side_server $((SERVER_PORT + 2)) "$HOLDER" ws "$SUITE_DIR/side-holder.log"; then
+    REGISTERED=$(register_url "$HOLDER")
+    expect "$REGISTERED" = "202 holder" "registering the source that holds the workspace answers 202"
+    if [ "$REGISTERED" = "202 holder" ] && wait_indexed holder; then
+        pass "the source that holds the workspace is indexed"
+    else
+        fail "the source that holds the workspace is indexed"
+    fi
+    expect "$(find "$HOLDER/ws/holder" -name a.py | wc -l | tr -d ' ')" = 1 "#39: the mirror holds a.py once"
+    if [ -e "$HOLDER/ws/holder/ws" ]; then
+        fail "#39: the mirror holds no copy of the workspace (got: $(find "$HOLDER/ws/holder" -type d | wc -l) directories)"
+    else
+        pass "#39: the mirror holds no copy of the workspace"
+    fi
+    expect "$(neo4j_entity_count holder holder_fixture)" = 1 "#39: one entity for the source's function"
+    expect "$(curl -sf "$BASE_URL/api/repos/holder" | jq '.local_path | startswith("/") and endswith("/ws/holder")')" \
+        = true "#42: the registry stores an absolute local_path"
+    expect "$(stored_file_path holder holder_fixture)" = a.py "#42: the stored file path is repo-relative"
+    expect "$(explored holder a.py holder_fixture)" -ge 1 "#42: explore of a.py lists the function"
+    expect "$(curl -sf "$BASE_URL/api/repos/blankhook" | jq '.has_webhook_secret')" = false \
+        "#38: a blank stored secret counts as none"
+    printf '{"ref":"refs/heads/main"}' > "$FIXTURE_DIR/push-small.json"
+    expect "$(deliver_push blankhook "" "$FIXTURE_DIR/push-small.json")" = 401 \
+        "#38: a push signed with the blank secret answers 401"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/webhook/blankhook" \
+        -H 'Content-Type: application/json' -H 'X-Gitlab-Event: Push Hook' -H 'X-Gitlab-Token;' \
+        --data-binary @"$FIXTURE_DIR/push-small.json")" = 401 "#38: an empty GitLab token answers 401"
+else
+    fail "the server with a relative workspace inside a local source starts"
+fi
+stop_side_server
+
+# ── Test X: a workspace reached through a symlink (#42) ──
+echo -e "\n${CYAN}Test X: a server whose workspace is reached through a symlink stores repo-relative paths${NC}"
+mkdir -p "$FIXTURE_DIR/ws-real"
+ln -s /tmp/fastembed_cache_shared "$FIXTURE_DIR/ws-real/fastembed_cache"
+ln -s "$FIXTURE_DIR/ws-real" "$FIXTURE_DIR/ws-link"
+make_tree "$FIXTURE_DIR/linkws" linkws_fixture
+if start_side_server $((SERVER_PORT + 3)) "$FIXTURE_DIR" "$FIXTURE_DIR/ws-link" "$SUITE_DIR/side-link.log"; then
+    REGISTERED=$(register_url "$FIXTURE_DIR/linkws")
+    if [ "$REGISTERED" = "202 linkws" ] && wait_indexed linkws; then
+        pass "the repository is indexed"
+    else
+        fail "the repository is indexed (got: $REGISTERED)"
+    fi
+    expect "$(stored_file_path linkws linkws_fixture)" = a.py "the stored file path is repo-relative"
+    expect "$(explored linkws a.py linkws_fixture)" -ge 1 "explore of a.py lists the function"
+else
+    fail "the server with a symlinked workspace starts"
+fi
+stop_side_server
+
+# ── Test Z: a file nested 20,000 levels deep (knot 1.23.0, knot#109) ──
+# On a fresh server: one that has run other jobs may parse it on a thread
+# with a larger stack, and knot 1.22.0 then survives it.
+echo -e "\n${CYAN}Test Z: a C file nested 20,000 levels deep is skipped and the rest of the repository indexed${NC}"
+DEEP="$FIXTURE_DIR/deepnest-src"
+mkdir -p "$DEEP" "$FIXTURE_DIR/ws-deep"
+ln -s /tmp/fastembed_cache_shared "$FIXTURE_DIR/ws-deep/fastembed_cache"
+printf 'int deep(void) { return %s1%s; }\n' "$(printf '%20000s' '' | tr ' ' '(')" \
+    "$(printf '%20000s' '' | tr ' ' ')')" > "$DEEP/deep.c"
+printf 'int shallow_probe(void) {\n    return 1;\n}\n' > "$DEEP/ok.c"
+make_bare deepnest
+if start_side_server $((SERVER_PORT + 4)) "$FIXTURE_DIR" "$FIXTURE_DIR/ws-deep" "$SUITE_DIR/side-deep.log"; then
+    DEEP_ID=$(register_repo "$FIXTURE_DIR/deepnest.git")
+    echo "  registered as '$DEEP_ID'"
+    if wait_indexed "$DEEP_ID"; then
+        pass "the repository is indexed"
+    else
+        fail "the repository is indexed"
+    fi
+    expect "$(neo4j_entity_count "$DEEP_ID" shallow_probe)" = 1 "ok.c is indexed"
+    if grep -q 'deep.c: syntax nested deeper than' "$SERVER_LOG"; then
+        pass "deep.c is skipped with a warning"
+    else
+        fail "deep.c is skipped with a warning"
+    fi
+    if kill -0 "$SIDE_PID" 2>/dev/null; then
+        pass "the server is still up"
+    else
+        fail "the server is still up ($(grep -m1 -o 'overflowed its stack' "$SERVER_LOG" || echo 'exited'))"
+    fi
+else
+    fail "the server for the deeply nested file starts"
+fi
+stop_side_server
 
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
@@ -887,7 +1155,13 @@ echo "  - this.m() keeps its grandparent's method after a subclass-only sync"
 echo "  - A .csproj follows a push editing only Directory.Packages.props"
 echo "  - A URL ending in '/.' or '/..' is rejected and deletes nothing"
 echo "  - A queue, batch, concurrency or poll interval of 0 stops the server at startup"
+echo "  - A local source at or inside <workspace>/<id> is rejected and kept"
+echo "  - A blank webhook secret is rejected, and one stored earlier counts as none"
+echo "  - A signed 3 MiB push syncs; one over 25 MiB answers 413"
+echo "  - A source that holds the workspace is mirrored once, without it"
+echo "  - A relative or symlinked workspace stores repo-relative file paths"
 echo "  - A Rust crate linking to itself twice is indexed"
+echo "  - A file nested 20,000 levels deep is skipped and the server stays up"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then

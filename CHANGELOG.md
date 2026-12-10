@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **A local source inside the workspace is no longer deleted** ([#37](https://github.com/raultov/knot-server/issues/37)). A working tree or bare repository registered from `<workspace>/<id>`, which is the repository's own directory there, was wiped with its `.git` history by the first job, before the copy's same-path guard ran. A source anywhere inside that directory was wiped the same way. Registration now answers `400` for a local source that is, or lies inside, `<workspace>/<id>`, or is the workspace itself. Jobs check this before taking the lock and again once they hold it, so a source moved into place while a job waited is caught too. A cleanup (the failure of a never-indexed repository, a delete) leaves such a directory in place. Directories are compared by identity (device and inode), so a symlinked or relative spelling of the workspace, a letter case that a case-insensitive file system ignores, or a bind mount does not hide the overlap.
+- **An empty `webhook_secret` is no secret** ([#38](https://github.com/raultov/knot-server/issues/38)). `"webhook_secret": ""` was stored as the secret, so anyone could trigger syncs with an empty `X-Gitlab-Token`, or with an HMAC keyed with `""`. Registration now answers `400` for a secret that is empty or only whitespace. A blank secret stored by an earlier version counts as none: `has_webhook_secret` is `false` and deliveries get `401`.
+
+### Fixed
+- **A local source that holds the workspace is mirrored once** ([#39](https://github.com/raultov/knot-server/issues/39)). With `KNOT_WORKSPACE_DIR` inside a registered local source, the mirror lay inside the source it copied. The copy walked into its own output until the path got too long, which left hundreds of copies of every file, the registry and the locks among them, and as many duplicate entities. The sync now skips the workspace and prunes a copy an earlier version left in the mirror.
+- **Webhook deliveries of up to 25 MiB are accepted** ([#41](https://github.com/raultov/knot-server/issues/41)). axum's default limit answered `413` to a push over 2 MiB, so a push of thousands of commits or files was never synced. GitHub sends payloads of up to 25 MB. The other routes keep the 2 MiB limit. Since a body is unauthenticated until its HMAC is checked, the larger limit comes with three bounds:
+  - A delivery for an unknown repository, for one without a secret, without a signature header or with a wrong GitLab token is refused before its body is read.
+  - Bodies are read 4 at a time. A delivery that waits 5 s for its turn answers `503`.
+  - A body that has not arrived within 10 s answers `408`.
+
+  Anyone who knows a repository id can still hold the turns by stalling, so the README advises a reverse proxy that buffers request bodies in front of a public webhook route.
+- **Stored file paths are repo-relative with a relative or symlinked workspace** ([#42](https://github.com/raultov/knot-server/issues/42)). knot makes file paths repo-relative by stripping the canonical repository root, and knot-server gave it the registry's spelling. With `KNOT_WORKSPACE_DIR=rel-ws`, entities were stored as `rel-ws/<id>/a.py`; with a workspace reached through a symlink (as macOS's `/tmp` and `/var` are), as the absolute symlinked path. Lookups by repo-relative path, such as `explore?path=a.py`, found nothing. The worker now gives knot the canonical path, and a relative `KNOT_WORKSPACE_DIR` is made absolute at startup, so the registry stores absolute directories. An empty `KNOT_WORKSPACE_DIR` stops the server at startup.
+- **A source file nested thousands of levels deep no longer aborts the server** (knot 1.23.0, knot#109). knot-server parses in-process, so the stack overflow on an expression in 20,000 parentheses, as generated code holds, killed the whole server, and every restart died on the same job. The file is now skipped with a warning, and the rest of the repository is indexed.
+- From knot 1.23.0, applied by the next sync that re-indexes the affected files:
+  - A bare call to an inherited method (`Title()`) binds through the enclosing type's base classes, as `this.Title()` does (C#, Java, Kotlin, Groovy). In C#, `this.field.M()` resolves through the field's declared type, and `base.M()` and `this.M()` in a nested type use that type's own hierarchy.
+  - Python `Leaf()` and `super().__init__()` reach the nearest inherited `__init__`, and a `ClassName()` call keeps its `__init__` redirect when only the calling file is re-indexed.
+  - A route whose constant resolved nowhere picks it up once a file of its package declares it. A Varnish built-in sub keeps a single aggregator when one of its files changes.
+  - A sync that re-indexes only some files resolves calls into the unchanged ones as a full index does.
+
+### Changed
+- **knot 1.22.0 → 1.23.0.** Only knot moves in `Cargo.lock`, and no code changes were needed.
+- **Upgrade notes.**
+  - **Re-register the affected repositories.** Register them again with their original `url`, `branch`, `auth_type` and `webhook_secret`. Their clone wipes the index and the checkout first, so schedule it. A sync does not repair them:
+    - Every repository indexed under a relative or symlinked `KNOT_WORKSPACE_DIR`. Its stored paths only change when a file is re-indexed, and then the stale entity stays next to the new one, so the file shows twice.
+    - Rust and C++ repositories, which get corrected FQNs (a Rust `impl` reached through `use super::*` or written `impl super::Model`, C++ functions with a qualified return type or several scopes, and function-like macros).
+  - **Blank webhook secrets.** A repository registered with a blank `webhook_secret` no longer accepts webhooks. Register it again with a real secret.
+  - **Sources inside the workspace.** A repository whose local source is inside its own workspace directory now fails its jobs with the reason. Deleting it keeps the source; move the source out of the workspace and register it again.
+
+### Documentation
+- **The README no longer describes request fields the API does not have** ([#40](https://github.com/raultov/knot-server/issues/40)). For several private repositories of one host, it recommended an `"auth": {"type": "https", "token": "..."}` field. That field was ignored, and the clone then failed without credentials. The README now describes an SSH host alias per deploy key. The local-repository example sent `"name"` and `"auth"`, and said the repository was indexed in place; it now sends only accepted fields and says the working tree is mirrored into `<workspace>/<id>`.
+
+### Added
+- **`run_index_lifecycle_e2e.sh` covers #37 to #39, #41, #42 and knot#109** (Tests T to X and Z):
+  - Local sources at, inside and holding the workspace.
+  - Blank webhook secrets, at registration and stored by an earlier version.
+  - Signed pushes of 3 MiB and over 25 MiB.
+  - A relative and a symlinked workspace, on servers of their own.
+  - A C file nested 20,000 levels deep, on a fresh server.
+
+  26 of the suite's 124 checks fail against 0.15.0; all pass on this version.
+
 ## [0.15.0] - 2026-12-09
 
 ### Security

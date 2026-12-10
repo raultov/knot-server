@@ -59,7 +59,8 @@ pub struct ServerConfig {
     #[arg(
         long,
         env = "KNOT_WORKSPACE_DIR",
-        default_value = "/var/lib/knot/repos"
+        default_value = "/var/lib/knot/repos",
+        value_parser = absolute_dir
     )]
     pub workspace_dir: String,
 
@@ -177,6 +178,18 @@ fn at_least_one<T: TryFrom<u64>>(
         }
         T::try_from(n).map_err(|_| format!("{env} is too large"))
     }
+}
+
+/// Parser for `KNOT_WORKSPACE_DIR`: a relative path is made absolute against
+/// the working directory at startup, so that the repository directories the
+/// registry stores are absolute too (issue #42). Symlinks are kept, so every
+/// node of a cluster stores the same spelling of a shared workspace.
+fn absolute_dir(value: &str) -> Result<String, String> {
+    std::path::absolute(value)
+        .map_err(|e| format!("KNOT_WORKSPACE_DIR cannot be made absolute: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "KNOT_WORKSPACE_DIR is not valid UTF-8 once made absolute".to_string())
 }
 
 impl ServerConfig {
@@ -358,7 +371,26 @@ mod tests {
     #[test]
     fn test_custom_workspace_dir() {
         let cfg = parse_args(&["--workspace-dir", "/custom/path"]);
-        assert_eq!(cfg.workspace_dir, "/custom/path");
+        let want = std::path::absolute("/custom/path").unwrap();
+        assert_eq!(cfg.workspace_dir, want.to_str().unwrap());
+    }
+
+    /// Issue #42: a relative workspace is made absolute against the working
+    /// directory; an empty one is refused.
+    #[test]
+    fn test_relative_workspace_dir_is_made_absolute() {
+        let cfg = parse_args(&["--workspace-dir", "rel-ws"]);
+        let want = std::env::current_dir().unwrap().join("rel-ws");
+        assert_eq!(cfg.workspace_dir, want.to_str().unwrap());
+
+        let args = [
+            "knot-server",
+            "--neo4j-password",
+            "s",
+            "--workspace-dir",
+            "",
+        ];
+        assert!(ServerConfig::try_parse_from(args).is_err());
     }
 
     #[test]

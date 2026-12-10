@@ -192,6 +192,7 @@ pub(crate) async fn handle_job_failure(
     crate::cleanup::cleanup_repo_artifacts(
         state,
         &repo.id,
+        Some(&repo.url),
         CleanupScope {
             databases: wipe,
             local_dir: wipe,
@@ -279,6 +280,7 @@ async fn wipe_before_action(
         crate::cleanup::cleanup_repo_artifacts(
             state,
             &repo.id,
+            Some(&repo.url),
             CleanupScope {
                 databases: true,
                 local_dir: true,
@@ -370,7 +372,7 @@ fn build_knot_config(
     state: &Arc<crate::models::AppState>,
 ) -> knot::config::Config {
     knot::config::Config {
-        repo_path: repo.local_path.clone(),
+        repo_path: knot_repo_path(&repo.local_path),
         repo_name: repo.id.clone(),
         qdrant_url: state.qdrant_url.clone(),
         qdrant_collection: state.qdrant_collection.clone(),
@@ -394,6 +396,17 @@ fn build_knot_config(
         include_config_files: false,
         embedder_reset_interval: 0,
     }
+}
+
+/// The repository path to give knot: canonicalised, as knot's own CLI does.
+/// knot strips its canonical form from the paths its walk yields, so a
+/// relative or symlinked spelling left file paths stored with the workspace
+/// in front, and lookups by repo-relative path found nothing (issue #42).
+fn knot_repo_path(local_path: &str) -> String {
+    std::fs::canonicalize(local_path).map_or_else(
+        |_| local_path.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
 }
 
 /// Log the outcome of loading the `IndexState`, preserving the original
@@ -496,20 +509,29 @@ fn mark_indexed(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyho
     Ok(())
 }
 
+/// The error of a job that refuses to touch `repo`'s directory.
+fn refusal(repo: &RepoEntry, reason: &str) -> anyhow::Error {
+    anyhow::anyhow!("refusing to process '{}': {reason}", repo.id)
+}
+
 async fn process_repository(
     repo: &RepoEntry,
     state: &Arc<crate::models::AppState>,
     job: &IndexJob,
 ) -> anyhow::Result<()> {
-    // 0. Every step below may wipe the local directory (issue #34).
+    // 0. Every step below may wipe the local directory (issues #34, #37).
     crate::models::validate_repo_dir(&state.workspace_dir, repo)
-        .map_err(|reason| anyhow::anyhow!("refusing to process '{}': {reason}", repo.id))?;
+        .map_err(|reason| refusal(repo, &reason))?;
 
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
         return Ok(());
     };
+    // Again under the lock, which may have taken a while: the source may
+    // have been moved into the repository's directory meanwhile (issue #37).
+    crate::models::check_source_outside(&repo.url, Path::new(&repo.local_path))
+        .map_err(|reason| refusal(repo, &reason))?;
 
     // 2. Decide plan, check the source is reachable, and wipe artifacts if
     //    needed (under the lock, so no race with re-registration)
@@ -649,6 +671,36 @@ mod tests {
         assert_eq!(knot_cfg.qdrant_collection, state.qdrant_collection);
     }
 
+    /// Issue #42: knot gets the canonical repository path, whatever spelling
+    /// the registry holds, and the stored one when there is no directory yet.
+    #[tokio::test]
+    async fn test_build_knot_config_gives_knot_the_canonical_repo_path() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("probe")).unwrap();
+        let state = create_test_state(&workspace).await;
+        let canonical = std::fs::canonicalize(workspace.join("probe")).unwrap();
+
+        let mut spellings = vec![workspace.join("..").join("workspace").join("probe")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&workspace, dir.path().join("link")).unwrap();
+            spellings.push(dir.path().join("link").join("probe"));
+        }
+        for spelling in spellings {
+            let repo = make_test_repo("probe", &spelling, RepoStatus::Indexed);
+            let knot_cfg = build_knot_config(&repo, &state);
+            assert_eq!(Path::new(&knot_cfg.repo_path), canonical, "{spelling:?}");
+        }
+
+        let missing = workspace.join("missing");
+        let repo = make_test_repo("missing", &missing, RepoStatus::Indexed);
+        assert_eq!(
+            build_knot_config(&repo, &state).repo_path,
+            missing.to_string_lossy()
+        );
+    }
+
     #[tokio::test]
     async fn test_job_queue_processes_sequentially() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<IndexJob>(16);
@@ -755,6 +807,106 @@ mod tests {
         for file in &kept {
             assert!(file.exists(), "{} was removed", file.display());
         }
+    }
+
+    /// Issue #37: a never-indexed repository whose local source is its own
+    /// directory in the workspace (a working tree or a bare repository), or
+    /// lies inside it, fails without the job or its failure handling
+    /// deleting the source.
+    #[tokio::test]
+    async fn test_job_keeps_a_local_source_in_the_repo_dir() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let tree = workspace.join("insrc");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        let bare = workspace.join("bare");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let nested = workspace.join("outer").join("x").join("outer");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        let sources = [
+            ("insrc", tree.to_string_lossy().into_owned(), tree.clone()),
+            ("bare", format!("file://{}", bare.display()), bare.clone()),
+            (
+                "outer",
+                nested.to_string_lossy().into_owned(),
+                nested.clone(),
+            ),
+        ];
+        for (_, _, source) in &sources {
+            std::fs::write(source.join("keep.txt"), b"keep").unwrap();
+        }
+
+        for (id, url, _) in &sources {
+            let local_path = workspace.join(id);
+            let mut repo = make_test_repo(id, &local_path, RepoStatus::Cloning);
+            repo.url = url.clone();
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .add_or_replace(repo.clone())
+                .unwrap();
+            let job = IndexJob::Clone {
+                repo_id: (*id).into(),
+            };
+            let error = process_repository(&repo, &state, &job).await.unwrap_err();
+            assert!(error.to_string().contains("the local source"), "{error:#}");
+            handle_job_failure(&state, &repo, format!("{error:#}")).await;
+        }
+        for (_, _, source) in &sources {
+            assert!(
+                source.join("keep.txt").exists(),
+                "{} was removed",
+                source.display()
+            );
+        }
+    }
+
+    /// Issue #37: a bare repository moved into the repository's directory
+    /// while the job waits for the lock is refused once the job holds it.
+    /// The clone would delete it: unlike a copy, it checks nothing itself.
+    #[tokio::test(start_paused = true)]
+    async fn test_job_rechecks_the_source_under_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let fixture = dir.path().join("fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let prepared = PathBuf::from(create_bare_repo(&fixture));
+        let source = workspace.join("moved");
+        let mut repo = make_test_repo("moved", &source, RepoStatus::Cloning);
+        repo.url = format!("file://{}", source.display());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+
+        let held = acquire_file_lock(&repo_lock_path(&workspace, "moved")).unwrap();
+        let job = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let job = IndexJob::Clone {
+                    repo_id: "moved".into(),
+                };
+                process_repository(&repo, &state, &job).await
+            }
+        });
+        // The job has passed its first check and waits for the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        std::fs::rename(&prepared, &source).unwrap();
+        drop(held);
+
+        let error = job.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("the local source"), "{error:#}");
+        assert!(source.join("HEAD").exists());
     }
 
     #[tokio::test]

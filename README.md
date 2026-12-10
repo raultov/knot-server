@@ -31,6 +31,15 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > (`POST /api/repos`) with its **original** `url`, `branch`, `auth_type` and
 > `webhook_secret`: a registration replaces all four, and its clone wipes the
 > index and the checkout before rebuilding them. See the [CHANGELOG](CHANGELOG.md).
+>
+> ⚠️ **Upgrading to v0.16.0 (knot 1.23.0) — re-register the affected repos.** Two
+> kinds of repositories need a rebuild, done the same way:
+> - every repository indexed under a relative `KNOT_WORKSPACE_DIR`, or one reached
+>   through a symlink, which stored its file paths with the workspace in front;
+> - Rust and C++ repositories, which get corrected FQNs.
+>
+> A repository registered with an empty `webhook_secret` no longer accepts webhooks
+> until it is registered again with a real secret.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -104,7 +113,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   |-------|----------|-------------|
   | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
   | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
-  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. |
+  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. An empty or whitespace-only value is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
 
   > A private repository needs an SSH URL (`git@github.com:owner/repo.git`) and the SSH key
@@ -121,6 +130,14 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > it would miss in-flight edits. See the `Indexing local repositories` section
   > below for the recommended Docker setup. A bare repository (path or `file://`)
   > has no working tree, so it is cloned and fetched like a remote one.
+  >
+  > The mirror (or clone) lives at `<workspace>/<id>`, which a re-registration
+  > wipes, so the source must lie outside it: a source that is that directory or
+  > lies inside it, or that is the workspace itself, is rejected with `400`.
+  > Keep local sources out of the workspace altogether: its other directories
+  > belong to other repositories, whose jobs wipe and rewrite them. A source that
+  > holds the workspace (`KNOT_WORKSPACE_DIR` inside the source) is mirrored
+  > without it.
   >
   > **Ignored artifact directories:** The local sync never copies the following
   > build / dependency / IDE directories (matched by base name anywhere in the
@@ -743,8 +760,19 @@ a second one. Several deploy keys in the key directory do not solve this: SSH
 authenticates with the first key GitHub accepts, and GitHub then denies the
 repositories that key does not cover (`ERROR: Repository not found`). To index
 more than one private repository of the same host, use a key added to a user
-(or machine-user) account, or register the repository with
-`"auth": {"type": "https", "token": "..."}`.
+(or machine-user) account, or give each deploy key a host alias of its own in a
+`config` file in the key directory:
+
+```
+Host github-repo-a
+  HostName github.com
+  IdentityFile ~/.ssh/deploy_key_repo_a
+  IdentitiesOnly yes
+```
+
+and register the repository with that alias as its host
+(`"url": "git@github-repo-a:owner/repo-a.git"`). The server has no HTTPS
+credentials, so an `https://` URL does not work for a private repository.
 
 Put `known_hosts` in the key directory as well (for example
 `ssh-keyscan github.com > known_hosts`): the container starts with an empty
@@ -778,15 +806,15 @@ curl -X POST http://localhost:3000/api/repos \
   -H "Content-Type: application/json" \
   -d '{
     "url": "/home/raultov/workspace/github/ui",
-    "name": "ui",
-    "branch": "master",
-    "auth": { "type": "none" }
+    "branch": "master"
   }'
 ```
 
-> **Note:** `KNOT_LOCAL_REPOS_DIR` is mounted **read-only**. The server will
-> read the existing repo from that path — it skips `git clone` because `.git`
-> already exists — and index it in place.
+> **Note:** `KNOT_LOCAL_REPOS_DIR` is mounted **read-only**. The server only
+> reads the repository at that path: instead of `git clone`, each sync mirrors
+> its working tree into the workspace (`<workspace>/ui`, the `local_path` that
+> `GET /api/repos/ui` shows) and indexes the mirror. See
+> [Local filesystem paths in `url`](#-repository-management).
 
 If you already have Neo4j and Qdrant running on your host machine (not in containers),
 use `--network host` so the container can reach them via `localhost`:
@@ -1021,7 +1049,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 |----------------------|---------------|-------------|
 | `KNOT_SERVER_PORT` | `3000` | Port the REST API binds to |
 | `KNOT_SERVER_BIND_ADDR` | `0.0.0.0` | Address the server binds to |
-| `KNOT_WORKSPACE_DIR` | `/var/lib/knot/repos` | Directory where Git repos are cloned & locks are managed. Ensure the user running the server has write access (e.g., `export KNOT_WORKSPACE_DIR=$HOME/.knot/repos`). |
+| `KNOT_WORKSPACE_DIR` | `/var/lib/knot/repos` | Directory where Git repos are cloned & locks are managed. Ensure the user running the server has write access (e.g., `export KNOT_WORKSPACE_DIR=$HOME/.knot/repos`). A relative path is resolved against the server's working directory at startup. |
 | `KNOT_SERVER_QDRANT_URL` | `http://localhost:6334` | URL to the Qdrant instance |
 | `KNOT_SERVER_QDRANT_COLLECTION`| `knot_entities` | Explicit Qdrant collection override. By default the collection is **derived**: the model's suffix is appended to `knot_entities` (`knot_entities_bge768` for BGE-base). An explicitly supplied value always wins. |
 | `KNOT_SERVER_NEO4J_URI` | `bolt://localhost:7687` | URI to the Neo4j instance |
@@ -1426,6 +1454,26 @@ Any other event (including GitHub's `ping`) answers `200` and enqueues nothing.
 A delivery without the event header still triggers a sync, as before, and so
 does a push whose payload is not JSON (configure the webhook with the
 `application/json` content type).
+
+Deliveries of up to 25 MiB are accepted, which covers GitHub's 25 MB cap on
+payloads; a larger body answers `413 Payload Too Large`. A reverse proxy in
+front of the server needs a body limit at least as large (nginx's default
+`client_max_body_size` is 1 MB). Some deliveries are answered before their
+body is read:
+- an unknown repository answers `404`;
+- a repository without a webhook secret, a delivery without a signature
+  header, or one with a wrong GitLab token answers `401`.
+
+A body is unauthenticated until its HMAC is checked, so the others are read 4 at
+a time:
+- a delivery that waits 5 s for its turn answers `503 Service Unavailable`;
+- a body that has not arrived within 10 s answers `408 Request Timeout`.
+
+Anyone who knows a repository id can hold those turns by stalling, without the
+secret. When the route is reachable from the internet, put a reverse proxy that
+buffers request bodies in front of it (nginx does by default,
+`proxy_request_buffering on`): it absorbs slow clients, and the server then reads
+each body at once.
 
 A push that arrives while the repository is being indexed is not lost: it is
 recorded and one extra sync runs when the current job ends. A push while a sync

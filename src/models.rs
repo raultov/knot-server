@@ -117,6 +117,22 @@ pub struct RepoView {
     pub resync_pending: bool,
 }
 
+impl RepoEntry {
+    /// The webhook secret, unless there is none or it is blank, as an
+    /// earlier version stored it (issue #38): anyone can sign with that.
+    pub fn configured_webhook_secret(&self) -> Option<&str> {
+        self.webhook_secret
+            .as_deref()
+            .filter(|secret| !is_blank_secret(secret))
+    }
+}
+
+/// Whether `secret` is empty or only whitespace, which no webhook secret
+/// may be.
+pub fn is_blank_secret(secret: &str) -> bool {
+    secret.trim().is_empty()
+}
+
 impl From<&RepoEntry> for RepoView {
     fn from(entry: &RepoEntry) -> Self {
         Self {
@@ -125,7 +141,7 @@ impl From<&RepoEntry> for RepoView {
             auth_type: entry.auth_type.clone(),
             local_path: entry.local_path.clone(),
             branch: entry.branch.clone(),
-            has_webhook_secret: entry.webhook_secret.is_some(),
+            has_webhook_secret: entry.configured_webhook_secret().is_some(),
             last_indexed: entry.last_indexed.clone(),
             status: entry.status.clone(),
             last_error: entry.last_error.clone(),
@@ -182,7 +198,9 @@ pub struct RegisterRepoRequest {
     #[schema(example = "master")]
     #[serde(default = "default_branch")]
     pub branch: String,
-    /// Shared secret for webhook signature validation (HMAC-SHA256)
+    /// Shared secret for webhook signature validation (HMAC-SHA256), or the
+    /// GitLab token. Omit it to register without webhooks: an empty or
+    /// whitespace-only secret is rejected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
 }
@@ -375,7 +393,8 @@ fn fold_to_ascii(id: &str) -> String {
 
 /// Checks that `entry` has a valid id ([`validate_repo_id`]) and that its
 /// local path, which jobs wipe and rewrite, is that id's directory in
-/// `workspace_dir`, however either path is spelled.
+/// `workspace_dir`, however either path is spelled, and does not hold the
+/// repository's local source ([`check_source_outside`]).
 pub fn validate_repo_dir(workspace_dir: &str, entry: &RepoEntry) -> Result<(), String> {
     validate_repo_id(&entry.id)?;
     let local_path = Path::new(&entry.local_path);
@@ -390,7 +409,15 @@ pub fn validate_repo_dir(workspace_dir: &str, entry: &RepoEntry) -> Result<(), S
             repo_local_path(workspace_dir, &entry.id)
         ));
     }
-    Ok(())
+    check_source_outside(&entry.url, local_path)
+}
+
+/// Checks that `dir`, a repository's directory in the workspace, does not
+/// hold the local source `url` names, if it names one (issue #37).
+pub fn check_source_outside(url: &str, dir: &Path) -> Result<(), String> {
+    crate::local_sync::local_source_path(url).map_or(Ok(()), |source| {
+        crate::local_sync::check_source_location(source, dir)
+    })
 }
 
 /// Whether `a` and `b` name the same directory, also through a symlink or a

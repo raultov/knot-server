@@ -62,7 +62,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, or a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries)", body = ErrorResponse),
+        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty or only whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -76,12 +76,10 @@ pub async fn register_repo_handler(
     State(state): State<Arc<AppState>>,
     Json(body): Json<RegisterRepoRequest>,
 ) -> Response {
-    let (id, auth_type) = match validate_register_request(&body) {
+    let (id, auth_type, local_path) = match validate_register_request(&body, &state.workspace_dir) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-
-    let local_path = crate::models::repo_local_path(&state.workspace_dir, &id);
 
     let mut registry = state.registry.lock().unwrap();
     // `register` keeps `last_indexed` and the status of a queued or running
@@ -163,11 +161,13 @@ pub async fn register_repo_handler(
     (StatusCode::ACCEPTED, Json(response)).into_response()
 }
 
-/// Validate a registration request and return the derived repository id and
-/// the `auth_type` to store, or the 400 response to send.
+/// Validate a registration request and return the derived repository id, the
+/// `auth_type` to store and the repository's directory in `workspace_dir`, or
+/// the 400 response to send.
 fn validate_register_request(
     body: &RegisterRepoRequest,
-) -> Result<(String, AuthType), HandlerError> {
+    workspace_dir: &str,
+) -> Result<(String, AuthType, String), HandlerError> {
     if body.url.trim().is_empty() {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
@@ -178,6 +178,19 @@ fn validate_register_request(
     let auth_type = body
         .resolve_auth_type()
         .map_err(|msg| HandlerError::from(error_response(StatusCode::BAD_REQUEST, msg)))?;
+
+    // Anyone can sign a delivery with a blank secret (issue #38).
+    if body
+        .webhook_secret
+        .as_deref()
+        .is_some_and(crate::models::is_blank_secret)
+    {
+        return Err(HandlerError::from(error_response(
+            StatusCode::BAD_REQUEST,
+            "webhook_secret cannot be empty or only whitespace; omit it to register \
+             without webhooks",
+        )));
+    }
 
     // Reject a missing local source up front: re-registering it would enqueue
     // a job that can only fail.
@@ -192,14 +205,17 @@ fn validate_register_request(
 
     let id = body.generate_id();
     tracing::Span::current().record("repo_id", id.as_str());
-    if let Err(reason) = crate::models::validate_repo_id(&id) {
+    let local_path = crate::models::repo_local_path(workspace_dir, &id);
+    if let Err(reason) = crate::models::validate_repo_id(&id).and_then(|()| {
+        crate::models::check_source_outside(&body.url, std::path::Path::new(&local_path))
+    }) {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
             // Not the URL itself: it may carry credentials.
             format!("Invalid repository URL: {reason}"),
         )));
     }
-    Ok((id, auth_type))
+    Ok((id, auth_type, local_path))
 }
 
 #[utoipa::path(
@@ -229,12 +245,13 @@ pub async fn delete_repo_handler(
     };
 
     match removed {
-        Ok(()) => {
+        Ok(entry) => {
             // Same cleanup the worker performs on a wipe, but for a full
             // delete: databases + local directory + progress snapshot/tracker.
             crate::cleanup::cleanup_repo_artifacts(
                 &state,
                 &id,
+                Some(&entry.url),
                 crate::cleanup::CleanupScope {
                     databases: true,
                     local_dir: true,
@@ -487,6 +504,41 @@ mod tests {
         assert!(!all.to_string().contains("s3cret"));
     }
 
+    /// Issue #38: a blank webhook secret is rejected before anything is
+    /// stored or enqueued; one an earlier version stored counts as none.
+    #[tokio::test]
+    async fn test_blank_webhook_secret_is_no_secret() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
+
+        for blank in ["", " ", "\t\n"] {
+            let mut body = request("git@github.com:org/blank.git", None);
+            body.webhook_secret = Some(blank.into());
+            let response = register_repo_handler(State(state.clone()), Json(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{blank:?}");
+            let json = json_body(response).await;
+            assert!(
+                json["error"].as_str().unwrap().contains("webhook_secret"),
+                "{json}"
+            );
+        }
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().list().is_empty());
+
+        let local_path = crate::models::repo_local_path(&state.workspace_dir, "blank");
+        let mut entry = indexed_entry("blank", "git@github.com:org/blank.git", &local_path);
+        entry.webhook_secret = Some(String::new());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(entry)
+            .unwrap();
+        let one =
+            json_body(get_repo_handler(State(state.clone()), Path("blank".into())).await).await;
+        assert_eq!(one["has_webhook_secret"], false);
+    }
+
     /// Issue #14: an `auth_type` that contradicts the URL is rejected before
     /// anything is stored or enqueued.
     #[tokio::test]
@@ -537,6 +589,36 @@ mod tests {
         }
         assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
         assert!(state.registry.lock().unwrap().list().is_empty());
+    }
+
+    /// Issue #37: a local source that the job's wipe would delete (the
+    /// repository's own directory in the workspace, or a directory inside
+    /// it) is rejected before anything is stored or enqueued.
+    #[tokio::test]
+    async fn test_register_rejects_a_local_source_in_its_own_workspace_dir() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let nested = workspace.join("outer").join("x").join("outer");
+        std::fs::create_dir_all(workspace.join("insrc").join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        for url in [
+            workspace.join("insrc").to_string_lossy().into_owned(),
+            format!("file://{}", workspace.join("insrc").display()),
+            nested.to_string_lossy().into_owned(),
+            workspace.to_string_lossy().into_owned(),
+        ] {
+            let response =
+                register_repo_handler(State(state.clone()), Json(request(&url, None))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{url}");
+            let json = json_body(response).await;
+            let error = json["error"].as_str().unwrap();
+            assert!(error.contains("the local source"), "{error}");
+        }
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().list().is_empty());
+        assert!(workspace.join("insrc").join(".git").exists());
     }
 
     /// Issue #14: an omitted `auth_type` is inferred from the URL.
@@ -704,5 +786,29 @@ mod tests {
         for file in &kept {
             assert!(file.exists(), "{} was removed", file.display());
         }
+    }
+
+    /// Issue #37: deleting a repository an earlier version registered with
+    /// its local source at its own workspace directory keeps the source.
+    #[tokio::test]
+    async fn test_delete_keeps_a_local_source_in_the_repo_dir() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let source = workspace.join("insrc");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.py"), b"keep").unwrap();
+        let state = create_test_state(&workspace).await;
+        let url = source.to_string_lossy().into_owned();
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(indexed_entry("insrc", &url, &url))
+            .unwrap();
+
+        let response = delete_repo_handler(State(state.clone()), Path("insrc".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(state.registry.lock().unwrap().list().is_empty());
+        assert!(source.join("a.py").exists());
     }
 }
