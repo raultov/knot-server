@@ -509,6 +509,11 @@ fn mark_indexed(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyho
     Ok(())
 }
 
+/// The error of a job that refuses to touch `repo`'s directory.
+fn refusal(repo: &RepoEntry, reason: &str) -> anyhow::Error {
+    anyhow::anyhow!("refusing to process '{}': {reason}", repo.id)
+}
+
 async fn process_repository(
     repo: &RepoEntry,
     state: &Arc<crate::models::AppState>,
@@ -516,13 +521,17 @@ async fn process_repository(
 ) -> anyhow::Result<()> {
     // 0. Every step below may wipe the local directory (issues #34, #37).
     crate::models::validate_repo_dir(&state.workspace_dir, repo)
-        .map_err(|reason| anyhow::anyhow!("refusing to process '{}': {reason}", repo.id))?;
+        .map_err(|reason| refusal(repo, &reason))?;
 
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
         return Ok(());
     };
+    // Again under the lock, which may have taken a while: the source may
+    // have been moved into the repository's directory meanwhile (issue #37).
+    crate::models::check_source_outside(&repo.url, Path::new(&repo.local_path))
+        .map_err(|reason| refusal(repo, &reason))?;
 
     // 2. Decide plan, check the source is reachable, and wipe artifacts if
     //    needed (under the lock, so no race with re-registration)
@@ -857,6 +866,47 @@ mod tests {
                 source.display()
             );
         }
+    }
+
+    /// Issue #37: a bare repository moved into the repository's directory
+    /// while the job waits for the lock is refused once the job holds it.
+    /// The clone would delete it: unlike a copy, it checks nothing itself.
+    #[tokio::test(start_paused = true)]
+    async fn test_job_rechecks_the_source_under_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let fixture = dir.path().join("fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let prepared = PathBuf::from(create_bare_repo(&fixture));
+        let source = workspace.join("moved");
+        let mut repo = make_test_repo("moved", &source, RepoStatus::Cloning);
+        repo.url = format!("file://{}", source.display());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+
+        let held = acquire_file_lock(&repo_lock_path(&workspace, "moved")).unwrap();
+        let job = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let job = IndexJob::Clone {
+                    repo_id: "moved".into(),
+                };
+                process_repository(&repo, &state, &job).await
+            }
+        });
+        // The job has passed its first check and waits for the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        std::fs::rename(&prepared, &source).unwrap();
+        drop(held);
+
+        let error = job.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("the local source"), "{error:#}");
+        assert!(source.join("HEAD").exists());
     }
 
     #[tokio::test]

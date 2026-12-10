@@ -1759,6 +1759,7 @@ dependencies = [
  "opentelemetry_sdk",
  "rayon",
  "rust-mcp-sdk",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use same_file::Handle;
 
 /// Names of directories that are never copied from `src` to `dst` during a
 /// local sync. These are universally generated build/IDE/dependency outputs
@@ -120,7 +121,7 @@ pub fn check_source_location(src: &Path, dst: &Path) -> Result<(), String> {
     let Ok(source) = fs::canonicalize(src) else {
         return Ok(());
     };
-    if fs::canonicalize(dst).is_ok_and(|dir| source.starts_with(dir)) {
+    if is_within(&source, dst) {
         return Err(format!(
             "the local source {} is or lies inside {}, the repository's directory \
              in the workspace, which the server wipes and rewrites; move the source \
@@ -131,8 +132,7 @@ pub fn check_source_location(src: &Path, dst: &Path) -> Result<(), String> {
     }
     if dst
         .parent()
-        .and_then(|workspace| fs::canonicalize(workspace).ok())
-        .is_some_and(|workspace| workspace == source)
+        .is_some_and(|workspace| is_same_dir(&source, workspace))
     {
         return Err(format!(
             "the local source {} is the workspace itself",
@@ -140,6 +140,33 @@ pub fn check_source_location(src: &Path, dst: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether the canonical path `path` is the directory `dir` or lies inside it.
+/// Compared both by spelling and by identity ([`is_handle_of`]): identity sees
+/// through spellings that canonicalisation may leave apart, and spelling
+/// still works for a directory that cannot be opened.
+fn is_within(path: &Path, dir: &Path) -> bool {
+    fs::canonicalize(dir).is_ok_and(|canonical| path.starts_with(canonical))
+        || Handle::from_path(dir).is_ok_and(|dir| {
+            path.ancestors()
+                .any(|ancestor| is_handle_of(ancestor, &dir))
+        })
+}
+
+/// Whether the canonical path `path` is the directory `dir`, compared as in
+/// [`is_within`].
+fn is_same_dir(path: &Path, dir: &Path) -> bool {
+    fs::canonicalize(dir).is_ok_and(|canonical| canonical == path)
+        || Handle::from_path(dir).is_ok_and(|dir| is_handle_of(path, &dir))
+}
+
+/// Whether `path` names the directory `handle` was opened on. Directories are
+/// compared by identity (device and inode, or volume and file index), not by
+/// spelling, so neither a letter case that a case-insensitive file system
+/// ignores nor a bind mount hides that two paths are the same directory.
+fn is_handle_of(path: &Path, handle: &Handle) -> bool {
+    Handle::from_path(path).is_ok_and(|other| other == *handle)
 }
 
 pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
@@ -158,11 +185,11 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
         root: &src_path,
         workspace: workspace_within(&src_path, &dst_path),
     };
-    if let Some(workspace) = &tree.workspace {
+    if tree.workspace.is_some() {
         tracing::info!(
             "the local source {} holds the workspace {}: it is not mirrored",
             src,
-            workspace.display()
+            dst_path.parent().unwrap_or(&dst_path).display()
         );
     }
 
@@ -185,25 +212,31 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
 /// The source tree a local sync mirrors.
 struct SourceTree<'a> {
     root: &'a Path,
-    /// The workspace, spelled under `root`, when the source holds it: it
-    /// holds the mirror itself, the registry and the other repositories, so
-    /// mirroring it would copy the mirror into itself until the path got too
-    /// long (issue #39).
-    workspace: Option<PathBuf>,
+    /// The workspace, when the source holds it: it holds the mirror itself,
+    /// the registry and the other repositories, so mirroring it would copy
+    /// the mirror into itself until the path got too long (issue #39).
+    workspace: Option<Handle>,
 }
 
 impl SourceTree<'_> {
+    /// Whether the directory `src_child` is the workspace.
     fn is_workspace(&self, src_child: &Path) -> bool {
-        self.workspace.as_deref() == Some(src_child)
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| is_handle_of(src_child, workspace))
     }
 }
 
-/// Where the workspace (`dst`'s parent) lies inside `src`, spelled under
-/// `src`, when it does.
-fn workspace_within(src: &Path, dst: &Path) -> Option<PathBuf> {
-    let source = fs::canonicalize(src).ok()?;
-    let workspace = fs::canonicalize(dst.parent()?).ok()?;
-    Some(src.join(workspace.strip_prefix(&source).ok()?))
+/// The workspace (`dst`'s parent), when it lies inside `src`.
+fn workspace_within(src: &Path, dst: &Path) -> Option<Handle> {
+    let workspace_dir = fs::canonicalize(dst.parent()?).ok()?;
+    let source = Handle::from_path(src).ok()?;
+    workspace_dir
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| is_handle_of(ancestor, &source))
+        .then(|| Handle::from_path(&workspace_dir).ok())
+        .flatten()
 }
 
 /// Attempt to read a directory, handling the permission-denied case gracefully.
@@ -258,7 +291,7 @@ fn should_skip_entry(
     tree: &SourceTree,
     gitignore: &Gitignore,
 ) -> bool {
-    if tree.is_workspace(src_child) {
+    if file_type.is_dir() && tree.is_workspace(src_child) {
         return true;
     }
     if let Ok(relative) = src_child.strip_prefix(tree.root) {
@@ -473,7 +506,7 @@ fn prune_tree(
             }
         }
 
-        if tree.is_workspace(&src_child) || !src_child.exists() {
+        if (file_type.is_dir() && tree.is_workspace(&src_child)) || !src_child.exists() {
             if file_type.is_dir() {
                 fs::remove_dir_all(&dst_child)?;
             } else {
@@ -1009,6 +1042,20 @@ mod tests {
     mod readonly_tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
+
+        /// Issue #37: a repository directory that cannot be opened for
+        /// reading still refuses a source inside it.
+        #[test]
+        fn test_check_source_location_refuses_inside_an_unreadable_dst() {
+            let dir = TempDir::new().unwrap();
+            let dst = dir.path().join("ws").join("app");
+            let src = dst.join("inner").join("app");
+            fs::create_dir_all(&src).unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o300)).unwrap();
+            let result = check_source_location(&src, &dst);
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(result.unwrap_err().contains("is or lies inside"));
+        }
 
         /// First sync must succeed even when the source file is read-only.
         /// `fs::copy` will mirror the `0o444` permission to the destination;
