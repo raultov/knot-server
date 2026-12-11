@@ -23,17 +23,16 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > (`POST /api/repos/{id}/sync`) for the new entities and `OVERRIDES` edges
 > to materialize. See the [CHANGELOG](CHANGELOG.md) for details.
 >
-> ⚠️ **Upgrading to knot 1.22.0 — re-register the affected repos.** A sync
+> ⚠️ **Upgrading to knot 1.22.0 — rebuild the affected repos.** A sync
 > re-indexes only the files that changed, so until their files change, Rust
 > repositories keep the old FQNs of methods in `impl` blocks of child modules,
 > and Java/Kotlin repositories keep routes and HTTP client links read from
-> gitignored or symlinked files. To rebuild one from scratch, register it again
-> (`POST /api/repos`) with its **original** `url`, `branch`, `auth_type` and
-> `webhook_secret`: a registration replaces all four, and its clone wipes the
-> index and the checkout before rebuilding them. See the [CHANGELOG](CHANGELOG.md).
+> gitignored or symlinked files. Rebuild each one from scratch with a
+> [clean sync](#-clean-sync) (`POST /api/repos/{id}/sync?clean=true`). See the
+> [CHANGELOG](CHANGELOG.md).
 >
-> ⚠️ **Upgrading to v0.16.0 (knot 1.23.0) — re-register the affected repos.** Two
-> kinds of repositories need a rebuild, done the same way:
+> ⚠️ **Upgrading to v0.16.0 (knot 1.23.0) — rebuild the affected repos.** Two
+> kinds of repositories need a rebuild, with a [clean sync](#-clean-sync):
 > - every repository indexed under a relative `KNOT_WORKSPACE_DIR`, or one reached
 >   through a symlink, which stored its file paths with the workspace in front;
 > - Rust and C++ repositories, which get corrected FQNs.
@@ -157,14 +156,53 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 - **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository. Both endpoints return, for each repository:
   - `has_webhook_secret`: whether a webhook secret is configured (the secret itself is never returned);
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
-  - `resync_pending`: a sync was requested while a job was running, and runs once it ends.
+  - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
+  - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its local workspace. (No request body required).
 
 ### 🔄 Indexing & Webhooks
-- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it.
+- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
 - **`GET /api/repos/:id/progress`**: Get live indexing progress (`percent_complete`, `stage`, parsed files, ingested entities). Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
 - **`GET /api/progress`**: Batch progress for every registered repository in a single call. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. Ideal for refreshing a UI dropdown with one HTTP request.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
+
+### 🧹 Clean sync
+
+`POST /api/repos/:id/sync?clean=true` rebuilds a repository's index from scratch on
+its existing checkout. Use it after a knot upgrade whose fixes only reach the files
+that are re-indexed, or to remove entities a plain sync leaves behind. The job
+fetches the checkout (or mirrors a local source) as a sync does. Once the fetch has
+succeeded, it deletes the repository's entities from Neo4j and Qdrant, and indexes
+every file. It never clones again, and the registration, webhook secret included,
+is kept.
+
+The route is unauthenticated, so clean syncs are refused with `403` unless the
+server runs with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. Expose the route only to
+operators, for example through a reverse proxy.
+
+- A remote repository without a checkout, or whose checkout is not in this server's
+  workspace, answers `409`. Register it again instead
+  (`POST /api/repos` with its **original** `url`, `branch`, `auth_type` and
+  `webhook_secret`): its clone wipes the index and the checkout before rebuilding
+  them. A checkout that disappears after the request is cloned again, as by a sync,
+  which rebuilds the index from scratch too.
+- A clean sync requested while a job is queued or running is applied by the next
+  job, as a sync is. `clean_pending` shows it until a clean pass succeeds.
+- Until the clean pass completes, search and callers return partial results for the
+  repository.
+- A clean pass that fails before its fetch completes, for instance because the
+  tracked branch was deleted, leaves the index and the checkout as a failed sync
+  does: a repository indexed before keeps both. One that fails later may leave the
+  repository in `error` with an empty index. Either way, `clean_pending` stays `true` and the next job, a
+  webhook push or the scheduler's included, runs the clean pass again. A server
+  restarted during a clean pass resumes it.
+- It does not help after switching to an embedding model of another dimension: the
+  [startup guard](#startup-embed-guard) stops the server before it serves anything.
+
+In a cluster, enable the flag only once every node sharing the workspace runs a
+version with clean syncs. An older node drops the pending clean sync when it
+rewrites the registry, and the job then runs as a plain sync. Let pending clean
+syncs complete before rolling back.
 
 ### 🔍 Code Intelligence Search
 - **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
@@ -1068,6 +1106,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
+| `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true`, which deletes a repository's index and rebuilds it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
 | `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be at least `1`. |
 
 > **Note:** When using Docker Compose, export `KNOT_SERVER_PORT` _before_ `docker compose up`
@@ -1519,8 +1558,10 @@ A worker holds a repository's lock for the whole job, so the lock tells live wor
 from an interrupted job: on startup a node only re-enqueues the unfinished repositories
 nobody holds the lock of, and every node re-enqueues a repository left in `cloning` /
 `pulling` / `indexing` with no lock holder (see `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS`).
-A node binds its port before touching the registry, so an instance started by mistake on
-a port that is already in use exits without claiming any job.
+A job that finds its repository's lock held by another node or process goes back to
+`queued` and runs once the lock is released; so does a queued repository whose lock is
+held when a node starts. A node binds its port before touching the registry, so an
+instance started by mistake on a port that is already in use exits without claiming any job.
 
 ### Docker Compose (Multi-Instance)
 
