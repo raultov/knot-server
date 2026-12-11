@@ -2,7 +2,7 @@
 # E2E index lifecycle tests for knot-server: how registrations and syncs
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
 # knot 1.22.0, issue #36; knot 1.23.0), and what the server makes of it
-# (issues #28-#31, #34, #35, #37-#39, #41, #42).
+# (issues #28-#31, #34, #35, #37-#39, #41-#44).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -55,6 +55,8 @@
 #   U. A blank webhook_secret is rejected with 400 (#38).
 #   V. A signed push of 3 MiB is accepted and synced; one over 25 MiB gets
 #      413 (#41).
+#   Y. A sync whose repository lock another process holds waits queued, runs
+#      once the lock is released, and a later sync is enqueued (#43).
 #   W. A second server, whose relative KNOT_WORKSPACE_DIR lies inside a local
 #      source: the source is mirrored once, without the workspace (#39), its
 #      file paths are repo-relative and explore finds them (#42), and a blank
@@ -66,6 +68,13 @@
 #      warning and the rest of its repository indexed (knot 1.23.0,
 #      knot#109). knot-server parses in-process, and knot 1.22.0 overflowed
 #      the stack of a fresh server's parse thread, which aborted the server.
+#  AA. A clean sync (#44) answers 403 where KNOT_SERVER_ALLOW_CLEAN_SYNC is
+#      unset. On a fifth server that allows it: stale entities a plain sync
+#      leaves are gone, every file is rebuilt in both stores, the checkout
+#      stays and the webhook secret still works. A server killed after the
+#      clean pass deleted the index resumes the rebuild on restart. A clean
+#      sync whose fetch fails (deleted branch) keeps the index and checkout
+#      and stays pending, and one without a checkout answers 409.
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -305,11 +314,12 @@ deliver_push() {
         -H "X-Hub-Signature-256: sha256=$sig" --data-binary @"$3"
 }
 
-# start_side_server <port> <dir> <KNOT_WORKSPACE_DIR> <log>: another server on
-# the suite's databases, run from <dir>. BASE_URL, SERVER_LOG and
-# wait_indexed point at it until stop_side_server.
+# start_side_server <port> <dir> <KNOT_WORKSPACE_DIR> <log> [VAR=value...]:
+# another server on the suite's databases, run from <dir>, with the extra
+# environment given. BASE_URL, SERVER_LOG and wait_indexed point at it until
+# stop_side_server.
 start_side_server() {
-    (cd "$2" && exec env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
+    (cd "$2" && exec env "${@:5}" KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
         KNOT_SERVER_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
         KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
         KNOT_SERVER_NEO4J_USER="$NEO4J_USER" \
@@ -331,6 +341,47 @@ start_side_server() {
     echo -e "${RED}the server on port $1 did not start${NC}"
     tail -30 "$4"
     return 1
+}
+
+# Wait until repository $1 has status $2.
+wait_status() {
+    local _
+    for _ in $(seq 1 120); do
+        [ "$(curl -sf "$BASE_URL/api/repos/$1" | jq -r '.status' 2>/dev/null)" = "$2" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Field $2 of repository $1.
+repo_field() {
+    curl -sf "$BASE_URL/api/repos/$1" | jq -r ".$2"
+}
+
+# seed_stale <repo>: an entity and a point named stale_ghost in repository
+# $1, which no file of it declares, as an earlier version could leave.
+seed_stale() {
+    local dim
+    neo4j_query_value "CREATE (e:Entity {uuid: '$1-stale-ghost', repo_name: '$1', name: 'stale_ghost',
+        fqn: 'ghost.stale_ghost', file_path: 'ghost.py'}) RETURN count(e)" >/dev/null
+    dim=$(curl -sf "$E2E_QDRANT_HTTP/collections/$QDRANT_COLLECTION" | jq '.result.config.params.vectors.size')
+    curl -sf -X PUT -H 'Content-Type: application/json' \
+        "$E2E_QDRANT_HTTP/collections/$QDRANT_COLLECTION/points?wait=true" \
+        -d "$(jq -n --arg repo "$1" --argjson dim "$dim" '{points: [{id: "5a1e0000-0000-4000-8000-000000000044",
+            vector: [range($dim) | 0.01], payload: {repo_name: $repo, name: "stale_ghost", file_path: "ghost.py"}}]}')" \
+        >/dev/null
+}
+
+# expect_in_stores <repo> <name> <count> <what>: <count> entities named
+# <name> in Neo4j and as many points in Qdrant.
+expect_in_stores() {
+    expect "$(neo4j_entity_count "$1" "$2")" = "$3" "$4 (Neo4j)"
+    expect "$(qdrant_point_count "$1" "$2")" = "$3" "$4 (Qdrant)"
+}
+
+# Request a clean sync of $1; prints the http code.
+clean_sync() {
+    curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/repos/$1/sync?clean=true"
 }
 
 stop_side_server() {
@@ -968,6 +1019,38 @@ fi
 expect "$(deliver_push bighook "$BIG_SECRET" "$FIXTURE_DIR/push-26214400.json")" = 413 \
     "a push over 25 MiB answers 413"
 
+# ── Test Y: a sync whose repository lock is held elsewhere (#43) ──
+echo -e "\n${CYAN}Test Y: a sync meeting a held repository lock runs once the lock is released${NC}"
+make_tree "$FIXTURE_DIR/heldlock" heldlock_fixture
+REGISTERED=$(register_url "$FIXTURE_DIR/heldlock")
+if ! command -v flock >/dev/null; then
+    fail "flock(1) is installed (util-linux)"
+elif [ "$REGISTERED" = "202 heldlock" ] && wait_indexed heldlock; then
+    BEFORE=$(repo_field heldlock last_indexed)
+    # Another holder of the lock, as another node finishing its job is.
+    flock "$WORKSPACE_DIR/.locks/heldlock.lock" sleep 4 &
+    HOLDER_PID=$!
+    sleep 1
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/repos/heldlock/sync")" = 202 \
+        "a sync while another process holds the lock answers 202"
+    sleep 1
+    expect "$(repo_field heldlock status)" = queued "the repository waits, queued, while the lock is held"
+    wait "$HOLDER_PID" || true
+    if wait_indexed heldlock "$BEFORE"; then
+        pass "the sync runs once the lock is released"
+    else
+        fail "the sync runs once the lock is released"
+    fi
+    expect "$(repo_field heldlock resync_pending)" = false "no sync is left pending"
+    if sync_and_wait heldlock; then
+        pass "a later sync is enqueued and runs"
+    else
+        fail "a later sync is enqueued and runs"
+    fi
+else
+    fail "the repository for the held lock is indexed (got: $REGISTERED)"
+fi
+
 # ── Test W: a relative workspace inside a local source (#39, #42, #38) ──
 echo -e "\n${CYAN}Test W: a server whose relative workspace lies inside a local source${NC}"
 HOLDER="$FIXTURE_DIR/holder"
@@ -1067,6 +1150,126 @@ else
 fi
 stop_side_server
 
+# ── Test AA: a clean sync on the existing checkout (#44) ──
+echo -e "\n${CYAN}Test AA: a clean sync rebuilds a repository's index from every file of its checkout${NC}"
+REFUSED=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/api/repos/heldlock/sync?clean=true")
+case "$REFUSED" in
+    *KNOT_SERVER_ALLOW_CLEAN_SYNC*$'\n'403) pass "a clean sync answers 403 naming the flag where it is not allowed" ;;
+    *) fail "a clean sync answers 403 naming the flag where it is not allowed (got: $REFUSED)" ;;
+esac
+CLEAN_WS="$FIXTURE_DIR/ws-clean"
+mkdir -p "$CLEAN_WS"
+ln -s /tmp/fastembed_cache_shared "$CLEAN_WS/fastembed_cache"
+CS="$FIXTURE_DIR/cleanrepo-src"
+mkdir -p "$CS"
+printf 'def clean_probe():\n    return 1\n' > "$CS/a.py"
+printf 'def clean_unchanged():\n    return 2\n' > "$CS/b.py"
+# Enough files for the rebuild to outlast the kill below.
+for i in $(seq 1 300); do
+    printf 'def clean_filler_%s():\n    """Filler %s."""\n    return %s\n' "$i" "$i" "$i" > "$CS/f$i.py"
+done
+make_bare cleanrepo
+CB="$FIXTURE_DIR/cleanbranch-src"
+mkdir -p "$CB"
+printf 'def branch_probe():\n    return 1\n' > "$CB/a.py"
+make_bare cleanbranch
+git -C "$CB" push -q origin main:feature
+CLEAN_SECRET=lifecycle-clean-secret
+CLEAN_PORT=$((SERVER_PORT + 5))
+printf '{"ref":"refs/heads/main"}' > "$FIXTURE_DIR/push-clean.json"
+if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-clean.log" \
+    KNOT_SERVER_ALLOW_CLEAN_SYNC=true; then
+    REGISTERED=$(register_json "$(jq -n --arg url "file://$FIXTURE_DIR/cleanrepo.git" --arg s "$CLEAN_SECRET" \
+        '{url: $url, branch: "main", webhook_secret: $s}')")
+    if [ "$REGISTERED" = "202 cleanrepo" ] && wait_indexed cleanrepo; then
+        pass "the repository is indexed"
+    else
+        fail "the repository is indexed (got: $REGISTERED)"
+    fi
+    seed_stale cleanrepo
+    if sync_and_wait cleanrepo; then
+        expect_in_stores cleanrepo stale_ghost 1 "a plain sync leaves a stale entity"
+    else
+        fail "a plain sync completes"
+    fi
+    touch "$CLEAN_WS/cleanrepo/.git/clean-marker"
+    BEFORE=$(repo_field cleanrepo last_indexed)
+    sleep 1 # last_indexed has a 1 s granularity
+    expect "$(clean_sync cleanrepo)" = 202 "a clean sync answers 202"
+    if wait_indexed cleanrepo "$BEFORE"; then
+        pass "the clean sync completes"
+    else
+        fail "the clean sync completes"
+    fi
+    expect_in_stores cleanrepo stale_ghost 0 "the clean sync removed the stale entity"
+    expect_in_stores cleanrepo clean_unchanged 1 "an unchanged file is rebuilt"
+    expect_in_stores cleanrepo clean_filler_300 1 "every file is rebuilt"
+    expect "$(repo_field cleanrepo clean_pending)" = false "no clean sync is left pending"
+    expect_kept "$CLEAN_WS/cleanrepo/.git/clean-marker"
+    expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the job ran a clean pass"
+    BEFORE=$(repo_field cleanrepo last_indexed)
+    sleep 1
+    CODE=$(deliver_push cleanrepo "$CLEAN_SECRET" "$FIXTURE_DIR/push-clean.json")
+    if [ "$CODE" = 202 ] && wait_indexed cleanrepo "$BEFORE"; then
+        pass "a push signed with the original secret syncs"
+    else
+        fail "a push signed with the original secret syncs (got: $CODE)"
+    fi
+
+    # Killed once the clean pass has deleted the index: the restart resumes it.
+    BEFORE=$(repo_field cleanrepo last_indexed)
+    sleep 1
+    expect "$(clean_sync cleanrepo)" = 202 "a second clean sync answers 202"
+    for _ in $(seq 1 600); do
+        [ "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" -ge 2 ] && break
+        sleep 0.1
+    done
+    kill -9 "$SIDE_PID" 2>/dev/null || true
+    wait "$SIDE_PID" 2>/dev/null || true
+    SIDE_PID=""
+    expect "$(jq -r '.repositories[] | select(.id == "cleanrepo") | "\(.status) \(.clean_generation != null)"' \
+        "$CLEAN_WS/repos.json")" = "indexing true" "the server was killed during the rebuild"
+    if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-clean-2.log" \
+        KNOT_SERVER_ALLOW_CLEAN_SYNC=true && wait_indexed cleanrepo "$BEFORE"; then
+        pass "the restarted server completes the rebuild"
+    else
+        fail "the restarted server completes the rebuild"
+    fi
+    expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the restart ran the clean pass again"
+    expect "$(repo_field cleanrepo clean_pending)" = false "no clean sync is left pending after the restart"
+    expect_in_stores cleanrepo clean_unchanged 1 "the resumed rebuild indexed every file"
+    expect_kept "$CLEAN_WS/cleanrepo/.git/clean-marker"
+
+    # A clean sync whose fetch fails keeps what it has, as a failed pull does.
+    REGISTERED=$(register_json "$(jq -n --arg url "file://$FIXTURE_DIR/cleanbranch.git" '{url: $url, branch: "feature"}')")
+    if [ "$REGISTERED" = "202 cleanbranch" ] && wait_indexed cleanbranch; then
+        git -C "$FIXTURE_DIR/cleanbranch.git" branch -q -D feature
+        expect "$(clean_sync cleanbranch)" = 202 "a clean sync of a deleted branch answers 202"
+        if wait_status cleanbranch error; then
+            pass "the clean sync of a deleted branch fails"
+        else
+            fail "the clean sync of a deleted branch fails"
+        fi
+        expect "$(repo_field cleanbranch last_error)" != null "the failure is reported"
+        expect "$(repo_field cleanbranch clean_pending)" = true "the clean sync stays pending"
+        expect "$(repo_field cleanbranch last_indexed)" != null "the repository is still indexed"
+        expect_in_stores cleanbranch branch_probe 1 "the index is kept"
+        expect_kept "$CLEAN_WS/cleanbranch/a.py" "$CLEAN_WS/cleanbranch/.git/HEAD"
+        mv "$CLEAN_WS/cleanbranch/.git" "$CLEAN_WS/cleanbranch/.git-away"
+        REFUSED=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/api/repos/cleanbranch/sync?clean=true")
+        case "$REFUSED" in
+            *"has none"*$'\n'409) pass "a clean sync without a checkout answers 409" ;;
+            *) fail "a clean sync without a checkout answers 409 (got: $REFUSED)" ;;
+        esac
+        mv "$CLEAN_WS/cleanbranch/.git-away" "$CLEAN_WS/cleanbranch/.git"
+    else
+        fail "the repository on a branch is indexed (got: $REGISTERED)"
+    fi
+else
+    fail "the server that allows clean syncs starts"
+fi
+stop_side_server
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -1158,10 +1361,12 @@ echo "  - A queue, batch, concurrency or poll interval of 0 stops the server at 
 echo "  - A local source at or inside <workspace>/<id> is rejected and kept"
 echo "  - A blank webhook secret is rejected, and one stored earlier counts as none"
 echo "  - A signed 3 MiB push syncs; one over 25 MiB answers 413"
+echo "  - A sync meeting a held repository lock runs once it is released"
 echo "  - A source that holds the workspace is mirrored once, without it"
 echo "  - A relative or symlinked workspace stores repo-relative file paths"
 echo "  - A Rust crate linking to itself twice is indexed"
 echo "  - A file nested 20,000 levels deep is skipped and the server stays up"
+echo "  - A clean sync rebuilds the index on the checkout, and resumes after a restart"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
