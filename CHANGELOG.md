@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-11
+
 ### Added
 - **Clean sync: `POST /api/repos/{id}/sync?clean=true`** ([#44](https://github.com/raultov/knot-server/issues/44)). It rebuilds a repository's index from scratch on its existing checkout. The job fetches the checkout (or mirrors a local source) as a sync does, and only once that has succeeded deletes the repository's entities from Neo4j and Qdrant and indexes every file. Re-registering, the earlier way to rebuild, clones again and needs the original `webhook_secret`, which the API never returns. A clean sync keeps the registration, the secret included.
   - It needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true` (default `false`), since the route is unauthenticated: `403` otherwise.
