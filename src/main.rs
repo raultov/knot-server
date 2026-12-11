@@ -442,8 +442,10 @@ fn setup_embedder(cache_dir: std::path::PathBuf) -> anyhow::Result<Embedder> {
 }
 
 /// Re-enqueue the repositories a previous run left in a non-final status.
-/// A repository whose lock is held is skipped: a live node is indexing it, and
-/// it is not ours to reset (cluster restart, or a second instance).
+/// A repository whose lock is held is not reset: a live node is indexing it,
+/// and it is not ours to reset (cluster restart, or a second instance). A
+/// queued one is enqueued once the lock is released, since no job of the
+/// holder covers it (issue #43).
 fn recover_stuck_repos(
     registry: &mut Registry,
     job_tx: &tokio::sync::mpsc::Sender<models::IndexJob>,
@@ -466,12 +468,9 @@ fn recover_stuck_repos(
         .collect();
 
     for repo in stuck {
-        if locking::is_lock_held(&locking::repo_lock_path(workspace_dir, &repo.id)) {
-            tracing::info!(
-                "Repo '{}' (was {}) is locked by a live node, not recovering it",
-                repo.id,
-                repo.status
-            );
+        let lock_path = locking::repo_lock_path(workspace_dir, &repo.id);
+        if locking::is_lock_held(&lock_path) {
+            skip_locked_repo(&repo, job_tx, lock_path);
             continue;
         }
         let job = scheduler::recovery_job(&repo);
@@ -496,6 +495,29 @@ fn recover_stuck_repos(
         } else {
             let _ = registry.update_status(&repo.id, models::RepoStatus::Queued);
         }
+    }
+}
+
+/// Leave a repository whose lock is held at startup to its holder, but
+/// enqueue a queued one once the lock is released.
+fn skip_locked_repo(
+    repo: &models::RepoEntry,
+    job_tx: &tokio::sync::mpsc::Sender<models::IndexJob>,
+    lock_path: std::path::PathBuf,
+) {
+    let queued = repo.status == models::RepoStatus::Queued;
+    tracing::info!(
+        "Repo '{}' (was {}) is locked by a live node or process, not recovering it{}",
+        repo.id,
+        repo.status,
+        if queued {
+            "; it is enqueued once the lock is released"
+        } else {
+            ""
+        }
+    );
+    if queued {
+        worker::requeue_when_unlocked(job_tx.clone(), scheduler::recovery_job(repo), lock_path);
     }
 }
 
@@ -610,5 +632,37 @@ mod tests {
             other => panic!("expected one Clone job for 'orphan', got {other:?}"),
         }
         assert!(job_rx.try_recv().is_err());
+    }
+
+    /// Issue #43: a queued repository whose lock is held at startup is
+    /// enqueued once the lock is released, not left queued for ever.
+    #[tokio::test(start_paused = true)]
+    async fn recover_stuck_repos_enqueues_a_locked_queued_repo_once_released() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path();
+        let mut registry = Registry::load_or_create(workspace).unwrap();
+        let local = workspace.join("waiting");
+        std::fs::create_dir_all(local.join(".git")).unwrap();
+        let repo =
+            handlers::tests_common::make_test_repo("waiting", &local, models::RepoStatus::Queued);
+        registry.add_or_replace(repo).unwrap();
+        let held =
+            locking::acquire_file_lock(&locking::repo_lock_path(workspace, "waiting")).unwrap();
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
+
+        recover_stuck_repos(&mut registry, &job_tx, workspace);
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(job_rx.try_recv().is_err(), "nothing while the lock is held");
+        drop(held);
+
+        let job = tokio::time::timeout(std::time::Duration::from_secs(5), job_rx.recv())
+            .await
+            .expect("the job is enqueued once the lock is released")
+            .unwrap();
+        assert!(matches!(job, models::IndexJob::Pull { ref repo_id } if repo_id == "waiting"));
+        assert_eq!(
+            registry.get("waiting").unwrap().status,
+            models::RepoStatus::Queued
+        );
     }
 }

@@ -87,6 +87,30 @@ fn claim_queued_job(
 /// Pause before a job whose claim failed is enqueued again.
 const CLAIM_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often a job whose repository lock is held elsewhere checks whether it
+/// has been released.
+const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Enqueue `job` once nobody holds `lock_path`. Its repository is `Queued`,
+/// and a sync of a queued repository adds no job, so without it the
+/// repository stayed queued until the server restarted (issue #43).
+pub(crate) fn requeue_when_unlocked(
+    job_tx: tokio::sync::mpsc::Sender<IndexJob>,
+    job: IndexJob,
+    lock_path: PathBuf,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(LOCK_POLL_INTERVAL).await;
+            if !crate::locking::is_lock_held(&lock_path) {
+                break;
+            }
+        }
+        // Fails only once the worker is gone, at shutdown.
+        let _ = job_tx.send(job).await;
+    });
+}
+
 /// Enqueue `job` again after `delay`. A claim that fails leaves the repository
 /// `Queued`, and a sync of a queued repository adds no job, so a dropped job
 /// left it queued until the server restarted.
@@ -212,8 +236,10 @@ pub(crate) async fn handle_job_failure(
 }
 
 /// Attempt to acquire the file lock for a repository. If the lock is held by
-/// another process, reverts the registry status to `Queued` and returns `None`
-/// so the caller can exit gracefully without failing the job.
+/// another process, reverts the registry status to `Queued`, enqueues the job
+/// again once the lock is released, and returns `None` so the caller can exit
+/// gracefully without failing the job. A claim that cannot be reverted is left
+/// to the stuck-repository check.
 async fn acquire_lock_or_requeue(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
@@ -226,13 +252,20 @@ async fn acquire_lock_or_requeue(
             Some(lock)
         }
         Err(_) => {
-            tracing::info!("Worker: '{}' locked by another node, skipping", repo.id);
-            if let Ok(mut registry) = state.registry.lock() {
-                let _ = registry.revert_claim(&repo.id, job.kind());
+            let reverted = state.registry.lock().is_ok_and(|mut registry| {
+                matches!(registry.revert_claim(&repo.id, job.kind()), Ok(true))
+            });
+            if reverted {
+                requeue_when_unlocked(state.job_tx.clone(), job.clone(), lock_path.to_path_buf());
             }
             tracing::warn!(
-                "Lock for repo '{}' is held by another node; status claim was reverted to Queued",
-                repo.id
+                "Lock for repo '{}' is held by another node or process: {}",
+                repo.id,
+                if reverted {
+                    "status claim reverted to Queued, the job runs once the lock is released"
+                } else {
+                    "the status claim could not be reverted"
+                }
             );
             None
         }
@@ -1725,12 +1758,14 @@ mod tests {
         assert_eq!(entry.last_error.as_deref(), Some("source unreachable"));
     }
 
-    #[tokio::test]
+    /// Issue #43: a job whose repository lock another process holds goes
+    /// back to `Queued`, and is enqueued again once the lock is released.
+    #[tokio::test(start_paused = true)]
     async fn test_lock_contention_reverts_claimed_status() {
         let dir = TempDir::new().unwrap();
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let state = create_test_state(&workspace).await;
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
 
         let local_path = workspace.join("alpha");
         std::fs::create_dir_all(&local_path).unwrap();
@@ -1744,7 +1779,7 @@ mod tests {
             .unwrap();
 
         let lock_path = repo_lock_path(&workspace, "alpha");
-        let _holder = acquire_file_lock(&lock_path).unwrap();
+        let holder = acquire_file_lock(&lock_path).unwrap();
 
         let result = process_repository(
             &repo,
@@ -1756,9 +1791,22 @@ mod tests {
         .await;
         assert!(result.is_ok());
 
-        let mut registry = state.registry.lock().unwrap();
-        let updated = registry.get("alpha").unwrap();
+        let updated = registry_entry(&state, "alpha");
         assert_eq!(updated.status, RepoStatus::Queued);
+        assert_eq!(updated.pending_job, Some(crate::models::JobKind::Pull));
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(job_rx.try_recv().is_err(), "nothing while the lock is held");
+
+        drop(holder);
+        let job = tokio::time::timeout(std::time::Duration::from_secs(5), job_rx.recv())
+            .await
+            .expect("the job is enqueued once the lock is released")
+            .unwrap();
+        assert!(matches!(
+            claim_queued_job(&state, "alpha", &job),
+            Some(IndexJob::Pull { .. })
+        ));
+        assert_eq!(registry_entry(&state, "alpha").pending_job, None);
     }
 
     #[tokio::test]
