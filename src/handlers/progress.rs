@@ -305,6 +305,7 @@ mod tests {
                 status: RepoStatus::Indexed,
                 last_error: None,
                 pending_job: None,
+                clean_generation: None,
             };
             state
                 .registry

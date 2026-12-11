@@ -26,6 +26,20 @@ pub async fn delete_repo_from_databases(
     }
 }
 
+/// Delete all data for a repository from both Neo4j and Qdrant, failing on
+/// the first error: a clean pass must not index on top of data it could not
+/// delete (issue #44).
+pub async fn delete_repo_data(
+    repo_id: &str,
+    graph_db: &Arc<GraphDb>,
+    vector_db: &Arc<VectorDb>,
+) -> anyhow::Result<()> {
+    graph_db.delete_by_repo(repo_id).await?;
+    graph_db.delete_repository(repo_id).await?;
+    vector_db.delete_by_repo(repo_id).await?;
+    Ok(())
+}
+
 /// Which artifacts of a repository a cleanup pass should destroy.
 ///
 /// Every field is independent so the different call-sites can express their

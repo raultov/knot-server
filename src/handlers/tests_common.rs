@@ -43,6 +43,7 @@ pub(crate) async fn create_test_state_with_capacity(
             rayon_threads: None,
             batch_size: 64,
             ingest_concurrency: 4,
+            allow_clean_sync: true,
             start_time: std::time::Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
         }),
@@ -77,6 +78,7 @@ pub(crate) fn make_test_repo(
         status,
         last_error: None,
         pending_job: None,
+        clean_generation: None,
     }
 }
 
@@ -882,6 +884,7 @@ mod tests {
                     status: crate::models::RepoStatus::Indexed,
                     last_error: None,
                     pending_job: None,
+                    clean_generation: None,
                 })
                 .unwrap();
         }
@@ -932,6 +935,7 @@ mod tests {
                 status: crate::models::RepoStatus::Indexed,
                 last_error: None,
                 pending_job: None,
+                clean_generation: None,
             })
             .unwrap();
     }

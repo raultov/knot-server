@@ -100,6 +100,7 @@ pub async fn register_repo_handler(
         status: crate::models::RepoStatus::Pending,
         last_error: None,
         pending_job: None,
+        clean_generation: None,
     };
 
     let registration = match registry.register(entry) {
@@ -338,6 +339,7 @@ mod tests {
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         state
             .registry
@@ -383,6 +385,7 @@ mod tests {
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         }
     }
 
@@ -690,6 +693,7 @@ mod tests {
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         state
             .registry
@@ -734,6 +738,7 @@ mod tests {
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         state
             .registry

@@ -144,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
         rayon_threads: cfg.rayon_threads,
         batch_size: cfg.batch_size,
         ingest_concurrency: cfg.ingest_concurrency,
+        allow_clean_sync: cfg.allow_clean_sync,
         start_time,
         progress_trackers: Arc::new(Mutex::new(HashMap::new())),
     });

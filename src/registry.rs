@@ -239,6 +239,44 @@ impl Registry {
         })
     }
 
+    /// Record a clean sync of `id` (issue #44): bump its clean generation and
+    /// request a `Pull` as [`Registry::request_job`] does. Whichever job runs
+    /// next rebuilds the index from every file. Returns the request and the
+    /// new generation, or `None` when the repository does not exist.
+    pub fn request_clean_sync(&mut self, id: &str) -> anyhow::Result<Option<(JobRequest, u64)>> {
+        self.mutate(|data| {
+            let Some(entry) = data.repositories.iter_mut().find(|r| r.id == id) else {
+                return Ok(None);
+            };
+            let generation = entry.clean_generation.map_or(1, |g| g + 1);
+            entry.clean_generation = Some(generation);
+            Ok(Some((request_on_entry(entry, JobKind::Pull), generation)))
+        })
+    }
+
+    /// Undo a request whose job could not be enqueued: the repository goes
+    /// back from `Queued` to `previous`, and a clean sync's generation back to
+    /// the one before it, unless another request has bumped it since. A
+    /// generation counts up from 1, so the one before `g` is `g - 1`, or none
+    /// for 1.
+    pub fn withdraw_request(
+        &mut self,
+        id: &str,
+        previous: RepoStatus,
+        clean_generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.mutate_entry(id, |entry| {
+            if entry.status == RepoStatus::Queued {
+                entry.status = previous;
+            }
+            if let Some(generation) = clean_generation
+                && entry.clean_generation == Some(generation)
+            {
+                entry.clean_generation = Some(generation - 1).filter(|&g| g > 0);
+            }
+        })
+    }
+
     /// Add `entry`, or replace the entry with the same id, as a request for a
     /// `Clone` job (see [`Registry::request_job`]). A replacement keeps
     /// `last_indexed`: the index survives until the worker wipes it, and a job
@@ -254,6 +292,7 @@ impl Registry {
                     entry.last_indexed = old.last_indexed;
                     entry.status = old.status;
                     entry.pending_job = old.pending_job;
+                    entry.clean_generation = old.clean_generation;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
                 None => {
@@ -303,11 +342,20 @@ impl Registry {
 
     /// Record a successful job. Returns the job requested while it ran, if
     /// any: the repository is then left `Queued` for it (the caller enqueues
-    /// it), otherwise it becomes `Indexed`.
-    pub fn complete_job(&mut self, id: &str) -> anyhow::Result<Option<JobKind>> {
+    /// it), otherwise it becomes `Indexed`. `clean_generation` is the clean
+    /// generation the job claimed, if it rebuilt the index from scratch: it is
+    /// cleared unless a clean sync requested meanwhile has bumped it.
+    pub fn complete_job(
+        &mut self,
+        id: &str,
+        clean_generation: Option<u64>,
+    ) -> anyhow::Result<Option<JobKind>> {
         self.mutate_entry(id, |entry| {
             entry.last_indexed = Some(crate::time_utils::chrono_now());
             entry.last_error = None;
+            if clean_generation.is_some() && entry.clean_generation == clean_generation {
+                entry.clean_generation = None;
+            }
             match entry.pending_job {
                 Some(kind) => {
                     entry.status = RepoStatus::Queued;
@@ -375,6 +423,7 @@ mod tests {
             status: RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         }
     }
 
@@ -457,7 +506,7 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.fail_job("r1", "old".into()).unwrap();
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        assert_eq!(registry.complete_job("r1").unwrap(), None);
+        assert_eq!(registry.complete_job("r1", None).unwrap(), None);
         let entry = registry.get("r1").unwrap();
         assert_eq!(entry.status, RepoStatus::Indexed);
         assert!(entry.last_indexed.is_some());
@@ -468,7 +517,10 @@ mod tests {
     fn test_complete_job_with_pending_queues_it_until_claimed() {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.request_job("r1", JobKind::Pull).unwrap();
-        assert_eq!(registry.complete_job("r1").unwrap(), Some(JobKind::Pull));
+        assert_eq!(
+            registry.complete_job("r1", None).unwrap(),
+            Some(JobKind::Pull)
+        );
         assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
 
         assert_eq!(
@@ -533,6 +585,115 @@ mod tests {
         assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Indexing);
     }
 
+    /// Issue #44: a clean sync bumps the generation and requests a Pull,
+    /// whatever the repository is doing.
+    #[test]
+    fn test_request_clean_sync_bumps_the_generation() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        assert_eq!(
+            registry.request_clean_sync("r1").unwrap(),
+            Some((
+                JobRequest::Enqueue {
+                    previous: RepoStatus::Indexed
+                },
+                1
+            ))
+        );
+        assert_eq!(
+            registry.request_clean_sync("r1").unwrap(),
+            Some((JobRequest::AlreadyQueued, 2)),
+            "the queued job runs the clean pass"
+        );
+        registry.update_status("r1", RepoStatus::Indexing).unwrap();
+        assert_eq!(
+            registry.request_clean_sync("r1").unwrap(),
+            Some((
+                JobRequest::Deferred {
+                    status: RepoStatus::Indexing
+                },
+                3
+            ))
+        );
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.clean_generation, Some(3));
+        assert_eq!(entry.pending_job, Some(JobKind::Pull));
+        assert_eq!(registry.request_clean_sync("ghost").unwrap(), None);
+    }
+
+    /// Issue #44: a job clears only the generation it claimed, so a clean
+    /// sync requested while it ran runs again.
+    #[test]
+    fn test_complete_job_clears_only_the_claimed_generation() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        registry.request_clean_sync("r1").unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry.request_clean_sync("r1").unwrap();
+        assert_eq!(
+            registry.complete_job("r1", Some(1)).unwrap(),
+            Some(JobKind::Pull)
+        );
+        assert_eq!(registry.get("r1").unwrap().clean_generation, Some(2));
+
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(registry.complete_job("r1", None).unwrap(), None);
+        assert_eq!(
+            registry.get("r1").unwrap().clean_generation,
+            Some(2),
+            "a job that did not claim it leaves it"
+        );
+        registry.update_status("r1", RepoStatus::Indexing).unwrap();
+        registry.complete_job("r1", Some(2)).unwrap();
+        assert_eq!(registry.get("r1").unwrap().clean_generation, None);
+    }
+
+    /// Issue #44: a clean pass that fails keeps its generation for the next
+    /// job, and a re-registration keeps it too.
+    #[test]
+    fn test_failed_clean_pass_and_registration_keep_the_generation() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        registry.request_clean_sync("r1").unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry.fail_job("r1", "fetch failed".into()).unwrap();
+        assert_eq!(registry.get("r1").unwrap().clean_generation, Some(1));
+        registry
+            .register(make_entry("r1", "git@github.com:org/r1.git", "/tmp/r1"))
+            .unwrap();
+        assert_eq!(registry.get("r1").unwrap().clean_generation, Some(1));
+    }
+
+    /// Issue #44: a request whose job could not be enqueued is withdrawn,
+    /// its clean generation with it, but not a generation bumped since.
+    #[test]
+    fn test_withdraw_request_restores_status_and_generation() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Error);
+        registry.request_clean_sync("r1").unwrap();
+        registry.update_status("r1", RepoStatus::Error).unwrap();
+        let (_, generation) = registry.request_clean_sync("r1").unwrap().unwrap();
+        assert_eq!(generation, 2);
+        registry
+            .withdraw_request("r1", RepoStatus::Error, Some(2))
+            .unwrap();
+        let entry = registry.get("r1").unwrap();
+        assert_eq!(entry.status, RepoStatus::Error);
+        assert_eq!(entry.clean_generation, Some(1), "the failed pass's stays");
+
+        registry
+            .withdraw_request("r1", RepoStatus::Error, Some(1))
+            .unwrap();
+        assert_eq!(registry.get("r1").unwrap().clean_generation, None);
+
+        registry.request_clean_sync("r1").unwrap();
+        registry.request_clean_sync("r1").unwrap();
+        registry
+            .withdraw_request("r1", RepoStatus::Error, Some(1))
+            .unwrap();
+        assert_eq!(
+            registry.get("r1").unwrap().clean_generation,
+            Some(2),
+            "a generation bumped since is left"
+        );
+    }
+
     #[test]
     fn test_register_new_entry_requests_enqueue() {
         let dir = TempDir::new().unwrap();
@@ -592,7 +753,10 @@ mod tests {
         assert_eq!(stored.status, RepoStatus::Indexing);
         assert_eq!(stored.pending_job, Some(JobKind::Clone));
 
-        assert_eq!(registry.complete_job("r1").unwrap(), Some(JobKind::Clone));
+        assert_eq!(
+            registry.complete_job("r1", None).unwrap(),
+            Some(JobKind::Clone)
+        );
         assert_eq!(
             registry.claim_job("r1", JobKind::Clone).unwrap(),
             Some(JobKind::Clone)

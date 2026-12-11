@@ -30,19 +30,39 @@ pub enum JobOutcome {
 /// idle. The registry lock is held across the enqueue so the `Queued` status
 /// and the job in the channel stay consistent.
 pub fn request_job(state: &AppState, repo_id: &str, kind: JobKind) -> JobOutcome {
+    request(state, repo_id, kind, false)
+}
+
+/// Request a clean sync of `repo_id` (issue #44): a `Pull` whose job, or the
+/// job already queued or running, rebuilds the index from every file. A
+/// request that cannot be enqueued leaves no clean sync pending.
+pub fn request_clean_sync(state: &AppState, repo_id: &str) -> JobOutcome {
+    request(state, repo_id, JobKind::Pull, true)
+}
+
+fn request(state: &AppState, repo_id: &str, kind: JobKind, clean: bool) -> JobOutcome {
     let mut registry = match state.registry.lock() {
         Ok(guard) => guard,
         Err(e) => return JobOutcome::Failed(format!("registry lock poisoned: {e}")),
     };
-    match registry.request_job(repo_id, kind) {
+    let requested = if clean {
+        registry
+            .request_clean_sync(repo_id)
+            .map(|r| r.map(|(request, generation)| (request, Some(generation))))
+    } else {
+        registry
+            .request_job(repo_id, kind)
+            .map(|r| r.map(|request| (request, None)))
+    };
+    match requested {
         Ok(None) => JobOutcome::NotFound,
-        Ok(Some(JobRequest::AlreadyQueued)) => JobOutcome::AlreadyQueued,
-        Ok(Some(JobRequest::Deferred { status })) => JobOutcome::Deferred { status },
-        Ok(Some(JobRequest::Enqueue { previous })) => {
+        Ok(Some((JobRequest::AlreadyQueued, _))) => JobOutcome::AlreadyQueued,
+        Ok(Some((JobRequest::Deferred { status }, _))) => JobOutcome::Deferred { status },
+        Ok(Some((JobRequest::Enqueue { previous }, generation))) => {
             match state.job_tx.try_send(kind.into_job(repo_id.to_string())) {
                 Ok(()) => JobOutcome::Enqueued,
                 Err(e) => {
-                    let _ = registry.transition_status(repo_id, &[RepoStatus::Queued], previous);
+                    let _ = registry.withdraw_request(repo_id, previous, generation);
                     match e {
                         TrySendError::Full(_) => JobOutcome::QueueFull,
                         TrySendError::Closed(_) => {
