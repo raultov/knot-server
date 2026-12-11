@@ -94,6 +94,12 @@ pub struct RepoEntry {
     /// collapse into one, a `Clone` superseding a `Pull`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_job: Option<JobKind>,
+    /// Set by a clean sync (issue #44): the next job rebuilds the index from
+    /// every file of the existing checkout. Each clean sync bumps it, and only
+    /// a job that succeeds clears it, and only the generation it claimed, so
+    /// a clean sync requested meanwhile, or one whose job failed, runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_generation: Option<u64>,
 }
 
 /// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
@@ -115,6 +121,10 @@ pub struct RepoView {
     /// A sync was requested while the repository was queued or a job was
     /// running; it runs once the current job ends.
     pub resync_pending: bool,
+    /// A clean sync was requested and has not completed yet: the next job
+    /// rebuilds the index from every file. It stays `true` after a failed
+    /// clean pass, which the next job retries.
+    pub clean_pending: bool,
 }
 
 impl RepoEntry {
@@ -146,6 +156,7 @@ impl From<&RepoEntry> for RepoView {
             status: entry.status.clone(),
             last_error: entry.last_error.clone(),
             resync_pending: entry.pending_job.is_some(),
+            clean_pending: entry.clean_generation.is_some(),
         }
     }
 }
@@ -446,6 +457,9 @@ pub struct AppState {
     pub rayon_threads: Option<usize>,
     pub batch_size: usize,
     pub ingest_concurrency: usize,
+    /// Whether `POST /api/repos/{id}/sync?clean=true` is accepted
+    /// (`KNOT_SERVER_ALLOW_CLEAN_SYNC`).
+    pub allow_clean_sync: bool,
     pub start_time: std::time::Instant,
     pub progress_trackers: Arc<Mutex<HashMap<String, Arc<ProgressTracker>>>>,
 }
@@ -608,6 +622,7 @@ mod tests {
             status: RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -778,6 +793,7 @@ mod tests {
             status: RepoStatus::Error,
             last_error: Some("boom".into()),
             pending_job: Some(JobKind::Pull),
+            clean_generation: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

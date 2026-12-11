@@ -32,6 +32,16 @@ pub struct SearchParams {
     pub kinds: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct SyncParams {
+    /// Rebuild the index from every file of the existing checkout, instead of
+    /// re-indexing only the files that changed. Needs
+    /// `KNOT_SERVER_ALLOW_CLEAN_SYNC=true` on the server.
+    #[serde(default)]
+    #[param(default = false)]
+    pub clean: bool,
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct CallersParams {
     /// Name of the entity to find callers for

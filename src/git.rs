@@ -237,6 +237,7 @@ mod tests {
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         }
     }
 

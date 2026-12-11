@@ -449,6 +449,7 @@ mod tests {
                 status: status.clone(),
                 last_error: None,
                 pending_job: None,
+                clean_generation: None,
             };
             registry.add_or_replace(repo).unwrap();
         }
@@ -479,6 +480,7 @@ mod tests {
             rayon_threads: None,
             batch_size: 64,
             ingest_concurrency: 4,
+            allow_clean_sync: false,
             start_time: Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
         };

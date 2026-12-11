@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Clean sync: `POST /api/repos/{id}/sync?clean=true`** ([#44](https://github.com/raultov/knot-server/issues/44)). It rebuilds a repository's index from scratch on its existing checkout. The job fetches the checkout (or mirrors a local source) as a sync does, and only once that has succeeded deletes the repository's entities from Neo4j and Qdrant and indexes every file. Re-registering, the earlier way to rebuild, clones again and needs the original `webhook_secret`, which the API never returns. A clean sync keeps the registration, the secret included.
+  - It needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true` (default `false`), since the route is unauthenticated: `403` otherwise.
+  - A remote repository without a checkout answers `409`: re-register it instead. A clean pass never clones; if the checkout disappears after the request, the job falls back to a fresh clone as a sync's does, which rebuilds everything too.
+  - `GET /api/repos` reports `clean_pending` until a clean pass succeeds. A clean pass that fails, or is interrupted by a restart, runs again with the next job. One whose fetch fails, as for a deleted branch, keeps the index and the checkout as a failed sync does. One whose delete of the index fails stops there.
+  - Webhooks and the scheduler never request one.
+
+  In a cluster, enable the flag only once every node runs this version: an older node drops a pending clean sync when it rewrites the registry, and the job then runs as a plain sync.
+
+### Fixed
+- **A sync that meets a held repository lock is no longer left `queued` for ever** ([#43](https://github.com/raultov/knot-server/issues/43)). When the worker claimed a job while another node or process held the repository's lock, as another node does just after finishing its own job, it moved the repository back to `queued` and dropped the job. Nothing enqueued it again, and every later sync or push answered "already queued", until a restart. The job is now enqueued again once the lock is released. A node that starts while a queued repository's lock is held does the same, where it used to leave it queued.
+
+### Changed
+- The README's upgrade notes for knot 1.22.0 and v0.16.0 advise a clean sync instead of re-registering.
+
 ## [0.16.0] - 2026-12-10
 
 ### Security

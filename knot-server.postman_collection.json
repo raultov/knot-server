@@ -950,6 +950,35 @@
       "response": []
     },
     {
+      "name": "Trigger clean sync",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "description": "Rebuild the repository's index from every file of its existing checkout (issue #44). Needs KNOT_SERVER_ALLOW_CLEAN_SYNC=true on the server: 403 otherwise, 409 without a checkout.",
+        "url": {
+          "raw": "http://localhost:3000/api/repos/knot/sync?clean=true",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "3000",
+          "path": [
+            "api",
+            "repos",
+            "knot",
+            "sync"
+          ],
+          "query": [
+            {
+              "key": "clean",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "response": []
+    },
+    {
       "name": "Indexing Progress",
       "request": {
         "method": "GET",

@@ -64,6 +64,25 @@ pub(crate) fn decide_job_plan(job: &IndexJob, git_dir_exists: bool, is_local: bo
     }
 }
 
+/// The plan of a clean pass (issue #44), or `None` when it cannot run. A
+/// clean pass fetches the existing checkout, or mirrors a local source,
+/// without a wipe: the index is deleted only once that has succeeded. A
+/// remote repository without a checkout is not cloned again, since a clone
+/// that failed after its wipe would leave neither checkout nor index.
+pub(crate) fn decide_clean_plan(git_dir_exists: bool, is_local: bool) -> Option<JobPlan> {
+    let action = if is_local {
+        GitAction::LocalSync
+    } else if git_dir_exists {
+        GitAction::Pull
+    } else {
+        return None;
+    };
+    Some(JobPlan {
+        wipe_before: false,
+        action,
+    })
+}
+
 /// Whether a failed job should trigger a destructive wipe of the repo's
 /// databases and local directory.
 ///
@@ -79,6 +98,29 @@ pub(crate) fn should_wipe_on_failure(entry: &RepoEntry) -> bool {
 mod tests {
     use super::*;
     use crate::models::{AuthType, RepoStatus};
+
+    /// Issue #44: a clean pass never wipes before its fetch, and never falls
+    /// back to a fresh clone.
+    #[test]
+    fn test_decide_clean_plan_keeps_the_checkout() {
+        assert_eq!(
+            decide_clean_plan(true, false),
+            Some(JobPlan {
+                wipe_before: false,
+                action: GitAction::Pull
+            })
+        );
+        assert_eq!(decide_clean_plan(false, false), None);
+        for exists in [true, false] {
+            assert_eq!(
+                decide_clean_plan(exists, true),
+                Some(JobPlan {
+                    wipe_before: false,
+                    action: GitAction::LocalSync
+                })
+            );
+        }
+    }
 
     #[test]
     fn test_decide_plan_clone_job_always_fresh_clone_even_if_git_exists() {
@@ -188,6 +230,7 @@ mod tests {
             status: RepoStatus::Error,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         assert!(should_wipe_on_failure(&entry));
     }
@@ -205,6 +248,7 @@ mod tests {
             status: RepoStatus::Error,
             last_error: None,
             pending_job: None,
+            clean_generation: None,
         };
         assert!(!should_wipe_on_failure(&entry));
     }

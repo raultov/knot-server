@@ -29,6 +29,7 @@ Each repository carries:
 | `last_indexed` | Time of the last successful index (kept across re-registrations) |
 | `last_error` | Why the last job failed, until a later job succeeds |
 | `resync_pending` | A sync was requested while a job was running; it runs when the job ends |
+| `clean_pending` | A clean sync has not completed yet; the next job rebuilds the index from every file |
 | `has_webhook_secret` | Whether a webhook secret is set (the secret itself is never returned) |
 
 Only `indexed` repositories return complete results from the MCP tools.
@@ -89,6 +90,23 @@ Always `202`; read the message:
 A sync on a repository whose checkout is missing falls back to a fresh clone.
 To detect completion, compare `last_indexed` before and after: right after the
 `202` the status may still read `indexed` from the previous run.
+
+## Clean sync (rebuild the index from scratch)
+
+```bash
+curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/sync?clean=true" | jq
+```
+
+Fetches the existing checkout, then deletes the repository's index and re-indexes
+every file, keeping the registration and webhook secret. Use it after a knot upgrade
+whose fixes only reach re-indexed files, or to drop stale entities a sync leaves.
+Search and callers are partial for the repository until it completes: confirm with
+the user first.
+
+- `403`: the server does not allow it; it needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.
+- `409`: no checkout to rebuild from (or not in the workspace): re-register instead.
+- `clean_pending` stays `true` until a clean pass succeeds. A failed one is retried by
+  the next job; fix the cause in `last_error` and sync again.
 
 ## Delete
 

@@ -139,6 +139,18 @@ pub struct ServerConfig {
     )]
     pub mcp_enabled: bool,
 
+    #[arg(
+        long,
+        env = "KNOT_SERVER_ALLOW_CLEAN_SYNC",
+        default_value_t = false,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = false,
+        help = "Accept POST /api/repos/{id}/sync?clean=true, which rebuilds a repository's index from scratch"
+    )]
+    pub allow_clean_sync: bool,
+
     #[arg(long, env = "KNOT_SERVER_TRACING_ENABLED", default_value_t = false)]
     pub tracing_enabled: bool,
 
@@ -401,6 +413,14 @@ mod tests {
     #[test]
     fn test_mcp_enabled_default_true() {
         assert!(parse_args(&[]).mcp_enabled);
+    }
+
+    /// Issue #44: clean syncs are refused unless the operator allows them.
+    #[test]
+    fn test_allow_clean_sync_default_false() {
+        assert!(!parse_args(&[]).allow_clean_sync);
+        assert!(parse_args(&["--allow-clean-sync", "true"]).allow_clean_sync);
+        assert!(parse_args(&["--allow-clean-sync"]).allow_clean_sync);
     }
 
     #[test]
