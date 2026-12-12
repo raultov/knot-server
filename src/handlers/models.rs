@@ -125,10 +125,12 @@ pub struct GraphParams {
     pub entity: Option<String>,
     /// Entity UUID to center the graph on (optional; alternative to entity name)
     pub entity_id: Option<String>,
-    /// Graph traversal depth (1-5)
+    /// Graph traversal depth (1-5, default 2)
     #[param(example = 2)]
     pub depth: Option<u32>,
-    /// Comma-separated relationship types to include
+    /// Comma-separated relationship types to include. Default:
+    /// CALLS,EXTENDS,IMPLEMENTS without an entity (overview),
+    /// CALLS,REFERENCES,CONTAINS with one.
     #[param(example = "CALLS,EXTENDS,IMPLEMENTS")]
     pub relationships: Option<String>,
     /// Graph traversal direction: incoming, outgoing, or both
@@ -146,10 +148,11 @@ pub struct GraphExpandParams {
     pub entity: Option<String>,
     /// Entity UUID to expand from (alternative to entity name)
     pub entity_id: Option<String>,
-    /// Graph traversal depth (1-5)
+    /// Graph traversal depth (1-5, default 2)
     #[param(example = 2)]
     pub depth: Option<u32>,
-    /// Comma-separated relationship types to include
+    /// Comma-separated relationship types to include (default
+    /// CALLS,REFERENCES,CONTAINS)
     #[param(example = "CALLS,REFERENCES,CONTAINS")]
     pub relationships: Option<String>,
     /// Graph traversal direction: incoming, outgoing, or both

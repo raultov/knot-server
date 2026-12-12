@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A message that is not a request, notification or response (no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`, not an object) gets `400` with `-32600`. It carries the message's `id` when that is valid.
   - A request with a null `id` used to get `202` and no answer, as if it were a notification. It now gets `-32600`.
   - A supported method whose params do not fit it, such as `tools/call` without `params`, gets `-32602` with the request's `id`, where it got "Method not found" (`-32601`).
+- **The README states the graph defaults the server applies** ([#49](https://github.com/raultov/knot-server/issues/49)). `GET /api/repos/{id}/graph/expand` has no fixed `depth=1`: it takes `depth`, default 2, like `/graph`. Without `relationships`, an entity's subgraph follows `CALLS,REFERENCES,CONTAINS`; only the overview follows `CALLS,EXTENDS,IMPLEMENTS`. `/docs` states these defaults too.
 
 ### Changed
 - **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.

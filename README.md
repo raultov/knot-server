@@ -329,7 +329,7 @@ Caveats:
   |-----------|------|---------|-------------|
   | `entity` | String | *optional* | Name or FQN of the root entity. If omitted, returns a repository overview (including nested declarations like inner classes, C# nested records/enums). |
   | `depth` | u32 | `2` | Traversal depth (1–5) |
-  | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` | Edge types to follow. |
+  | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` without `entity` (overview); `CALLS,REFERENCES,CONTAINS` with one | Edge types to follow. |
   | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
   | `kinds` | CSV | `classes,interfaces` | Entity categories to include: `classes`, `interfaces`, `functions`, `endpoints` (HTTP endpoints, `http_endpoint`, and HTTP client calls, `http_client_call`), `other` (turns the kind filter off). Use `relationships=ROUTES_TO&kinds=endpoints,functions` for the endpoint → handler map, and `relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions` to follow HTTP client calls to the handlers they reach. |
 
@@ -375,7 +375,7 @@ Caveats:
   }
   ```
 
-- **`GET /api/repos/:id/graph/expand?entity=...&exclude=...`**: Same as `/graph` but with `depth=1` fixed, plus an `exclude` parameter (CSV of UUIDs) to skip nodes the frontend already has. Used by the graph viewer when clicking on unexpanded nodes.
+- **`GET /api/repos/:id/graph/expand?entity=...&exclude=...`**: The subgraph of `/graph` around an entity (`entity` or `entity_id` is required), with the same parameters and defaults (`depth` `2`, `relationships` `CALLS,REFERENCES,CONTAINS`), plus an `exclude` parameter (CSV of UUIDs) to skip nodes the frontend already has. Used by the graph viewer when clicking on unexpanded nodes; the viewer passes its own `depth` and `relationships`.
 
 ### 📖 Interactive API Documentation (Swagger UI)
 

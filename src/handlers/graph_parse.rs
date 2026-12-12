@@ -119,6 +119,28 @@ mod tests {
         assert!(!DEFAULT_RELATIONSHIPS_SUBGRAPH.contains("OVERRIDES"));
     }
 
+    /// Issue #49: the README states the defaults the handlers apply.
+    #[test]
+    fn readme_states_the_default_relationships() {
+        const README: &str = include_str!("../../README.md");
+        let row = README
+            .lines()
+            .find(|l| l.trim_start().starts_with("| `relationships` | CSV |"))
+            .expect("the /graph parameter table has a relationships row");
+        assert!(row.contains(&format!(
+            "`{DEFAULT_RELATIONSHIPS_OVERVIEW}` without `entity`"
+        )));
+        assert!(row.contains(&format!("`{DEFAULT_RELATIONSHIPS_SUBGRAPH}` with one")));
+        let expand = README
+            .lines()
+            .find(|l| l.contains("**`GET /api/repos/:id/graph/expand"))
+            .expect("the README documents /graph/expand");
+        assert!(expand.contains(&format!(
+            "`relationships` `{DEFAULT_RELATIONSHIPS_SUBGRAPH}`"
+        )));
+        assert!(!expand.contains("depth=1"), "expand has no fixed depth");
+    }
+
     #[test]
     fn parse_relationships_accepts_varnish_types() {
         for rel in [
