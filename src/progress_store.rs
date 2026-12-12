@@ -35,9 +35,10 @@ pub struct PersistedProgress {
     pub parsed_files: u64,
     pub percent_complete: f32,
     /// The fields defaulted below are missing from the snapshots of a node
-    /// running knot-server 0.16.1 or earlier (knot before 1.24.2).
+    /// running knot-server 0.16.1 or earlier (knot before 1.24.2): the
+    /// stage's percentage is then unknown, and the counters read 0.
     #[serde(default)]
-    pub stage_percent: f32,
+    pub stage_percent: Option<f32>,
     pub entities_ingested: u64,
     #[serde(default)]
     pub total_entities: u64,
@@ -68,7 +69,7 @@ impl PersistedProgress {
             total_files: snap.total_files,
             parsed_files: snap.parsed_files,
             percent_complete: snap.percent_complete,
-            stage_percent: snap.stage_percent,
+            stage_percent: Some(snap.stage_percent),
             entities_ingested: snap.entities_ingested,
             total_entities: snap.total_entities,
             batches_ingested: snap.batches_ingested,
@@ -161,7 +162,7 @@ mod tests {
             total_files: 100,
             parsed_files: 57,
             percent_complete: 57.0,
-            stage_percent: 57.0,
+            stage_percent: Some(57.0),
             entities_ingested: 900,
             total_entities: 1200,
             batches_ingested: 3,
@@ -194,7 +195,7 @@ mod tests {
 
         let read_back = read_snapshot(dir.path(), "alpha").expect("legacy snapshot must read");
         assert_eq!(read_back.entities_ingested, 40);
-        assert_eq!(read_back.stage_percent, 0.0);
+        assert_eq!(read_back.stage_percent, None);
         assert_eq!(read_back.total_entities, 0);
         assert_eq!(read_back.total_relationships, 0);
     }
@@ -217,7 +218,7 @@ mod tests {
         };
         let p = PersistedProgress::from_tracker("alpha", RepoStatus::Indexing, &snap);
         assert_eq!(p.stage, "resolving_references");
-        assert_eq!(p.stage_percent, 68.1);
+        assert_eq!(p.stage_percent, Some(68.1));
         assert_eq!(p.total_entities, 1573);
         assert_eq!(p.relationships_created, 1540);
         assert_eq!(p.total_relationships, 2261);

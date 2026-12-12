@@ -27,6 +27,7 @@ use rust_mcp_sdk::schema::{
 use serde_json::json;
 use std::sync::Arc;
 
+use crate::config::normalize_origin;
 use crate::handlers::models::ErrorResponse;
 use crate::models::AppState;
 
@@ -100,7 +101,8 @@ fn refuse_origin(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     if origin_allowed(origin, &state.mcp_allowed_origins) {
         return None;
     }
-    tracing::warn!("MCP request refused: Origin '{origin}' is not allowed");
+    // DEBUG: any web page can make a browser send these.
+    tracing::debug!("MCP request refused: Origin '{origin}' is not allowed");
     Some(error_json_response(
         StatusCode::FORBIDDEN,
         &format!(
@@ -121,9 +123,11 @@ pub(crate) fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
             .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
 }
 
-/// `origin` as it is compared: trimmed, lower case, without a trailing `/`.
-pub(crate) fn normalize_origin(origin: &str) -> String {
-    origin.trim().trim_end_matches('/').to_ascii_lowercase()
+/// Whether `origin`, normalised, is one a browser can send: `http` or
+/// `https`, a host and maybe a port, nothing else. Any other entry of
+/// `KNOT_SERVER_MCP_ALLOWED_ORIGINS` never matches.
+pub(crate) fn is_valid_origin(origin: &str) -> bool {
+    origin_host(origin).is_some()
 }
 
 /// The host of a normalised `http` or `https` origin (`[::1]` keeps its
@@ -328,8 +332,11 @@ pub async fn mcp_post_handler(
         return invalid;
     }
 
-    let has_method = value.get("method").is_some();
-    if value.get("method").and_then(serde_json::Value::as_str) != Some("initialize")
+    let method = value
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    if method.as_deref() != Some("initialize")
         && let Some(refused) = refuse_protocol_version(&headers)
     {
         return refused;
@@ -341,13 +348,23 @@ pub async fn mcp_post_handler(
         // A valid envelope that does not deserialize: the params of a
         // request or notification do not fit its method, or a response's
         // result is not an object.
-        Err(e) => {
-            let (status, error) = match (&id, has_method) {
-                (Some(_), true) => (StatusCode::OK, RpcError::invalid_params()),
-                (None, true) => (StatusCode::BAD_REQUEST, RpcError::invalid_params()),
-                (_, false) => (StatusCode::BAD_REQUEST, RpcError::invalid_request()),
+        Err(_) => {
+            let (status, error) = match (&id, method.as_deref()) {
+                (Some(_), Some(m)) if SUPPORTED_METHODS.contains(&m) => (
+                    StatusCode::OK,
+                    RpcError::invalid_params().with_message(format!("Invalid params for {m}")),
+                ),
+                (Some(_), Some(_)) => (StatusCode::OK, RpcError::method_not_found()),
+                (None, Some(m)) => (
+                    StatusCode::BAD_REQUEST,
+                    RpcError::invalid_params().with_message(format!("Invalid params for {m}")),
+                ),
+                (_, None) => (
+                    StatusCode::BAD_REQUEST,
+                    RpcError::invalid_request().with_message("Invalid response"),
+                ),
             };
-            return rpc_error(status, error.with_message(e.to_string()), id);
+            return rpc_error(status, error, id);
         }
     };
 
@@ -1241,9 +1258,35 @@ mod tests {
             assert_eq!(body["error"]["code"], -32602, "{message}: {body}");
             assert_eq!(body["id"], 2, "{message}: {body}");
         }
+        // An unknown method stays unknown, whatever its params.
+        let unknown = json!({"jsonrpc": "2.0", "id": 3, "method": "foo/bar", "params": "x"});
+        let (status, body) = post_json(mcp_app().await, &unknown).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["error"]["code"], -32601, "{body}");
+        assert_eq!(body["id"], 3);
     }
 
     // ── Cycle 11: unit tests for the pure helpers ────────────────────
+
+    #[test]
+    fn is_valid_origin_accepts_only_what_a_browser_sends() {
+        for origin in [
+            "https://tools.example.com",
+            "http://10.0.0.5:8080",
+            "http://[::1]:3000",
+        ] {
+            assert!(is_valid_origin(origin), "{origin}");
+        }
+        for origin in [
+            "tools.example.com",
+            "https://tools.example.com/app",
+            "ftp://tools.example.com",
+            "https://tools.example.com:",
+            "https://",
+        ] {
+            assert!(!is_valid_origin(origin), "{origin}");
+        }
+    }
 
     #[test]
     fn negotiate_protocol_version_echoes_supported() {

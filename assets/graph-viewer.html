@@ -595,9 +595,9 @@
     // — same as the legacy behavior — so existing UX stays intact.
     //
     // An indexing repo shows its stage and the stage's own percentage
-    // (`my-repo (entities 97%)`), rounded down so 100% means done. A server
-    // without `stage_percent` (0.16.1 or earlier, e.g. behind the same load
-    // balancer) gets the whole run's percentage instead.
+    // (`my-repo (entities 97%)`), rounded down so 100% means done. Without a
+    // `stage_percent` (null for a job run by a node on 0.16.1 or earlier, or
+    // absent when such a node answers) it shows the whole run's instead.
     var STAGE_LABELS = {
       parsing: 'parsing',
       ingesting: 'entities',
@@ -608,7 +608,8 @@
     function formatRepoLabel(repoId, progressEntry) {
       if (progressEntry && progressEntry.status === 'indexing') {
         var stage = progressEntry.stage;
-        if (STAGE_LABELS[stage] && typeof progressEntry.stage_percent === 'number') {
+        if (Object.prototype.hasOwnProperty.call(STAGE_LABELS, stage) &&
+            typeof progressEntry.stage_percent === 'number') {
           return repoId + ' (' + STAGE_LABELS[stage] + ' ' +
             Math.floor(progressEntry.stage_percent) + '%)';
         }
@@ -1765,13 +1766,24 @@
       function setOpen(open) {
         panel.classList.toggle('hidden', !open);
         toggle.classList.toggle('active', open);
-        localStorage.setItem(PANEL_OPEN_KEY, open ? '1' : '0');
         if (open) {
           panel.style.bottom = document.getElementById('status-bar').offsetHeight + 'px';
           connect();
         } else {
           disconnect();
           setConn('');
+        }
+        // Storage may be unavailable (private modes, quota): the panel still works.
+        try {
+          localStorage.setItem(PANEL_OPEN_KEY, open ? '1' : '0');
+        } catch (_) {}
+      }
+
+      function wasOpen() {
+        try {
+          return localStorage.getItem(PANEL_OPEN_KEY) === '1';
+        } catch (_) {
+          return false;
         }
       }
 
@@ -1807,7 +1819,7 @@
         document.addEventListener('pointerup', onUp);
       });
 
-      if (localStorage.getItem(PANEL_OPEN_KEY) === '1') setOpen(true);
+      if (wasOpen()) setOpen(true);
     })();
   </script>
 </body>

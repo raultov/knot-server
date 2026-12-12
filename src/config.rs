@@ -250,7 +250,7 @@ impl ServerConfig {
     pub fn mcp_allowed_origins(&self) -> Vec<String> {
         self.mcp_allowed_origins
             .iter()
-            .map(|origin| crate::handlers::mcp::normalize_origin(origin))
+            .map(|origin| normalize_origin(origin))
             .filter(|origin| !origin.is_empty())
             .collect()
     }
@@ -265,6 +265,20 @@ fn collection_explicit(source: Option<ValueSource>) -> bool {
         source,
         Some(ValueSource::CommandLine | ValueSource::EnvVariable)
     )
+}
+
+/// `origin` as `/mcp` compares it (issue #48): trimmed, lower case, without a
+/// trailing `/` or its scheme's default port, as a browser sends it.
+pub fn normalize_origin(origin: &str) -> String {
+    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    for (scheme, default_port) in [("http://", ":80"), ("https://", ":443")] {
+        if origin.starts_with(scheme)
+            && let Some(without) = origin.strip_suffix(default_port)
+        {
+            return without.to_string();
+        }
+    }
+    origin
 }
 
 /// Embedding model knot's indexing pipeline and knot-server's query embedder
@@ -465,6 +479,25 @@ mod tests {
             parse_args(&["--mcp-allowed-origins", "*"]).mcp_allowed_origins(),
             ["*"]
         );
+    }
+
+    /// Issue #48: a browser omits the scheme's default port from `Origin`.
+    #[test]
+    fn test_normalize_origin_drops_default_ports() {
+        assert_eq!(
+            normalize_origin("https://x.example:443"),
+            "https://x.example"
+        );
+        assert_eq!(normalize_origin("HTTP://X.example:80/"), "http://x.example");
+        assert_eq!(
+            normalize_origin("http://x.example:8080"),
+            "http://x.example:8080"
+        );
+        assert_eq!(
+            normalize_origin("http://x.example:443"),
+            "http://x.example:443"
+        );
+        assert_eq!(normalize_origin("https://[::1]:443"), "https://[::1]");
     }
 
     #[test]

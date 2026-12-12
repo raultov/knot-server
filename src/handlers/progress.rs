@@ -24,9 +24,11 @@ pub struct ProgressResponse {
     pub percent_complete: f32,
     /// The current stage, from 0 to 100: files parsed while `parsing`,
     /// entities written while `ingesting`, relationships created while
-    /// `resolving_references`. 0 in the other stages.
+    /// `resolving_references`; 100 once `completed`; the stage it stopped in
+    /// once `failed`; 0 before parsing. Null when the job runs on a node
+    /// with knot-server 0.16.1 or earlier, which does not report it.
     #[schema(example = 97.6)]
-    pub stage_percent: f32,
+    pub stage_percent: Option<f32>,
     /// Entities written to Neo4j and Qdrant.
     pub entities_ingested: u64,
     /// Entities to write, 0 until parsing ends.
@@ -48,7 +50,7 @@ impl ProgressResponse {
             total_files: 0,
             parsed_files: 0,
             percent_complete: 0.0,
-            stage_percent: 0.0,
+            stage_percent: Some(0.0),
             entities_ingested: 0,
             total_entities: 0,
             batches_ingested: 0,
@@ -92,7 +94,7 @@ pub fn build_progress_response(
             total_files: snap.total_files,
             parsed_files: snap.parsed_files,
             percent_complete: snap.percent_complete,
-            stage_percent: snap.stage_percent,
+            stage_percent: Some(snap.stage_percent),
             entities_ingested: snap.entities_ingested,
             total_entities: snap.total_entities,
             batches_ingested: snap.batches_ingested,
@@ -221,7 +223,7 @@ mod tests {
         assert_eq!(resp.percent_complete, 0.0);
         assert_eq!(resp.entities_ingested, 0);
         assert_eq!(resp.batches_ingested, 0);
-        assert_eq!(resp.stage_percent, 0.0);
+        assert_eq!(resp.stage_percent, Some(0.0));
         assert_eq!(resp.total_entities, 0);
         assert_eq!(resp.relationships_created, 0);
         assert_eq!(resp.total_relationships, 0);
@@ -251,7 +253,7 @@ mod tests {
 
         assert_eq!(resp.stage, "resolving_references");
         assert_eq!(resp.percent_complete, 95.0);
-        assert_eq!(resp.stage_percent, 68.1);
+        assert_eq!(resp.stage_percent, Some(68.1));
         assert_eq!(resp.total_entities, 1573);
         assert_eq!(resp.relationships_created, 1540);
         assert_eq!(resp.total_relationships, 2261);
@@ -445,7 +447,7 @@ mod tests {
                 total_files: 168,
                 parsed_files: 168,
                 percent_complete: 95.0,
-                stage_percent: 50.0,
+                stage_percent: Some(50.0),
                 entities_ingested: 1573,
                 total_entities: 1573,
                 batches_ingested: 25,
@@ -475,6 +477,58 @@ mod tests {
             assert_eq!(json["total_entities"], 1573);
             assert_eq!(json["relationships_created"], 1000);
             assert_eq!(json["total_relationships"], 2000);
+        }
+
+        /// Issue #45: a job running on a node with 0.16.1 or earlier reports
+        /// no stage percentage, so clients fall back to `percent_complete`
+        /// rather than read a false 0%.
+        #[tokio::test]
+        async fn test_progress_of_an_older_peer_has_no_stage_percent() {
+            let dir = TempDir::new().unwrap();
+            let state = create_progress_test_state(&dir).await;
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .add_or_replace(crate::handlers::tests_common::make_test_repo(
+                    "old-peer",
+                    &dir.path().join("old-peer"),
+                    RepoStatus::Indexing,
+                ))
+                .unwrap();
+            let legacy = serde_json::json!({
+                "repo_id": "old-peer",
+                "status": "indexing",
+                "stage": "ingesting",
+                "total_files": 10,
+                "parsed_files": 10,
+                "percent_complete": 50.0,
+                "entities_ingested": 40,
+                "batches_ingested": 1,
+                "error": null,
+                "updated_at": crate::time_utils::chrono_now(),
+            });
+            let path = crate::progress_store::snapshot_path(dir.path(), "old-peer");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, legacy.to_string()).unwrap();
+
+            let response = build_progress_test_app(state)
+                .oneshot(
+                    Request::get("/api/repos/old-peer/progress")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+
+            assert_eq!(json["percent_complete"], 50.0);
+            assert_eq!(json.get("stage_percent"), Some(&serde_json::Value::Null));
+            assert_eq!(json["entities_ingested"], 40);
+            assert_eq!(json["total_entities"], 0);
         }
     }
 }

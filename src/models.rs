@@ -133,8 +133,9 @@ pub struct RepoView {
     pub clean_pending: bool,
     /// The knot version that last rebuilt the repository's index from
     /// scratch: a clean sync, or a clone after registration. `null` when
-    /// unknown: no rebuild has completed since this field was introduced,
-    /// one is running, or the last one failed. Provenance only: a later
+    /// unknown: no rebuild has completed since this field was introduced, or
+    /// one has begun deleting the index and has not completed (it is running,
+    /// failed or was interrupted). Provenance only: a later
     /// incremental sync, or a node running another version, may have
     /// indexed files since.
     #[schema(example = "1.24.2")]

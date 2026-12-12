@@ -174,7 +174,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
-  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.24.2"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, one is running, or the last one failed. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.24.2"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its local workspace. (No request body required).
 
 ### 🔄 Indexing & Webhooks
@@ -184,7 +184,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   | Field | Meaning |
   |-------|---------|
   | `stage` | `idle`, `discovering`, `classifying`, `cleaning_stale_data`, `parsing`, `ingesting`, `resolving_references`, `completed` or `failed` |
-  | `stage_percent` | The current stage, 0–100: files parsed while `parsing`, entities written while `ingesting`, relationships created while `resolving_references`; `0` in the other stages |
+  | `stage_percent` | The current stage, 0–100: files parsed while `parsing`, entities written while `ingesting`, relationships created while `resolving_references`; `100` once `completed`; the stage it stopped in once `failed`; `0` before parsing. `null` when the job runs on a node with knot-server 0.16.1 or earlier |
   | `percent_complete` | The whole run, 0–100, never decreasing: parsing fills 0–10%, ingestion 10–90%, relationship creation holds 95% |
   | `parsed_files` / `total_files` | Files parsed, of the files to parse |
   | `entities_ingested` / `total_entities` | Entities written to Neo4j and Qdrant, of the entities parsed (`0` until parsing ends) |
@@ -201,7 +201,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   ```
 
   The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
-- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `0` for `stage_percent`, `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
+- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🧹 Clean sync
@@ -648,7 +648,8 @@ worth knowing when mixing transports.
   `/mcp` answers `403` to a request whose `Origin` header is not a loopback
   origin or listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. The clients above send
   no `Origin` and are unaffected; a browser-based client on another host needs
-  its origin listed. The REST API has no such check.
+  its origin listed. The REST API has no such check and serves the same index,
+  so this narrows the exposure without replacing network-level protection.
 
 ---
 
@@ -1159,7 +1160,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
-| `KNOT_SERVER_MCP_ALLOWED_ORIGINS` | *(none)* | Origins, comma-separated, whose browser pages may call `/mcp` besides the loopback ones (`http(s)://localhost`, `127.0.0.1`, `[::1]`, any port), e.g. `https://tools.example.com`; `*` allows any. A request with another `Origin` gets `403`; one without `Origin` (every non-browser client) is served. |
+| `KNOT_SERVER_MCP_ALLOWED_ORIGINS` | *(none)* | Origins, comma-separated, whose browser pages may call `/mcp` besides the loopback ones (`http(s)://localhost`, `127.0.0.1`, `[::1]`, any port), e.g. `https://tools.example.com`; `*` allows any. Write each as the browser sends it, `scheme://host[:port]` without a path; the startup log warns about an entry that can never match. A request with another `Origin` gets `403`; one without `Origin` (every non-browser client) is served. |
 | `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true`, which deletes a repository's index and rebuilds it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
 | `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be at least `1`. |
 
@@ -1429,6 +1430,8 @@ scrape_configs:
 
 `knot_indexing_percent_complete` covers the whole run; `knot_indexing_stage_percent` covers
 the stage in its `stage` label (`parsing`, `ingesting`, `resolving_references`, …), from 0 to 100.
+Both keep one series per stage, and the series of a stage already passed keeps its last value:
+select the current stage (the series updated last) rather than summing or averaging them.
 
 #### Registry & Queue
 

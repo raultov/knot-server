@@ -304,14 +304,16 @@ async fn verify_source_before_wipe(
 /// requires it. Runs under the file lock so no re-registration race can occur.
 /// Returns whether it wiped both, so that the job rebuilds the index from
 /// scratch (issue #51); `false` when the plan keeps them or a step failed.
+/// Fails, before deleting anything, when the registry cannot forget the
+/// version of the last rebuild.
 async fn wipe_before_action(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     job_plan: &plan::JobPlan,
     job: &IndexJob,
-) -> bool {
+) -> anyhow::Result<bool> {
     if !job_plan.wipe_before {
-        return false;
+        return Ok(false);
     }
     tracing::info!(
         "Worker: wiping databases + local dir for '{}' before {:?} (job {:?})",
@@ -319,7 +321,7 @@ async fn wipe_before_action(
         job_plan.action,
         job
     );
-    forget_full_rebuild(state, repo);
+    forget_full_rebuild(state, repo)?;
     let wiped = crate::cleanup::cleanup_repo_artifacts(
         state,
         &repo.id,
@@ -342,20 +344,23 @@ async fn wipe_before_action(
             repo.id
         );
     }
-    wiped
+    Ok(wiped)
 }
 
 /// Forget which knot version last rebuilt `repo`'s index, as a job starts
-/// deleting it (issue #51).
-fn forget_full_rebuild(state: &Arc<crate::models::AppState>, repo: &RepoEntry) {
-    if let Ok(mut registry) = state.registry.lock()
-        && let Err(e) = registry.forget_full_rebuild(&repo.id)
-    {
-        tracing::warn!(
-            "Failed to clear last_full_rebuild_knot_version for '{}': {e}",
-            repo.id
-        );
-    }
+/// deleting it (issue #51). A job that cannot must not delete the index:
+/// the version would outlive it if the job then failed.
+fn forget_full_rebuild(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    state
+        .registry
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {e}"))?
+        .forget_full_rebuild(&repo.id)
+        .context("clearing last_full_rebuild_knot_version before deleting the index")
 }
 
 fn action_label(action: &GitAction) -> &'static str {
@@ -549,6 +554,12 @@ async fn run_pipeline_with_progress(
     Ok(())
 }
 
+/// This build's knot version, unless `build.rs` could not read it and
+/// recorded `unknown`, which is no version to record.
+fn known_knot_version() -> Option<&'static str> {
+    Some(env!("KNOT_VERSION")).filter(|version| *version != "unknown")
+}
+
 /// Record the successful job, and enqueue the job requested while it ran.
 /// `rebuilt` says whether it rebuilt the index from scratch, which records
 /// this build's knot version (issue #51).
@@ -564,7 +575,7 @@ fn mark_indexed(
         .complete_job(
             &repo.id,
             repo.clean_generation,
-            rebuilt.then_some(env!("KNOT_VERSION")),
+            rebuilt.then(known_knot_version).flatten(),
         )?;
     crate::metrics::set_last_success(&repo.id);
     match pending {
@@ -618,7 +629,7 @@ async fn start_clean_pass(
     repo: &RepoEntry,
 ) -> anyhow::Result<knot::pipeline::state::IndexState> {
     use anyhow::Context as _;
-    forget_full_rebuild(state, repo);
+    forget_full_rebuild(state, repo)?;
     knot::pipeline::state::IndexState::discard(&repo.local_path)?;
     crate::cleanup::delete_repo_data(&repo.id, &state.graph_db, &state.vector_db)
         .await
@@ -670,7 +681,7 @@ async fn process_repository(
         job_plan
     );
     verify_source_before_wipe(repo, &job_plan).await?;
-    let wiped = wipe_before_action(state, repo, &job_plan, job).await;
+    let wiped = wipe_before_action(state, repo, &job_plan, job).await?;
 
     // 3. Execute the git phase (status was set to Cloning/Pulling by worker_loop)
     run_git_phase(repo, &job_plan.action).await?;
@@ -1448,7 +1459,7 @@ mod tests {
             total_files: 0,
             parsed_files: 0,
             percent_complete: 0.0,
-            stage_percent: 0.0,
+            stage_percent: Some(0.0),
             entities_ingested: 0,
             total_entities: 0,
             batches_ingested: 0,
@@ -2177,7 +2188,11 @@ mod tests {
         };
 
         let keep = decide_job_plan(&job, true, false);
-        assert!(!wipe_before_action(&state, &repo, &keep, &job).await);
+        assert!(
+            !wipe_before_action(&state, &repo, &keep, &job)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             registry_entry(&state, "rebuilt")
                 .last_full_rebuild_knot_version
@@ -2189,11 +2204,38 @@ mod tests {
         // The test state's databases are unreachable, so the wipe is
         // incomplete: the job must not count as a rebuild.
         let wipe = decide_job_plan(&job, false, false);
-        assert!(!wipe_before_action(&state, &repo, &wipe, &job).await);
+        assert!(
+            !wipe_before_action(&state, &repo, &wipe, &job)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             registry_entry(&state, "rebuilt").last_full_rebuild_knot_version,
             None
         );
+    }
+
+    /// Issue #51: a job whose registry cannot forget the last rebuild fails
+    /// before it deletes anything.
+    #[tokio::test]
+    async fn test_wipe_before_action_deletes_nothing_when_it_cannot_forget() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        // Not in the registry, so the registry write fails.
+        let repo = make_test_repo("unknown", &workspace.join("unknown"), RepoStatus::Cloning);
+        std::fs::create_dir_all(workspace.join("unknown")).unwrap();
+        let job = IndexJob::Clone {
+            repo_id: "unknown".into(),
+        };
+        let wipe = decide_job_plan(&job, true, false);
+
+        assert!(
+            wipe_before_action(&state, &repo, &wipe, &job)
+                .await
+                .is_err()
+        );
+        assert!(workspace.join("unknown").exists(), "nothing was deleted");
     }
 
     /// Issue #51: a local directory that is not the repository's own is not

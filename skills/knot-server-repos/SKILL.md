@@ -30,7 +30,7 @@ Each repository carries:
 | `last_error` | Why the last job failed, until a later job succeeds |
 | `resync_pending` | A sync was requested while a job was running; it runs when the job ends |
 | `clean_pending` | A clean sync has not completed yet; the next job rebuilds the index from every file |
-| `last_full_rebuild_knot_version` | knot version of the last rebuild from scratch (clean sync, or the clone of a registration); `null` when unknown, while one runs or after one failed |
+| `last_full_rebuild_knot_version` | knot version of the last rebuild from scratch (clean sync, or the clone of a registration); `null` when unknown, or once a rebuild has begun deleting the index and has not completed |
 | `has_webhook_secret` | Whether a webhook secret is set (the secret itself is never returned) |
 
 Only `indexed` repositories return complete results from the MCP tools.
