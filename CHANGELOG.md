@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-12
+
 ### Added
 - **Progress per stage** ([#45](https://github.com/raultov/knot-server/issues/45)). With knot 1.24.2, each stage of a run has its own percentage. Before, every entity written showed as 90.0%, and relationship creation reported nothing.
   - `GET /api/repos/{id}/progress` and `GET /api/progress` add `stage_percent`, `total_entities`, `relationships_created` and `total_relationships`. `stage_percent` counts files parsed while `parsing`, entities written while `ingesting`, and relationships created while `resolving_references`. `percent_complete` still covers the whole run and never decreases.
