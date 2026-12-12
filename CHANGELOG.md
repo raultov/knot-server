@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Progress per stage** ([#45](https://github.com/raultov/knot-server/issues/45)). With knot 1.24.2, each stage of a run has its own percentage. Before, every entity written showed as 90.0%, and relationship creation reported nothing.
+  - `GET /api/repos/{id}/progress` and `GET /api/progress` add `stage_percent`, `total_entities`, `relationships_created` and `total_relationships`. `stage_percent` counts files parsed while `parsing`, entities written while `ingesting`, and relationships created while `resolving_references`. `percent_complete` still covers the whole run and never decreases.
+  - New gauges: `knot_indexing_stage_percent` (`repo_id`, `stage`), `knot_indexing_total_entities`, `knot_indexing_relationships_created` and `knot_indexing_total_relationships`.
+  - The `/graph` repository dropdown shows the stage and its percentage, e.g. `my-repo (entities 97%)`, where it showed `my-repo (indexing 88%)`.
+  - In a cluster, a job run by a node on 0.16.1 or earlier reports `0` for the new fields. The dropdown falls back to the overall percentage when the answering node lacks them.
+- **`/graph` logs panel** ([#45](https://github.com/raultov/knot-server/issues/45)):
+  - Each line shows the date as well as the time, `MM/DD/YYYY HH:MM:SS.mmm`, in the browser's time zone. The terminal keeps ISO 8601 UTC.
+  - The panel opens or stays closed on reload as it was left, remembered in `localStorage`. A panel restored open connects to the log stream.
+  - `[Progress]` lines are bold with a blue border, and the panel's header repeats the latest one. They are matched by knot's tracing target, `knot::pipeline::progress`, not by their text.
+
 ### Changed
 - **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.
   - 1.24.1: a member of a nested class in Java, Kotlin or Python carries every class around it in its FQN, and its class contains it. `execute` in `Outer.Worker` was `qa.Outer.execute`, contained in `Outer`, so its `super.run()` resolved against `Outer`'s hierarchy. It is now `qa.Outer.Worker.execute`, and its `super.run()` calls `WorkerBase.run`. A nested Python class is `Outer.Worker`, where it was `Worker`.

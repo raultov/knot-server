@@ -483,6 +483,8 @@ mod tests {
             ("knot_server::scheduler", Service::Scheduler),
             ("knot::pipeline", Service::Pipeline),
             ("knot::pipeline::runner", Service::Pipeline),
+            // The [Progress] lines (knot 1.24.2, issue #45).
+            (knot::pipeline::progress::PROGRESS_TARGET, Service::Pipeline),
             ("knot::db::graph", Service::Db),
             ("knot::db::vector", Service::Db),
             ("knot_server", Service::Other),

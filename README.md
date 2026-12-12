@@ -177,8 +177,29 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 
 ### 🔄 Indexing & Webhooks
 - **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
-- **`GET /api/repos/:id/progress`**: Get live indexing progress (`percent_complete`, `stage`, parsed files, ingested entities). Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
-- **`GET /api/progress`**: Batch progress for every registered repository in a single call. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. Ideal for refreshing a UI dropdown with one HTTP request.
+- **`GET /api/repos/:id/progress`**: Get live indexing progress. Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
+
+  | Field | Meaning |
+  |-------|---------|
+  | `stage` | `idle`, `discovering`, `classifying`, `cleaning_stale_data`, `parsing`, `ingesting`, `resolving_references`, `completed` or `failed` |
+  | `stage_percent` | The current stage, 0–100: files parsed while `parsing`, entities written while `ingesting`, relationships created while `resolving_references`; `0` in the other stages |
+  | `percent_complete` | The whole run, 0–100, never decreasing: parsing fills 0–10%, ingestion 10–90%, relationship creation holds 95% |
+  | `parsed_files` / `total_files` | Files parsed, of the files to parse |
+  | `entities_ingested` / `total_entities` | Entities written to Neo4j and Qdrant, of the entities parsed (`0` until parsing ends) |
+  | `relationships_created` / `total_relationships` | Relationships created, of the relationships to create (`0` until they are counted) |
+  | `batches_ingested` | Batches of entities written |
+
+  The worker's log reports the same stages in `[Progress]` lines, under the tracing target `knot::pipeline::progress` (service `pipeline`):
+
+  ```
+  [Progress] [my-repo] parsing ██████████ 100.0% — files 168/168, 1573 entities extracted
+  [Progress] [my-repo] entities █████████░ 97.6% — 1536/1573 (batch #24)
+  [Progress] [my-repo] relationships ██████░░░░ 68.1% — 1540/2261 (REFERENCES)
+  [Progress] [my-repo] complete ██████████ 100.0% — files 168/168, entities 1573/1573, relationships 2261/2261
+  ```
+
+  The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
+- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `0` for `stage_percent`, `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🧹 Clean sync
@@ -291,10 +312,17 @@ Caveats:
     and badged by repository, and clicking a result from another repository switches the
     active repository before focusing the entity. The 3D graph itself remains single-repo.
   - **Server Logs Panel**: A **Logs** toggle in the footer opens a resizable panel with the
-    server's own log lines (closed by default). It shows the recent lines, then new ones live,
+    server's own log lines. It is closed on the first visit; afterwards it opens or stays
+    closed as it was left, remembered in the browser's `localStorage`. It shows the recent
+    lines, then new ones live,
     and follows the newest line unless you scroll up. A **Service** dropdown narrows it to one
-    component (`All` by default). Each line shows time, level, service, `repo_id` (when the
-    event has one) and message. The panel reconnects by itself after a server restart.
+    component (`All` by default). Each line shows the date and time (`MM/DD/YYYY HH:MM:SS.mmm`,
+    in the browser's time zone), level, service, `repo_id` (when the
+    event has one) and message. `[Progress]` lines stand out in bold with a blue border, and
+    the panel's header repeats the latest one. The panel reconnects by itself after a server restart.
+  - **Indexing progress in the repository dropdown**: a repository being indexed shows its
+    stage and that stage's percentage, e.g. `my-repo (entities 97%)` or
+    `my-repo (relationships 68%)`.
 - **`GET /api/repos/:id/graph?entity=...`**: Query the entity subgraph for a given repository root entity. Returns nodes and edges in JSON format for programmatic consumption.
 
   | Parameter | Type | Default | Description |
@@ -1379,10 +1407,17 @@ scrape_configs:
 | `knot_indexing_jobs_total` | counter | `repo_id`, `kind` (clone\|pull), `result` (ok\|err) |
 | `knot_indexing_duration_seconds` | histogram | `kind`, `result` |
 | `knot_indexing_percent_complete` | gauge | `repo_id`, `stage` |
+| `knot_indexing_stage_percent` | gauge | `repo_id`, `stage` |
 | `knot_indexing_parsed_files` | gauge | `repo_id` |
 | `knot_indexing_total_files` | gauge | `repo_id` |
 | `knot_indexing_entities_ingested` | gauge | `repo_id` |
+| `knot_indexing_total_entities` | gauge | `repo_id` |
+| `knot_indexing_relationships_created` | gauge | `repo_id` |
+| `knot_indexing_total_relationships` | gauge | `repo_id` |
 | `knot_indexing_last_success_timestamp_seconds` | gauge | `repo_id` |
+
+`knot_indexing_percent_complete` covers the whole run; `knot_indexing_stage_percent` covers
+the stage in its `stage` label (`parsing`, `ingesting`, `resolving_references`, …), from 0 to 100.
 
 #### Registry & Queue
 

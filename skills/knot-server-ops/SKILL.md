@@ -39,7 +39,7 @@ errors in the logs (step 3) and as failed jobs (step 2).
 
 ```bash
 curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/progress" \
-  | jq '.repos[] | {repo_id, status, stage, percent_complete, error}'
+  | jq '.repos[] | {repo_id, status, stage, stage_percent, percent_complete, error}'
 ```
 
 One entry per repository: live progress for running jobs, and the failure reason
@@ -106,8 +106,9 @@ The server heals itself; check before intervening:
 - Repositories not indexed for `KNOT_SERVER_MAX_INDEX_AGE_SECS` (default 24 h) are
   re-synced by the scheduler.
 
-If a repository stays in progress: compare `percent_complete` across a few
-minutes (step 2) and read `service=worker` and `service=pipeline` logs for it
+If a repository stays in progress: compare `stage_percent` and its counters
+(`entities_ingested`/`total_entities`, `relationships_created`/`total_relationships`)
+across a few minutes (step 2) and read `service=worker` and `service=pipeline` logs for it
 (step 3). A large first index can take a long time. A sync requested meanwhile is
 not lost: it runs when the job ends (`resync_pending: true` on the repository).
 

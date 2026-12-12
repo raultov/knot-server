@@ -260,6 +260,7 @@ for i in $(seq 1 60); do
     PROG_JSON=$(curl -sf "$BASE_URL/api/repos/$REPO_ID/progress" || echo "{}")
     PROG_STAGE=$(echo "$PROG_JSON" | jq -r '.stage // "missing"')
     PROG_PCT=$(echo "$PROG_JSON" | jq -r '.percent_complete // -1')
+    STAGE_PCT=$(echo "$PROG_JSON" | jq -r '.stage_percent // -1')
 
     if [ "$PROG_STAGE" != "missing" ]; then
         PROGRESS_ENDPOINT_OK=true
@@ -269,16 +270,25 @@ for i in $(seq 1 60); do
             exit 1
         fi
         LAST_PCT=$PROG_PCT
+        # The stage's own percentage (#45) stays within 0..100.
+        if awk "BEGIN {exit !($STAGE_PCT < 0 || $STAGE_PCT > 100)}"; then
+            echo -e "${RED}FAIL${NC} — stage_percent out of range: $PROG_JSON"
+            exit 1
+        fi
     fi
 
     if [ "$STATUS" = "indexed" ] && [ "$LAST_INDEXED" != "null" ] && [ -n "$LAST_INDEXED" ]; then
-        # Terminal state check on progress
-        if [ "$PROG_STAGE" = "completed" ] && awk "BEGIN {exit !($PROG_PCT >= 100)}"; then
-            echo -e "${GREEN}PASS${NC} — indexing complete (last_indexed: $LAST_INDEXED) & progress=100%"
+        # Terminal state check on progress: every stage counter is complete (#45).
+        COUNTERS_DONE=$(echo "$PROG_JSON" | jq '.stage_percent == 100
+            and .total_entities > 0 and .entities_ingested == .total_entities
+            and .total_relationships > 0 and .relationships_created == .total_relationships')
+        if [ "$PROG_STAGE" = "completed" ] && awk "BEGIN {exit !($PROG_PCT >= 100)}" &&
+            [ "$COUNTERS_DONE" = "true" ]; then
+            echo -e "${GREEN}PASS${NC} — indexing complete (last_indexed: $LAST_INDEXED) & progress=100%, every entity and relationship counted"
             INDEXED_OK=true
             break
         else
-            echo -e "${RED}FAIL${NC} — status is indexed but progress is not completed (stage: $PROG_STAGE, pct: $PROG_PCT)"
+            echo -e "${RED}FAIL${NC} — status is indexed but progress is not completed (stage: $PROG_STAGE, pct: $PROG_PCT): $PROG_JSON"
             exit 1
         fi
     elif [ "$STATUS" = "error" ]; then

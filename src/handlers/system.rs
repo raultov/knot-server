@@ -33,7 +33,12 @@ pub async fn graph_viewer_handler(State(state): State<Arc<AppState>>) -> Respons
 const GRAPH_VIEWER_HTML_TEMPLATE: &str = include_str!("../../assets/graph-viewer.html");
 
 static GRAPH_VIEWER_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    GRAPH_VIEWER_HTML_TEMPLATE.replace("{{KNOT_SERVER_VERSION}}", env!("CARGO_PKG_VERSION"))
+    GRAPH_VIEWER_HTML_TEMPLATE
+        .replace("{{KNOT_SERVER_VERSION}}", env!("CARGO_PKG_VERSION"))
+        .replace(
+            "{{KNOT_PROGRESS_TARGET}}",
+            knot::pipeline::progress::PROGRESS_TARGET,
+        )
 });
 
 pub async fn docs_handler() -> Response {

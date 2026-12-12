@@ -688,13 +688,16 @@ fn spawn_progress_persister(
             let stage = crate::progress_store::format_stage(snap.stage);
             crate::metrics::set_indexing_progress(&repo_id, &stage, &snap);
             let signature = format!(
-                "{:?}|{:.3}|{}|{}|{}|{}",
+                "{:?}|{:.3}|{}|{}|{}|{}|{}|{}|{}",
                 snap.stage,
                 snap.percent_complete,
                 snap.parsed_files,
                 snap.total_files,
                 snap.entities_ingested,
-                snap.batches_ingested
+                snap.total_entities,
+                snap.batches_ingested,
+                snap.relationships_created,
+                snap.total_relationships
             );
             if last_signature.as_deref() != Some(signature.as_str()) {
                 let persisted = crate::progress_store::PersistedProgress::from_tracker(
@@ -713,6 +716,11 @@ fn spawn_progress_persister(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // The gauges keep the run's last state, which a run shorter than one
+        // tick would otherwise never show.
+        let snap = tracker.snapshot();
+        let stage = crate::progress_store::format_stage(snap.stage);
+        crate::metrics::set_indexing_progress(&repo_id, &stage, &snap);
     }))
 }
 
@@ -1398,8 +1406,12 @@ mod tests {
             total_files: 0,
             parsed_files: 0,
             percent_complete: 0.0,
+            stage_percent: 0.0,
             entities_ingested: 0,
+            total_entities: 0,
             batches_ingested: 0,
+            relationships_created: 0,
+            total_relationships: 0,
             error: None,
             updated_at: crate::time_utils::chrono_now(),
         };

@@ -452,6 +452,14 @@ mod tests {
             body.contains(knot::pipeline::embed::DEFAULT_EMBED_MODEL),
             "embedding model absent from the graph footer"
         );
+        assert!(
+            !body.contains("{{KNOT_PROGRESS_TARGET}}"),
+            "progress target placeholder was not substituted"
+        );
+        assert!(
+            body.contains(&format!("'{}'", knot::pipeline::progress::PROGRESS_TARGET)),
+            "the logs panel must match knot's [Progress] target (issue #45)"
+        );
     }
 
     #[tokio::test]

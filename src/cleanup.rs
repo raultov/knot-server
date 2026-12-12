@@ -142,8 +142,12 @@ mod tests {
             total_files: 1,
             parsed_files: 0,
             percent_complete: 0.0,
+            stage_percent: 0.0,
             entities_ingested: 0,
+            total_entities: 0,
             batches_ingested: 0,
+            relationships_created: 0,
+            total_relationships: 0,
             error: None,
             updated_at: crate::time_utils::chrono_now(),
         };

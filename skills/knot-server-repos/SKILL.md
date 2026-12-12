@@ -72,7 +72,8 @@ curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/progress"
 ```
 
 `progress` shows the stage (`discovering`, `parsing`, `ingesting`, `resolving_references`, …),
-`percent_complete` and file/entity counters while the job runs.
+the stage's own `stage_percent`, the whole run's `percent_complete`, and the file, entity and
+relationship counters while the job runs.
 
 ## Sync (incremental re-index)
 
