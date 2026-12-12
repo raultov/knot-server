@@ -39,6 +39,21 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >
 > A repository registered with an empty `webhook_secret` no longer accepts webhooks
 > until it is registered again with a real secret.
+>
+> ⚠️ **Upgrading to knot 1.24.2 — rebuild Java, Kotlin, Groovy and Python repos.**
+> - Java, Kotlin and Python: a member of a nested class now carries every class
+>   around it in its FQN (`Outer.method` becomes `Outer.Inner.method`), and a nested
+>   Python class is `Outer.Inner` (was `Inner`). Query those members by their new name.
+> - Java and Groovy: an inherited call binds to the base class of the caller's own
+>   package, not to a same-named base class elsewhere.
+>
+> Upgrade every node of a cluster first, then rebuild each such repository with a
+> [clean sync](#-clean-sync) (`POST /api/repos/{id}/sync?clean=true`, which needs
+> `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`). Until then, a sync re-indexes only the files
+> that changed, so the index mixes old and new names. Search and callers return
+> partial results for a repository while its rebuild runs.
+> The `[Progress]` log lines change format, so update anything that parses them
+> (see [Indexing progress](#-indexing--webhooks)).
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 

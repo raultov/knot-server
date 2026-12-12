@@ -192,6 +192,7 @@ mod tests {
             entities_ingested: 900,
             batches_ingested: 14,
             error: None,
+            ..Default::default()
         };
 
         let resp = build_progress_response("my-repo", RepoStatus::Indexing, Some(snap));
@@ -219,6 +220,7 @@ mod tests {
             entities_ingested: 5000,
             batches_ingested: 50,
             error: None,
+            ..Default::default()
         };
 
         let resp = build_progress_response("my-repo", RepoStatus::Indexed, Some(snap));
@@ -240,6 +242,7 @@ mod tests {
             entities_ingested: 300,
             batches_ingested: 10,
             error: Some("connection refused".into()),
+            ..Default::default()
         };
 
         let resp = build_progress_response("my-repo", RepoStatus::Error, Some(snap));

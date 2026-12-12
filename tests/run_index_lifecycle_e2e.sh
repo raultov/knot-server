@@ -1270,6 +1270,43 @@ else
 fi
 stop_side_server
 
+# ── Test AB: members of a nested Java class (knot 1.24.1, knot#115, #50) ──
+echo -e "\n${CYAN}Test AB: a nested class's method is qualified by, contained in and dispatched from its own class${NC}"
+NC_PKG="$FIXTURE_DIR/nested-src/qa/nest"
+mkdir -p "$NC_PKG"
+printf 'package qa.nest;\n\npublic class OuterBase {\n    public int run() {\n        return 1;\n    }\n}\n' > "$NC_PKG/OuterBase.java"
+printf 'package qa.nest;\n\npublic class WorkerBase {\n    public int run() {\n        return 2;\n    }\n}\n' > "$NC_PKG/WorkerBase.java"
+printf 'package qa.nest;\n\npublic class Outer extends OuterBase {\n    public static class Worker extends WorkerBase {\n        public int execute() {\n            return super.run();\n        }\n    }\n}\n' \
+    > "$NC_PKG/Outer.java"
+make_bare nested
+NC_ID=$(register_repo "$FIXTURE_DIR/nested.git")
+echo "  registered as '$NC_ID'"
+wait_indexed "$NC_ID" || exit 1
+# "<FQNs of execute>|<their CONTAINS parents>|<their CALLS targets>|<callers of WorkerBase.run>|<callers of OuterBase.run>"
+nested_members() {
+    local fqn contains calls worker outer
+    fqn=$(neo4j_query_value "MATCH (e:Entity {repo_name: '$NC_ID', name: 'execute'}) RETURN collect(e.fqn)")
+    contains=$(neo4j_query_value "MATCH (c:Entity {repo_name: '$NC_ID'})-[:CONTAINS]->(:Entity {repo_name: '$NC_ID', name: 'execute'})
+        RETURN collect(c.fqn)")
+    calls=$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: 'execute'})-[:CALLS]->(t:Entity) RETURN collect(t.fqn)")
+    worker=$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=qa.nest.WorkerBase.run&repo=$NC_ID" |
+        jq -r '[.calls[]? | "\(.name)@\(.file_path)"] | join(",")')
+    outer=$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=qa.nest.OuterBase.run&repo=$NC_ID" |
+        jq -r '[.calls[]?.name] | join(",")')
+    echo "$fqn|$contains|$calls|$worker|$outer"
+}
+NC_EXPECTED='["qa.nest.Outer.Worker.execute"]|["qa.nest.Outer.Worker"]|["qa.nest.WorkerBase.run"]|execute@qa/nest/Outer.java|'
+expect "$(nested_members)" = "$NC_EXPECTED" "clone: execute is Outer.Worker's, and super.run() calls WorkerBase.run"
+expect "$(explored "$NC_ID" qa/nest/Outer.java execute)" -eq 1 "explore lists the nested method in its file"
+printf '\n// touched\n' >> "$NC_PKG/Outer.java"
+push_change nested "touch the nested class's file only"
+if sync_and_wait "$NC_ID"; then
+    pass "sync of the nested class's file completed"
+else
+    fail "sync of the nested class's file completed"
+fi
+expect "$(nested_members)" = "$NC_EXPECTED" "sync: the re-indexed nested method keeps its class and its call"
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"

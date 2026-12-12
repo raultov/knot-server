@@ -46,7 +46,7 @@ lto = "thin"
 ort-load-dynamic = ["knot/ort-load-dynamic"]
 
 [dependencies]
-knot = "1.23.0"
+knot = "1.24.2"
 rust-mcp-sdk = "1.1"
 ignore = "0.4"
 same-file = "1"

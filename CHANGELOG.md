@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.
+  - 1.24.1: a member of a nested class in Java, Kotlin or Python carries every class around it in its FQN, and its class contains it. `execute` in `Outer.Worker` was `qa.Outer.execute`, contained in `Outer`, so its `super.run()` resolved against `Outer`'s hierarchy. It is now `qa.Outer.Worker.execute`, and its `super.run()` calls `WorkerBase.run`. A nested Python class is `Outer.Worker`, where it was `Worker`.
+  - 1.24.0: an inherited Java or Groovy call binds to the base class of the caller's own package, not to a same-named base class of another package.
+  - 1.24.2: `[Progress]` log lines have a percentage per stage (see the `/graph` entries below), and the per-batch write lines move to DEBUG.
+
+  Rebuild Java, Kotlin, Groovy and Python repositories with a clean sync once every node runs this version: a sync re-indexes only the files that changed. The lifecycle suite's Test AB checks a nested class's FQN, `CONTAINS` and `CALLS` edges, and callers on a clone and after a sync of the nested class's file alone.
+
 ## [0.16.1] - 2026-12-11
 
 ### Added
