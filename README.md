@@ -608,7 +608,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `GET /mcp` → `405` + `Allow: POST, DELETE` | **Correct.** A stateless server opens no SSE stream, so there is nothing to attach to. Compliant clients tolerate this. |
 | `406 Not Acceptable` | The `Accept` header excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
-| `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`. |
+| `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`, Swagger UI's "Try it out" included: to use it on `/mcp` through another address than `localhost`, list that address's origin (e.g. `http://knot.internal:3000`). |
 | `400` + `code -32600` | The body is a JSON-RPC **batch** (removed from the protocol in 2025-06-18: send one message per request), or JSON that is not a JSON-RPC message: no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`. |
 | `400` + `code -32700` | The body is not valid JSON. |
 | `400` + `code -32000` | The `MCP-Protocol-Version` header names a revision the server does not support; the message lists the supported ones. `initialize` is exempt: it negotiates the revision in its body. |
