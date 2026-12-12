@@ -34,8 +34,19 @@ pub struct PersistedProgress {
     pub total_files: u64,
     pub parsed_files: u64,
     pub percent_complete: f32,
+    /// The fields defaulted below are missing from the snapshots of a node
+    /// running knot-server 0.16.1 or earlier (knot before 1.24.2): the
+    /// stage's percentage is then unknown, and the counters read 0.
+    #[serde(default)]
+    pub stage_percent: Option<f32>,
     pub entities_ingested: u64,
+    #[serde(default)]
+    pub total_entities: u64,
     pub batches_ingested: u64,
+    #[serde(default)]
+    pub relationships_created: u64,
+    #[serde(default)]
+    pub total_relationships: u64,
     pub error: Option<String>,
     /// ISO 8601 timestamp, refreshed by the writer every time the snapshot
     /// is updated. Readers use this to ignore stale snapshots.
@@ -58,8 +69,12 @@ impl PersistedProgress {
             total_files: snap.total_files,
             parsed_files: snap.parsed_files,
             percent_complete: snap.percent_complete,
+            stage_percent: Some(snap.stage_percent),
             entities_ingested: snap.entities_ingested,
+            total_entities: snap.total_entities,
             batches_ingested: snap.batches_ingested,
+            relationships_created: snap.relationships_created,
+            total_relationships: snap.total_relationships,
             error: snap.error.clone(),
             updated_at: time_utils::chrono_now(),
         }
@@ -147,11 +162,66 @@ mod tests {
             total_files: 100,
             parsed_files: 57,
             percent_complete: 57.0,
+            stage_percent: Some(57.0),
             entities_ingested: 900,
+            total_entities: 1200,
             batches_ingested: 3,
+            relationships_created: 0,
+            total_relationships: 0,
             error: None,
             updated_at: updated_at.to_string(),
         }
+    }
+
+    /// Issue #45: a snapshot written by a node running 0.16.1 or earlier has
+    /// no per-stage fields; it still reads, with them at 0.
+    #[test]
+    fn test_read_snapshot_of_an_older_node() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(progress_dir(dir.path())).unwrap();
+        let legacy = serde_json::json!({
+            "repo_id": "alpha",
+            "status": "indexing",
+            "stage": "ingesting",
+            "total_files": 10,
+            "parsed_files": 10,
+            "percent_complete": 50.0,
+            "entities_ingested": 40,
+            "batches_ingested": 1,
+            "error": null,
+            "updated_at": time_utils::chrono_now(),
+        });
+        fs::write(snapshot_path(dir.path(), "alpha"), legacy.to_string()).unwrap();
+
+        let read_back = read_snapshot(dir.path(), "alpha").expect("legacy snapshot must read");
+        assert_eq!(read_back.entities_ingested, 40);
+        assert_eq!(read_back.stage_percent, None);
+        assert_eq!(read_back.total_entities, 0);
+        assert_eq!(read_back.total_relationships, 0);
+    }
+
+    #[test]
+    fn test_from_tracker_copies_the_stage_counters() {
+        let snap = knot::pipeline::progress::IndexingProgress {
+            repo_name: "alpha".into(),
+            stage: knot::pipeline::progress::IndexingStage::ResolvingReferences,
+            total_files: 168,
+            parsed_files: 168,
+            percent_complete: 95.0,
+            stage_percent: 68.1,
+            entities_ingested: 1573,
+            total_entities: 1573,
+            batches_ingested: 25,
+            relationships_created: 1540,
+            total_relationships: 2261,
+            error: None,
+        };
+        let p = PersistedProgress::from_tracker("alpha", RepoStatus::Indexing, &snap);
+        assert_eq!(p.stage, "resolving_references");
+        assert_eq!(p.stage_percent, Some(68.1));
+        assert_eq!(p.total_entities, 1573);
+        assert_eq!(p.relationships_created, 1540);
+        assert_eq!(p.total_relationships, 2261);
     }
 
     #[test]

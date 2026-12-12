@@ -9,6 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Progress per stage** ([#45](https://github.com/raultov/knot-server/issues/45)). With knot 1.24.2, each stage of a run has its own percentage. Before, every entity written showed as 90.0%, and relationship creation reported nothing.
+  - `GET /api/repos/{id}/progress` and `GET /api/progress` add `stage_percent`, `total_entities`, `relationships_created` and `total_relationships`. `stage_percent` counts files parsed while `parsing`, entities written while `ingesting`, and relationships created while `resolving_references`. `percent_complete` still covers the whole run and never decreases.
+  - New gauges: `knot_indexing_stage_percent` (`repo_id`, `stage`), `knot_indexing_total_entities`, `knot_indexing_relationships_created` and `knot_indexing_total_relationships`.
+  - The `/graph` repository dropdown shows the stage and its percentage, e.g. `my-repo (entities 97%)`, where it showed `my-repo (indexing 88%)`.
+  - In a cluster, a job run by a node on 0.16.1 or earlier reports `stage_percent` as `null` and `0` for the new counters. The dropdown then shows the overall percentage, as it does when the answering node is on 0.16.1 or earlier.
+- **`last_full_rebuild_knot_version` on `GET /api/repos` and `GET /api/repos/{id}`** ([#51](https://github.com/raultov/knot-server/issues/51)). It holds the knot version that last rebuilt a repository's index from scratch, so an operator working through an upgrade note can see which repositories still need a clean sync. `last_indexed` cannot tell, since incremental syncs advance it too.
+  - It is recorded only when a rebuild from scratch succeeds, judged by what the job actually ran: a clean pass, or a fresh clone or local mirror whose wipe of both stores and the checkout was confirmed. That includes a sync that falls back to a fresh clone. To support this, the cleanup reports whether it removed everything; a database or directory it could not remove means no rebuild is recorded.
+  - It is cleared when a rebuild starts deleting the index, so a rebuild that fails, or a server killed during one, leaves `null`.
+  - Incremental syncs, re-registrations and failures before the wipe keep it.
+  - `null` means unknown, which includes every repository indexed before this version. A node on 0.16.1 or earlier drops the field when it rewrites the registry. It records provenance only, not that the index is current.
+- **`/graph` logs panel** ([#45](https://github.com/raultov/knot-server/issues/45)):
+  - Each line shows the date as well as the time, `MM/DD/YYYY HH:MM:SS.mmm`, in the browser's time zone. The terminal keeps ISO 8601 UTC.
+  - The panel opens or stays closed on reload as it was left, remembered in `localStorage`. A panel restored open connects to the log stream.
+  - `[Progress]` lines are bold with a blue border, and the panel's header repeats the latest one. They are matched by knot's tracing target, `knot::pipeline::progress`, not by their text.
+
+### Security
+- **`/mcp` refuses foreign browser origins** ([#48](https://github.com/raultov/knot-server/issues/48)). A request whose `Origin` header names another site gets `403`, as MCP requires against DNS rebinding. A page on a rebinding domain could otherwise read the whole index through `/mcp` from inside the network. Loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any port) are allowed. `KNOT_SERVER_MCP_ALLOWED_ORIGINS` (comma-separated, or `*`) allows others. Requests without `Origin`, which every non-browser MCP client sends, are served as before. The check covers `POST`, `GET` and `DELETE /mcp`, not the REST API, which serves the same index unauthenticated: a rebinding page can still read it there, so keep the server on a trusted network as before. Swagger UI's "Try it out" on `/mcp` sends the page's origin, so through an address other than `localhost` it needs that origin listed.
+
+### Fixed
+- **`/mcp` refuses an unsupported `MCP-Protocol-Version`** ([#46](https://github.com/raultov/knot-server/issues/46)). A request declaring a revision the server does not support, or no valid revision at all, got a normal answer. It now gets `400` with JSON-RPC code `-32000`, and the message lists the supported revisions. A request without the header is served, and `initialize` is exempt since it negotiates the revision in its body.
+- **`/mcp` answers invalid messages with the right JSON-RPC code** ([#47](https://github.com/raultov/knot-server/issues/47)). Any valid JSON that failed to deserialize was a parse error (`-32700`). Now:
+  - A message that is not a request, notification or response (no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`, not an object) gets `400` with `-32600`. It carries the message's `id` when that is valid.
+  - A request with a null `id` used to get `202` and no answer, as if it were a notification. It now gets `-32600`.
+  - A supported method whose params do not fit it, such as `tools/call` without `params`, gets `-32602` with the request's `id`, where it got "Method not found" (`-32601`).
+- **The README states the graph defaults the server applies** ([#49](https://github.com/raultov/knot-server/issues/49)). `GET /api/repos/{id}/graph/expand` has no fixed `depth=1`: it takes `depth`, default 2, like `/graph`. Without `relationships`, an entity's subgraph follows `CALLS,REFERENCES,CONTAINS`; only the overview follows `CALLS,EXTENDS,IMPLEMENTS`. `/docs` states these defaults too.
+
+### Changed
+- **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.
+  - 1.24.1: a member of a nested class in Java, Kotlin or Python carries every class around it in its FQN, and its class contains it. `execute` in `Outer.Worker` was `qa.Outer.execute`, contained in `Outer`, so its `super.run()` resolved against `Outer`'s hierarchy. It is now `qa.Outer.Worker.execute`, and its `super.run()` calls `WorkerBase.run`. A nested Python class is `Outer.Worker`, where it was `Worker`.
+  - 1.24.0: an inherited Java or Groovy call binds to the base class of the caller's own package, not to a same-named base class of another package.
+  - 1.24.2: `[Progress]` log lines have a percentage per stage (see the `/graph` entries below), and the per-batch write lines move to DEBUG.
+
+  Rebuild Java, Kotlin, Groovy and Python repositories with a clean sync once every node runs this version: a sync re-indexes only the files that changed. The lifecycle suite's Test AB checks a nested class's FQN, `CONTAINS` and `CALLS` edges, and callers on a clone and after a sync of the nested class's file alone. On 0.16.1 the same fixture gives `qa.nest.Outer.execute`, contained in `Outer`, with `super.run()` bound to `OuterBase.run`.
+
 ## [0.16.1] - 2026-12-11
 
 ### Added

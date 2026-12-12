@@ -44,6 +44,7 @@ pub(crate) async fn create_test_state_with_capacity(
             batch_size: 64,
             ingest_concurrency: 4,
             allow_clean_sync: true,
+            mcp_allowed_origins: Vec::new(),
             start_time: std::time::Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
         }),
@@ -79,6 +80,7 @@ pub(crate) fn make_test_repo(
         last_error: None,
         pending_job: None,
         clean_generation: None,
+        last_full_rebuild_knot_version: None,
     }
 }
 
@@ -451,6 +453,14 @@ mod tests {
         assert!(
             body.contains(knot::pipeline::embed::DEFAULT_EMBED_MODEL),
             "embedding model absent from the graph footer"
+        );
+        assert!(
+            !body.contains("{{KNOT_PROGRESS_TARGET}}"),
+            "progress target placeholder was not substituted"
+        );
+        assert!(
+            body.contains(&format!("'{}'", knot::pipeline::progress::PROGRESS_TARGET)),
+            "the logs panel must match knot's [Progress] target (issue #45)"
         );
     }
 
@@ -885,6 +895,7 @@ mod tests {
                     last_error: None,
                     pending_job: None,
                     clean_generation: None,
+                    last_full_rebuild_knot_version: None,
                 })
                 .unwrap();
         }
@@ -936,6 +947,7 @@ mod tests {
                 last_error: None,
                 pending_job: None,
                 clean_generation: None,
+                last_full_rebuild_knot_version: None,
             })
             .unwrap();
     }

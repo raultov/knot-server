@@ -6,24 +6,30 @@ use knot::db::vector::{VectorDb, VectorDeleteExt};
 
 use crate::models::AppState;
 
-/// Delete all data for a repository from both Neo4j and Qdrant.
+/// Delete all data for a repository from both Neo4j and Qdrant. Every step
+/// runs, whatever the others do; returns whether all of them succeeded.
 pub async fn delete_repo_from_databases(
     repo_id: &str,
     graph_db: &Arc<GraphDb>,
     vector_db: &Arc<VectorDb>,
-) {
+) -> bool {
+    let mut deleted = true;
     if let Err(e) = graph_db.delete_by_repo(repo_id).await {
         tracing::error!("Failed to delete Neo4j entities for '{}': {e}", repo_id);
+        deleted = false;
     }
     if let Err(e) = graph_db.delete_repository(repo_id).await {
         tracing::error!(
             "Failed to delete Neo4j Repository node for '{}': {e}",
             repo_id
         );
+        deleted = false;
     }
     if let Err(e) = vector_db.delete_by_repo(repo_id).await {
         tracing::error!("Failed to delete Qdrant vectors for '{}': {e}", repo_id);
+        deleted = false;
     }
+    deleted
 }
 
 /// Delete all data for a repository from both Neo4j and Qdrant, failing on
@@ -73,30 +79,23 @@ pub struct CleanupScope {
 /// The repository lock lives under `<workspace>/.locks/` (see
 /// [`crate::locking::repo_lock_path`]), so removing the local directory while
 /// the worker holds the lock never lets another node acquire it.
+///
+/// Returns whether the databases and the local directory, as far as `scope`
+/// asks for them, are gone: a job only counts as a rebuild from scratch when
+/// its wipe is (issue #51).
 pub async fn cleanup_repo_artifacts(
     state: &Arc<AppState>,
     repo_id: &str,
     url: Option<&str>,
     scope: CleanupScope,
-) {
+) -> bool {
+    let mut wiped = true;
     if scope.databases {
-        delete_repo_from_databases(repo_id, &state.graph_db, &state.vector_db).await;
+        wiped &= delete_repo_from_databases(repo_id, &state.graph_db, &state.vector_db).await;
     }
 
     if scope.local_dir {
-        let repo_path = crate::models::repo_local_path(&state.workspace_dir, repo_id);
-        let removable = crate::models::validate_repo_id(repo_id).and_then(|()| {
-            url.map_or(Ok(()), |url| {
-                crate::models::check_source_outside(url, Path::new(&repo_path))
-            })
-        });
-        if let Err(reason) = removable {
-            tracing::error!("Not removing {repo_path}: {reason}");
-        } else if Path::new(&repo_path).exists()
-            && let Err(e) = std::fs::remove_dir_all(&repo_path)
-        {
-            tracing::warn!("Failed to remove repo directory {}: {e}", repo_path);
-        }
+        wiped &= remove_local_dir(state, repo_id, url);
     }
 
     if scope.progress {
@@ -105,6 +104,29 @@ pub async fn cleanup_repo_artifacts(
             trackers.remove(repo_id);
         }
     }
+    wiped
+}
+
+/// Remove the repository's directory in the workspace, unless it is not its
+/// own (see [`cleanup_repo_artifacts`]). Returns whether it is gone.
+fn remove_local_dir(state: &AppState, repo_id: &str, url: Option<&str>) -> bool {
+    let repo_path = crate::models::repo_local_path(&state.workspace_dir, repo_id);
+    let removable = crate::models::validate_repo_id(repo_id).and_then(|()| {
+        url.map_or(Ok(()), |url| {
+            crate::models::check_source_outside(url, Path::new(&repo_path))
+        })
+    });
+    if let Err(reason) = removable {
+        tracing::error!("Not removing {repo_path}: {reason}");
+        return false;
+    }
+    if Path::new(&repo_path).exists()
+        && let Err(e) = std::fs::remove_dir_all(&repo_path)
+    {
+        tracing::warn!("Failed to remove repo directory {}: {e}", repo_path);
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -142,8 +164,12 @@ mod tests {
             total_files: 1,
             parsed_files: 0,
             percent_complete: 0.0,
+            stage_percent: Some(0.0),
             entities_ingested: 0,
+            total_entities: 0,
             batches_ingested: 0,
+            relationships_created: 0,
+            total_relationships: 0,
             error: None,
             updated_at: crate::time_utils::chrono_now(),
         };

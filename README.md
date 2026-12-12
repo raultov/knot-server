@@ -39,6 +39,22 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >
 > A repository registered with an empty `webhook_secret` no longer accepts webhooks
 > until it is registered again with a real secret.
+>
+> ⚠️ **Upgrading to knot 1.24.2 — rebuild Java, Kotlin, Groovy and Python repos.**
+> - Java, Kotlin and Python: a member of a nested class now carries every class
+>   around it in its FQN (`Outer.method` becomes `Outer.Inner.method`), and a nested
+>   Python class is `Outer.Inner` (was `Inner`). Query those members by their new name.
+> - Java and Groovy: an inherited call binds to the base class of the caller's own
+>   package, not to a same-named base class elsewhere.
+>
+> Upgrade every node of a cluster first, then rebuild each such repository with a
+> [clean sync](#-clean-sync) (`POST /api/repos/{id}/sync?clean=true`, which needs
+> `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`). `GET /api/repos` shows each repository's
+> `last_full_rebuild_knot_version`, so you can see which ones are done. Until then, a sync re-indexes only the files
+> that changed, so the index mixes old and new names. Search and callers return
+> partial results for a repository while its rebuild runs.
+> The `[Progress]` log lines change format, so update anything that parses them
+> (see [Indexing progress](#-indexing--webhooks)).
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -158,12 +174,34 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.24.2"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its local workspace. (No request body required).
 
 ### 🔄 Indexing & Webhooks
 - **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
-- **`GET /api/repos/:id/progress`**: Get live indexing progress (`percent_complete`, `stage`, parsed files, ingested entities). Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
-- **`GET /api/progress`**: Batch progress for every registered repository in a single call. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. Ideal for refreshing a UI dropdown with one HTTP request.
+- **`GET /api/repos/:id/progress`**: Get live indexing progress. Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
+
+  | Field | Meaning |
+  |-------|---------|
+  | `stage` | `idle`, `discovering`, `classifying`, `cleaning_stale_data`, `parsing`, `ingesting`, `resolving_references`, `completed` or `failed` |
+  | `stage_percent` | The current stage, 0–100: files parsed while `parsing`, entities written while `ingesting`, relationships created while `resolving_references`; `100` once `completed`; the stage it stopped in once `failed`; `0` before parsing. `null` when the job runs on a node with knot-server 0.16.1 or earlier |
+  | `percent_complete` | The whole run, 0–100, never decreasing: parsing fills 0–10%, ingestion 10–90%, relationship creation holds 95% |
+  | `parsed_files` / `total_files` | Files parsed, of the files to parse |
+  | `entities_ingested` / `total_entities` | Entities written to Neo4j and Qdrant, of the entities parsed (`0` until parsing ends) |
+  | `relationships_created` / `total_relationships` | Relationships created, of the relationships to create (`0` until they are counted) |
+  | `batches_ingested` | Batches of entities written |
+
+  The worker's log reports the same stages in `[Progress]` lines, under the tracing target `knot::pipeline::progress` (service `pipeline`):
+
+  ```
+  [Progress] [my-repo] parsing ██████████ 100.0% — files 168/168, 1573 entities extracted
+  [Progress] [my-repo] entities █████████░ 97.6% — 1536/1573 (batch #24)
+  [Progress] [my-repo] relationships ██████░░░░ 68.1% — 1540/2261 (REFERENCES)
+  [Progress] [my-repo] complete ██████████ 100.0% — files 168/168, entities 1573/1573, relationships 2261/2261
+  ```
+
+  The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
+- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🧹 Clean sync
@@ -276,17 +314,24 @@ Caveats:
     and badged by repository, and clicking a result from another repository switches the
     active repository before focusing the entity. The 3D graph itself remains single-repo.
   - **Server Logs Panel**: A **Logs** toggle in the footer opens a resizable panel with the
-    server's own log lines (closed by default). It shows the recent lines, then new ones live,
+    server's own log lines. It is closed on the first visit; afterwards it opens or stays
+    closed as it was left, remembered in the browser's `localStorage`. It shows the recent
+    lines, then new ones live,
     and follows the newest line unless you scroll up. A **Service** dropdown narrows it to one
-    component (`All` by default). Each line shows time, level, service, `repo_id` (when the
-    event has one) and message. The panel reconnects by itself after a server restart.
+    component (`All` by default). Each line shows the date and time (`MM/DD/YYYY HH:MM:SS.mmm`,
+    in the browser's time zone), level, service, `repo_id` (when the
+    event has one) and message. `[Progress]` lines stand out in bold with a blue border, and
+    the panel's header repeats the latest one. The panel reconnects by itself after a server restart.
+  - **Indexing progress in the repository dropdown**: a repository being indexed shows its
+    stage and that stage's percentage, e.g. `my-repo (entities 97%)` or
+    `my-repo (relationships 68%)`.
 - **`GET /api/repos/:id/graph?entity=...`**: Query the entity subgraph for a given repository root entity. Returns nodes and edges in JSON format for programmatic consumption.
 
   | Parameter | Type | Default | Description |
   |-----------|------|---------|-------------|
   | `entity` | String | *optional* | Name or FQN of the root entity. If omitted, returns a repository overview (including nested declarations like inner classes, C# nested records/enums). |
   | `depth` | u32 | `2` | Traversal depth (1–5) |
-  | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` | Edge types to follow. |
+  | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` without `entity` (overview); `CALLS,REFERENCES,CONTAINS` with one | Edge types to follow. |
   | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
   | `kinds` | CSV | `classes,interfaces` | Entity categories to include: `classes`, `interfaces`, `functions`, `endpoints` (HTTP endpoints, `http_endpoint`, and HTTP client calls, `http_client_call`), `other` (turns the kind filter off). Use `relationships=ROUTES_TO&kinds=endpoints,functions` for the endpoint → handler map, and `relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions` to follow HTTP client calls to the handlers they reach. |
 
@@ -332,7 +377,7 @@ Caveats:
   }
   ```
 
-- **`GET /api/repos/:id/graph/expand?entity=...&exclude=...`**: Same as `/graph` but with `depth=1` fixed, plus an `exclude` parameter (CSV of UUIDs) to skip nodes the frontend already has. Used by the graph viewer when clicking on unexpanded nodes.
+- **`GET /api/repos/:id/graph/expand?entity=...&exclude=...`**: The subgraph of `/graph` around an entity (`entity` or `entity_id` is required), with the same parameters and defaults (`depth` `2`, `relationships` `CALLS,REFERENCES,CONTAINS`), plus an `exclude` parameter (CSV of UUIDs) to skip nodes the frontend already has. Used by the graph viewer when clicking on unexpanded nodes; the viewer passes its own `depth` and `relationships`.
 
 ### 📖 Interactive API Documentation (Swagger UI)
 
@@ -563,9 +608,12 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `GET /mcp` → `405` + `Allow: POST, DELETE` | **Correct.** A stateless server opens no SSE stream, so there is nothing to attach to. Compliant clients tolerate this. |
 | `406 Not Acceptable` | The `Accept` header excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
-| `400` + `code -32600` | The body is a JSON-RPC **batch**; batching was removed from the protocol in 2025-06-18. Send one message per request. |
+| `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`, Swagger UI's "Try it out" included: to use it on `/mcp` through another address than `localhost`, list that address's origin (e.g. `http://knot.internal:3000`). |
+| `400` + `code -32600` | The body is a JSON-RPC **batch** (removed from the protocol in 2025-06-18: send one message per request), or JSON that is not a JSON-RPC message: no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`. |
 | `400` + `code -32700` | The body is not valid JSON. |
+| `400` + `code -32000` | The `MCP-Protocol-Version` header names a revision the server does not support; the message lists the supported ones. `initialize` is exempt: it negotiates the revision in its body. |
 | `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The seven tools live under `tools/*`. |
+| `200` + `error.code -32602` | A supported method with params that do not fit it, e.g. `tools/call` without `params.name`. |
 | `404` on `/mcp` | `KNOT_SERVER_MCP_ENABLED=false` (the route is not mounted). |
 
 ### Statelessness — no sticky sessions required
@@ -596,6 +644,12 @@ worth knowing when mixing transports.
   reach it can read the whole index. Protect it at the network layer — or, if
   you build your own gateway, every client above supports a `headers` field
   so a bearer token can be attached at the edge.
+- Against DNS rebinding, which turns a web page into a client on your network,
+  `/mcp` answers `403` to a request whose `Origin` header is not a loopback
+  origin or listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. The clients above send
+  no `Origin` and are unaffected; a browser-based client on another host needs
+  its origin listed. The REST API has no such check and serves the same index,
+  so this narrows the exposure without replacing network-level protection.
 
 ---
 
@@ -1106,6 +1160,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
+| `KNOT_SERVER_MCP_ALLOWED_ORIGINS` | *(none)* | Origins, comma-separated, whose browser pages may call `/mcp` besides the loopback ones (`http(s)://localhost`, `127.0.0.1`, `[::1]`, any port), e.g. `https://tools.example.com`; `*` allows any. Write each as the browser sends it, `scheme://host[:port]` without a path; the startup log warns about an entry that can never match. A request with another `Origin` gets `403`; one without `Origin` (every non-browser client) is served. |
 | `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true`, which deletes a repository's index and rebuilds it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
 | `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be at least `1`. |
 
@@ -1364,10 +1419,19 @@ scrape_configs:
 | `knot_indexing_jobs_total` | counter | `repo_id`, `kind` (clone\|pull), `result` (ok\|err) |
 | `knot_indexing_duration_seconds` | histogram | `kind`, `result` |
 | `knot_indexing_percent_complete` | gauge | `repo_id`, `stage` |
+| `knot_indexing_stage_percent` | gauge | `repo_id`, `stage` |
 | `knot_indexing_parsed_files` | gauge | `repo_id` |
 | `knot_indexing_total_files` | gauge | `repo_id` |
 | `knot_indexing_entities_ingested` | gauge | `repo_id` |
+| `knot_indexing_total_entities` | gauge | `repo_id` |
+| `knot_indexing_relationships_created` | gauge | `repo_id` |
+| `knot_indexing_total_relationships` | gauge | `repo_id` |
 | `knot_indexing_last_success_timestamp_seconds` | gauge | `repo_id` |
+
+`knot_indexing_percent_complete` covers the whole run; `knot_indexing_stage_percent` covers
+the stage in its `stage` label (`parsing`, `ingesting`, `resolving_references`, …), from 0 to 100.
+Both keep one series per stage, and the series of a stage already passed keeps its last value:
+select the current stage (the series updated last) rather than summing or averaging them.
 
 #### Registry & Queue
 

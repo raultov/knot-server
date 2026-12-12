@@ -509,6 +509,39 @@ assert_eq "$M7_MCP_TOTAL" "$M7_REST_TOTAL" \
 assert_eq "$M7_MCP_SHOWN" "$M7_REST_SHOWN" \
     "M7: /mcp and REST agree on the shown target count (mcp: $M7_MCP_SHOWN vs rest: $M7_REST_SHOWN)"
 
+# ── M8: Origin, protocol version header, invalid messages ────────
+echo -e "\n${YELLOW}[M8] Origin (#48), MCP-Protocol-Version (#46) and invalid messages (#47)${NC}"
+
+cat > "$TMP/list-repos.json" <<'JSON'
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}
+JSON
+PORT_A="${BASE_A##*:}"
+M8_STATUS=$(mcp_post "$BASE_A" "$TMP/list-repos.json" "rebound" \
+    -H "Origin: http://evil.example:$PORT_A" -H "Host: evil.example:$PORT_A")
+assert_eq "$M8_STATUS" "403" "M8: a DNS-rebound request (foreign Origin and Host) is 403"
+assert_not_contains "$(cat "$TMP/rebound-resp.json")" "mcp-fixture" "M8: the refused request reads nothing"
+M8_STATUS=$(mcp_post "$BASE_A" "$TMP/list-repos.json" "local-origin" -H "Origin: http://localhost:6274")
+assert_eq "$M8_STATUS" "200" "M8: a loopback Origin is served"
+
+for VERSION in 1999-01-01 not-a-version; do
+    M8_STATUS=$(mcp_post "$BASE_A" "$TMP/tools-list.json" "version-$VERSION" -H "MCP-Protocol-Version: $VERSION")
+    assert_eq "$M8_STATUS" "400" "M8: MCP-Protocol-Version $VERSION is 400"
+done
+M8_STATUS=$(mcp_post "$BASE_A" "$TMP/tools-list.json" "version-ok" -H "MCP-Protocol-Version: 2025-11-25")
+assert_eq "$M8_STATUS" "200" "M8: MCP-Protocol-Version 2025-11-25 is served"
+
+# invalid_message <name> <body> <http code> <error code> <id>
+invalid_message() {
+    printf '%s' "$2" > "$TMP/$1.json"
+    local status
+    status=$(mcp_post "$BASE_A" "$TMP/$1.json" "$1")
+    assert_eq "$status $(jq -c '[.error.code, .id]' "$TMP/$1-resp.json" 2>/dev/null)" "$3 [$4,$5]" \
+        "M8: $1 answers $3 with code $4 and id $5"
+}
+invalid_message no-method '{"jsonrpc":"2.0","id":1}' 400 -32600 1
+invalid_message call-no-params '{"jsonrpc":"2.0","id":2,"method":"tools/call"}' 200 -32602 2
+invalid_message null-id '{"jsonrpc":"2.0","id":null,"method":"tools/list"}' 400 -32600 null
+
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -526,6 +559,7 @@ echo "  - Real indexed content served through the MCP surface (M4)"
 echo "  - Protocol-level error contract, on both nodes (M5)"
 echo "  - MCP/REST parity across nodes + identical output per node (M6)"
 echo "  - max_targets forwarding + same true total/truncation on both surfaces (M7)"
+echo "  - Origin check, MCP-Protocol-Version check and JSON-RPC error codes (M8)"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

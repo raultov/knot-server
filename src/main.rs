@@ -145,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
         batch_size: cfg.batch_size,
         ingest_concurrency: cfg.ingest_concurrency,
         allow_clean_sync: cfg.allow_clean_sync,
+        mcp_allowed_origins: cfg.mcp_allowed_origins(),
         start_time,
         progress_trackers: Arc::new(Mutex::new(HashMap::new())),
     });
@@ -243,6 +244,14 @@ async fn main() -> anyhow::Result<()> {
     // route is simply absent and requests hit the 404 fallback.
     if cfg.mcp_enabled {
         tracing::info!("MCP endpoint enabled at /mcp (stateless, no session affinity)");
+        for origin in &state.mcp_allowed_origins {
+            if origin != "*" && !handlers::mcp::is_valid_origin(origin) {
+                tracing::warn!(
+                    "KNOT_SERVER_MCP_ALLOWED_ORIGINS: '{origin}' is not an origin a browser \
+                     sends (http(s)://host[:port], no path), so it never matches"
+                );
+            }
+        }
         openapi_router = openapi_router.routes(routes!(
             handlers::mcp_post_handler,
             handlers::mcp_get_handler,

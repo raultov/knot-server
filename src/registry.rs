@@ -281,8 +281,9 @@ impl Registry {
     /// `Clone` job (see [`Registry::request_job`]). A replacement keeps
     /// `last_indexed`: the index survives until the worker wipes it, and a job
     /// that fails before the wipe must not treat the repository as never
-    /// indexed. It also keeps the status of a queued or running job, which
-    /// would otherwise drop the new `Clone` as stale.
+    /// indexed. It keeps `last_full_rebuild_knot_version` for the same reason.
+    /// It also keeps the status of a queued or running job, which would
+    /// otherwise drop the new `Clone` as stale.
     pub fn register(&mut self, mut entry: RepoEntry) -> anyhow::Result<Registration> {
         self.mutate(|data| {
             let existing = data.repositories.iter().position(|r| r.id == entry.id);
@@ -293,11 +294,13 @@ impl Registry {
                     entry.status = old.status;
                     entry.pending_job = old.pending_job;
                     entry.clean_generation = old.clean_generation;
+                    entry.last_full_rebuild_knot_version = old.last_full_rebuild_knot_version;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
                 None => {
                     entry.status = RepoStatus::Pending;
                     entry.pending_job = None;
+                    entry.last_full_rebuild_knot_version = None;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
             };
@@ -345,16 +348,23 @@ impl Registry {
     /// it), otherwise it becomes `Indexed`. `clean_generation` is the clean
     /// generation the job claimed, if it rebuilt the index from scratch: it is
     /// cleared unless a clean sync requested meanwhile has bumped it.
+    /// `rebuilt_with` is the knot version, when the job rebuilt the index from
+    /// scratch (issue #51); an incremental job passes `None` and keeps the
+    /// version recorded.
     pub fn complete_job(
         &mut self,
         id: &str,
         clean_generation: Option<u64>,
+        rebuilt_with: Option<&str>,
     ) -> anyhow::Result<Option<JobKind>> {
         self.mutate_entry(id, |entry| {
             entry.last_indexed = Some(crate::time_utils::chrono_now());
             entry.last_error = None;
             if clean_generation.is_some() && entry.clean_generation == clean_generation {
                 entry.clean_generation = None;
+            }
+            if let Some(version) = rebuilt_with {
+                entry.last_full_rebuild_knot_version = Some(version.to_string());
             }
             match entry.pending_job {
                 Some(kind) => {
@@ -402,6 +412,13 @@ impl Registry {
     pub fn clear_last_indexed(&mut self, id: &str) -> anyhow::Result<()> {
         self.mutate_entry(id, |entry| entry.last_indexed = None)
     }
+
+    /// Forget which knot version last rebuilt the index (issue #51), as a
+    /// job starts deleting it: until that job completes, the index is no
+    /// longer the one that version built.
+    pub fn forget_full_rebuild(&mut self, id: &str) -> anyhow::Result<()> {
+        self.mutate_entry(id, |entry| entry.last_full_rebuild_knot_version = None)
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +441,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         }
     }
 
@@ -506,7 +524,7 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.fail_job("r1", "old".into()).unwrap();
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        assert_eq!(registry.complete_job("r1", None).unwrap(), None);
+        assert_eq!(registry.complete_job("r1", None, None).unwrap(), None);
         let entry = registry.get("r1").unwrap();
         assert_eq!(entry.status, RepoStatus::Indexed);
         assert!(entry.last_indexed.is_some());
@@ -518,7 +536,7 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.request_job("r1", JobKind::Pull).unwrap();
         assert_eq!(
-            registry.complete_job("r1", None).unwrap(),
+            registry.complete_job("r1", None, None).unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
@@ -629,21 +647,88 @@ mod tests {
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry.request_clean_sync("r1").unwrap();
         assert_eq!(
-            registry.complete_job("r1", Some(1)).unwrap(),
+            registry.complete_job("r1", Some(1), None).unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().clean_generation, Some(2));
 
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        assert_eq!(registry.complete_job("r1", None).unwrap(), None);
+        assert_eq!(registry.complete_job("r1", None, None).unwrap(), None);
         assert_eq!(
             registry.get("r1").unwrap().clean_generation,
             Some(2),
             "a job that did not claim it leaves it"
         );
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        registry.complete_job("r1", Some(2)).unwrap();
+        registry.complete_job("r1", Some(2), None).unwrap();
         assert_eq!(registry.get("r1").unwrap().clean_generation, None);
+    }
+
+    /// Issue #51: only a job that rebuilt the index records its knot version;
+    /// an incremental job, a failure before the wipe and a re-registration
+    /// keep the one recorded; a rebuild that starts and fails leaves none.
+    #[test]
+    fn test_last_full_rebuild_knot_version_lifecycle() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let version = |registry: &mut Registry| {
+            registry
+                .get("r1")
+                .unwrap()
+                .last_full_rebuild_knot_version
+                .clone()
+        };
+        assert_eq!(version(&mut registry), None);
+
+        registry.request_clean_sync("r1").unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry
+            .complete_job("r1", Some(1), Some("1.24.2"))
+            .unwrap();
+        assert_eq!(version(&mut registry).as_deref(), Some("1.24.2"));
+
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry.complete_job("r1", None, None).unwrap();
+        assert_eq!(
+            version(&mut registry).as_deref(),
+            Some("1.24.2"),
+            "an incremental sync keeps it"
+        );
+
+        registry
+            .register(make_entry("r1", "git@github.com:org/r1.git", "/tmp/r1"))
+            .unwrap();
+        registry.claim_job("r1", JobKind::Clone).unwrap();
+        registry.fail_job("r1", "ls-remote failed".into()).unwrap();
+        assert_eq!(
+            version(&mut registry).as_deref(),
+            Some("1.24.2"),
+            "a re-registration whose fetch fails before the wipe keeps it"
+        );
+
+        registry.request_job("r1", JobKind::Clone).unwrap();
+        registry.claim_job("r1", JobKind::Clone).unwrap();
+        registry.forget_full_rebuild("r1").unwrap();
+        registry.fail_job("r1", "clone failed".into()).unwrap();
+        assert_eq!(version(&mut registry), None, "a failed rebuild leaves none");
+
+        registry.request_job("r1", JobKind::Clone).unwrap();
+        registry.claim_job("r1", JobKind::Clone).unwrap();
+        registry.forget_full_rebuild("r1").unwrap();
+        registry.complete_job("r1", None, Some("1.25.0")).unwrap();
+        assert_eq!(version(&mut registry).as_deref(), Some("1.25.0"));
+    }
+
+    /// Issue #51: an entry written by an older version has no rebuild
+    /// version, and one without a rebuild version is written without it.
+    #[test]
+    fn test_last_full_rebuild_knot_version_of_a_legacy_entry() {
+        let legacy = r#"{"id":"r1","url":"git@github.com:org/r1.git","auth_type":"ssh",
+            "local_path":"/tmp/r1","branch":"main","status":"indexed"}"#;
+        let entry: RepoEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.last_full_rebuild_knot_version, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("last_full_rebuild_knot_version").is_none());
     }
 
     /// Issue #44: a clean pass that fails keeps its generation for the next
@@ -754,7 +839,7 @@ mod tests {
         assert_eq!(stored.pending_job, Some(JobKind::Clone));
 
         assert_eq!(
-            registry.complete_job("r1", None).unwrap(),
+            registry.complete_job("r1", None, None).unwrap(),
             Some(JobKind::Clone)
         );
         assert_eq!(

@@ -335,6 +335,15 @@
 
     #logs-header button:hover { border-color: #666; }
 
+    #logs-progress {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #ddd;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+
     #logs-conn { margin-left: auto; }
     #logs-conn.live { color: #50C878; }
     #logs-conn.down { color: #E71D36; }
@@ -364,6 +373,14 @@
     .log-level.TRACE { color: #888; }
     .log-service { color: #9B59B6; }
     .log-repo { color: #70b0ff; }
+
+    .log-line.log-progress {
+      color: #fff;
+      font-weight: 600;
+      border-left: 3px solid #4A90D9;
+      padding-left: 6px;
+      background: rgba(74, 144, 217, 0.08);
+    }
   </style>
 </head>
 <body>
@@ -445,6 +462,7 @@
         <option value="db">db</option>
         <option value="other">other</option>
       </select>
+      <span id="logs-progress"></span>
       <button id="logs-follow" class="hidden" title="Auto-scroll is paused while you are scrolled up">↓ Resume auto-scroll</button>
       <span id="logs-conn"></span>
     </div>
@@ -575,8 +593,29 @@
     // user sees the live counter without an extra round-trip. Other
     // statuses (indexed, cloning, error, …) just use the registry status
     // — same as the legacy behavior — so existing UX stays intact.
+    //
+    // An indexing repo shows its stage and the stage's own percentage
+    // (`my-repo (entities 97%)`), rounded down so 100% means done. Without a
+    // `stage_percent` (null for a job run by a node on 0.16.1 or earlier, or
+    // absent when such a node answers) it shows the whole run's instead.
+    var STAGE_LABELS = {
+      parsing: 'parsing',
+      ingesting: 'entities',
+      resolving_references: 'relationships',
+      completed: 'complete'
+    };
+
     function formatRepoLabel(repoId, progressEntry) {
       if (progressEntry && progressEntry.status === 'indexing') {
+        var stage = progressEntry.stage;
+        if (Object.prototype.hasOwnProperty.call(STAGE_LABELS, stage) &&
+            typeof progressEntry.stage_percent === 'number') {
+          return repoId + ' (' + STAGE_LABELS[stage] + ' ' +
+            Math.floor(progressEntry.stage_percent) + '%)';
+        }
+        if (typeof progressEntry.stage_percent === 'number' && stage && stage !== 'idle') {
+          return repoId + ' (' + stage.replace(/_/g, ' ') + ')';
+        }
         var pct = Math.round(progressEntry.percent_complete || 0);
         return repoId + ' (indexing ' + pct + '%)';
       }
@@ -1562,12 +1601,17 @@
     (function() {
       var MAX_DOM_LINES = 5000;
       var RETRY_MS = 5000;
+      // knot's tracing target for its [Progress] lines.
+      var PROGRESS_TARGET = '{{KNOT_PROGRESS_TARGET}}';
+      // Whether the panel was open when the page was last used.
+      var PANEL_OPEN_KEY = 'knotLogsPanelOpen';
       var panel = document.getElementById('logs-panel');
       var body = document.getElementById('logs-body');
       var toggle = document.getElementById('logs-toggle');
       var serviceSelect = document.getElementById('logs-service');
       var followBtn = document.getElementById('logs-follow');
       var conn = document.getElementById('logs-conn');
+      var progressLabel = document.getElementById('logs-progress');
       var source = null;
       var generation = 0;
       var lastSeq = 0;
@@ -1584,11 +1628,23 @@
         return String(n).padStart(width || 2, '0');
       }
 
+      // MM/DD/YYYY HH:MM:SS.mmm in the browser's time zone.
       function formatTime(ts) {
         var d = new Date(ts);
         if (isNaN(d.getTime())) return ts;
-        return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
+        return pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + '/' + d.getFullYear() + ' ' +
+          pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) +
           '.' + pad(d.getMilliseconds(), 3);
+      }
+
+      function isProgress(line) {
+        return line.target === PROGRESS_TARGET;
+      }
+
+      // The header repeats the latest [Progress] line.
+      function showProgress(line) {
+        progressLabel.textContent = line ? line.message : '';
+        progressLabel.title = line ? formatTime(line.timestamp) + ' · ' + line.message : '';
       }
 
       function textSpan(cls, text) {
@@ -1600,7 +1656,7 @@
 
       function renderLine(line) {
         var div = document.createElement('div');
-        div.className = 'log-line';
+        div.className = isProgress(line) ? 'log-line log-progress' : 'log-line';
         div.title = line.timestamp + ' · ' + line.target;
         div.appendChild(textSpan('log-time', formatTime(line.timestamp)));
         div.appendChild(textSpan('log-level ' + line.level, line.level));
@@ -1621,11 +1677,14 @@
 
       function appendLines(lines) {
         var frag = document.createDocumentFragment();
+        var progress = null;
         for (var i = 0; i < lines.length; i++) {
           if (lines[i].seq <= lastSeq) continue;
           lastSeq = lines[i].seq;
           frag.appendChild(renderLine(lines[i]));
+          if (isProgress(lines[i])) progress = lines[i];
         }
+        if (progress) showProgress(progress);
         if (!frag.childNodes.length) return;
         body.appendChild(frag);
         while (body.childElementCount > MAX_DOM_LINES) body.removeChild(body.firstChild);
@@ -1671,6 +1730,7 @@
         source.onopen = function() {
           if (gen !== generation) return;
           body.textContent = '';
+          showProgress(null);
           lastSeq = 0;
           pending = [];
           setFollow(true);
@@ -1703,8 +1763,7 @@
         };
       }
 
-      toggle.addEventListener('click', function() {
-        var open = panel.classList.contains('hidden');
+      function setOpen(open) {
         panel.classList.toggle('hidden', !open);
         toggle.classList.toggle('active', open);
         if (open) {
@@ -1714,6 +1773,22 @@
           disconnect();
           setConn('');
         }
+        // Storage may be unavailable (private modes, quota): the panel still works.
+        try {
+          localStorage.setItem(PANEL_OPEN_KEY, open ? '1' : '0');
+        } catch (_) {}
+      }
+
+      function wasOpen() {
+        try {
+          return localStorage.getItem(PANEL_OPEN_KEY) === '1';
+        } catch (_) {
+          return false;
+        }
+      }
+
+      toggle.addEventListener('click', function() {
+        setOpen(panel.classList.contains('hidden'));
       });
 
       serviceSelect.addEventListener('change', connect);
@@ -1743,6 +1818,8 @@
         document.addEventListener('pointermove', onMove);
         document.addEventListener('pointerup', onUp);
       });
+
+      if (wasOpen()) setOpen(true);
     })();
   </script>
 </body>

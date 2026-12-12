@@ -64,10 +64,15 @@ for i in $(seq 1 360); do
     indexed) printf '%s\n' "$R" | jq '{id, status, last_indexed}'; break ;;
     error)   printf '%s\n' "$R" | jq '{id, status, last_error}'; break ;;
     *)       curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/$REPO_ID/progress" \
-               | jq -r '"\(.status) \(.stage) \(.percent_complete)%"'; sleep 5 ;;
+               | jq -r '"\(.status) \(.stage) \(.stage_percent // .percent_complete)%"'; sleep 5 ;;
   esac
 done
 ```
+
+`stage_percent` is the current stage's own percentage: files parsed while
+`parsing`, entities written while `ingesting`, relationships created while
+`resolving_references`. knot-server 0.16.1 and earlier lack it, and the loop
+prints the whole run's `percent_complete` instead.
 
 A first index of a large repository can take several minutes. When re-indexing,
 wait until `last_indexed` changes and `resync_pending` is `false`: the status may

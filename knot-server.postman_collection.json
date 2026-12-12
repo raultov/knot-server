@@ -42,7 +42,8 @@
               "path": [
                 "mcp"
               ]
-            }
+            },
+            "description": "Stateless MCP over HTTP. A browser page sending an `Origin` other than localhost gets 403 unless the origin is listed in KNOT_SERVER_MCP_ALLOWED_ORIGINS. After initialize, a client may send `MCP-Protocol-Version` with the negotiated revision; an unsupported one gets 400."
           },
           "response": []
         },
@@ -872,7 +873,8 @@
             "api",
             "repos"
           ]
-        }
+        },
+        "description": "Every registered repository. Besides `status`, `last_indexed`, `last_error`, `resync_pending` and `clean_pending`, each carries `last_full_rebuild_knot_version`: the knot version that last rebuilt its index from scratch (a clean sync, or the clone after registration), null when unknown. It records provenance, not that the index is current: use it to see which repositories still need the clean sync an upgrade note asks for."
       },
       "response": []
     },
@@ -893,7 +895,8 @@
             "repos",
             "knot"
           ]
-        }
+        },
+        "description": "One registered repository, with the fields of All Repos, `last_full_rebuild_knot_version` included."
       },
       "response": []
     },
@@ -996,7 +999,8 @@
             "knot",
             "progress"
           ]
-        }
+        },
+        "description": "Live progress of a repository's indexing job. `stage` is the current stage; `stage_percent` is that stage's own percentage (files parsed while `parsing`, entities written while `ingesting`, relationships created while `resolving_references`; 100 once `completed`), null when the job runs on a node with knot-server 0.16.1 or earlier. `percent_complete` covers the whole run and never decreases. Counters: `parsed_files`/`total_files`, `entities_ingested`/`total_entities`, `relationships_created`/`total_relationships`, `batches_ingested`."
       },
       "response": []
     },
@@ -1108,7 +1112,8 @@
             "api",
             "progress"
           ]
-        }
+        },
+        "description": "Progress of every registered repository in one call, with the fields of Indexing Progress (`stage`, `stage_percent`, `percent_complete` and the counters). For a repository in `error`, `error` carries the failure reason."
       },
       "response": []
     }
