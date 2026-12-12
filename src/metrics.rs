@@ -551,6 +551,7 @@ mod tests {
             batch_size: 64,
             ingest_concurrency: 4,
             allow_clean_sync: false,
+            mcp_allowed_origins: Vec::new(),
             start_time: Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
         };

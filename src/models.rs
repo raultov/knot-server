@@ -460,6 +460,9 @@ pub struct AppState {
     /// Whether `POST /api/repos/{id}/sync?clean=true` is accepted
     /// (`KNOT_SERVER_ALLOW_CLEAN_SYNC`).
     pub allow_clean_sync: bool,
+    /// Origins besides the loopback ones whose browser pages may call `/mcp`,
+    /// normalised (`KNOT_SERVER_MCP_ALLOWED_ORIGINS`).
+    pub mcp_allowed_origins: Vec<String>,
     pub start_time: std::time::Instant,
     pub progress_trackers: Arc<Mutex<HashMap<String, Arc<ProgressTracker>>>>,
 }

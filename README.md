@@ -606,9 +606,12 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `GET /mcp` → `405` + `Allow: POST, DELETE` | **Correct.** A stateless server opens no SSE stream, so there is nothing to attach to. Compliant clients tolerate this. |
 | `406 Not Acceptable` | The `Accept` header excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
-| `400` + `code -32600` | The body is a JSON-RPC **batch**; batching was removed from the protocol in 2025-06-18. Send one message per request. |
+| `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`. |
+| `400` + `code -32600` | The body is a JSON-RPC **batch** (removed from the protocol in 2025-06-18: send one message per request), or JSON that is not a JSON-RPC message: no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`. |
 | `400` + `code -32700` | The body is not valid JSON. |
+| `400` + `code -32000` | The `MCP-Protocol-Version` header names a revision the server does not support; the message lists the supported ones. `initialize` is exempt: it negotiates the revision in its body. |
 | `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The seven tools live under `tools/*`. |
+| `200` + `error.code -32602` | A supported method with params that do not fit it, e.g. `tools/call` without `params.name`. |
 | `404` on `/mcp` | `KNOT_SERVER_MCP_ENABLED=false` (the route is not mounted). |
 
 ### Statelessness — no sticky sessions required
@@ -639,6 +642,11 @@ worth knowing when mixing transports.
   reach it can read the whole index. Protect it at the network layer — or, if
   you build your own gateway, every client above supports a `headers` field
   so a bearer token can be attached at the edge.
+- Against DNS rebinding, which turns a web page into a client on your network,
+  `/mcp` answers `403` to a request whose `Origin` header is not a loopback
+  origin or listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. The clients above send
+  no `Origin` and are unaffected; a browser-based client on another host needs
+  its origin listed. The REST API has no such check.
 
 ---
 
@@ -1149,6 +1157,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
+| `KNOT_SERVER_MCP_ALLOWED_ORIGINS` | *(none)* | Origins, comma-separated, whose browser pages may call `/mcp` besides the loopback ones (`http(s)://localhost`, `127.0.0.1`, `[::1]`, any port), e.g. `https://tools.example.com`; `*` allows any. A request with another `Origin` gets `403`; one without `Origin` (every non-browser client) is served. |
 | `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true`, which deletes a repository's index and rebuilds it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
 | `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be at least `1`. |
 

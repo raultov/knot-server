@@ -145,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
         batch_size: cfg.batch_size,
         ingest_concurrency: cfg.ingest_concurrency,
         allow_clean_sync: cfg.allow_clean_sync,
+        mcp_allowed_origins: cfg.mcp_allowed_origins(),
         start_time,
         progress_trackers: Arc::new(Mutex::new(HashMap::new())),
     });

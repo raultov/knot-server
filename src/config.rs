@@ -139,6 +139,17 @@ pub struct ServerConfig {
     )]
     pub mcp_enabled: bool,
 
+    /// Origins, comma-separated, whose browser pages may call /mcp besides
+    /// the loopback ones (issue #48), e.g. `https://tools.example.com`; `*`
+    /// allows any. A request without an Origin header is always served.
+    #[arg(
+        long,
+        env = "KNOT_SERVER_MCP_ALLOWED_ORIGINS",
+        value_delimiter = ',',
+        help = "Origins, besides localhost, whose browser pages may call /mcp (comma-separated, or *)"
+    )]
+    pub mcp_allowed_origins: Vec<String>,
+
     #[arg(
         long,
         env = "KNOT_SERVER_ALLOW_CLEAN_SYNC",
@@ -232,6 +243,16 @@ impl ServerConfig {
             .qdrant_collection_explicit
             .then_some(self.qdrant_collection.as_str());
         resolve_collection(supplied, DEFAULT_COLLECTION, choice)
+    }
+
+    /// `KNOT_SERVER_MCP_ALLOWED_ORIGINS` as `/mcp` compares them: normalised,
+    /// without empty entries.
+    pub fn mcp_allowed_origins(&self) -> Vec<String> {
+        self.mcp_allowed_origins
+            .iter()
+            .map(|origin| crate::handlers::mcp::normalize_origin(origin))
+            .filter(|origin| !origin.is_empty())
+            .collect()
     }
 }
 
@@ -426,6 +447,24 @@ mod tests {
     #[test]
     fn test_mcp_can_be_disabled() {
         assert!(!parse_args(&["--mcp-enabled", "false"]).mcp_enabled);
+    }
+
+    /// Issue #48: only loopback origins by default; a list is normalised.
+    #[test]
+    fn test_mcp_allowed_origins() {
+        assert!(parse_args(&[]).mcp_allowed_origins().is_empty());
+        let cfg = parse_args(&[
+            "--mcp-allowed-origins",
+            " https://Tools.Example.com/ ,,http://10.0.0.5:8080",
+        ]);
+        assert_eq!(
+            cfg.mcp_allowed_origins(),
+            ["https://tools.example.com", "http://10.0.0.5:8080"]
+        );
+        assert_eq!(
+            parse_args(&["--mcp-allowed-origins", "*"]).mcp_allowed_origins(),
+            ["*"]
+        );
     }
 
     #[test]

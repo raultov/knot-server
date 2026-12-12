@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The panel opens or stays closed on reload as it was left, remembered in `localStorage`. A panel restored open connects to the log stream.
   - `[Progress]` lines are bold with a blue border, and the panel's header repeats the latest one. They are matched by knot's tracing target, `knot::pipeline::progress`, not by their text.
 
+### Security
+- **`/mcp` refuses foreign browser origins** ([#48](https://github.com/raultov/knot-server/issues/48)). A request whose `Origin` header names another site gets `403`, as MCP requires against DNS rebinding. A page on a rebinding domain could otherwise read the whole index through `/mcp` from inside the network. Loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any port) are allowed. `KNOT_SERVER_MCP_ALLOWED_ORIGINS` (comma-separated, or `*`) allows others. Requests without `Origin`, which every non-browser MCP client sends, are served as before. The check covers `POST`, `GET` and `DELETE /mcp`, not the REST API.
+
+### Fixed
+- **`/mcp` refuses an unsupported `MCP-Protocol-Version`** ([#46](https://github.com/raultov/knot-server/issues/46)). A request declaring a revision the server does not support, or no valid revision at all, got a normal answer. It now gets `400` with JSON-RPC code `-32000`, and the message lists the supported revisions. A request without the header is served, and `initialize` is exempt since it negotiates the revision in its body.
+- **`/mcp` answers invalid messages with the right JSON-RPC code** ([#47](https://github.com/raultov/knot-server/issues/47)). Any valid JSON that failed to deserialize was a parse error (`-32700`). Now:
+  - A message that is not a request, notification or response (no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`, not an object) gets `400` with `-32600`. It carries the message's `id` when that is valid.
+  - A request with a null `id` used to get `202` and no answer, as if it were a notification. It now gets `-32600`.
+  - A supported method whose params do not fit it, such as `tools/call` without `params`, gets `-32602` with the request's `id`, where it got "Method not found" (`-32601`).
+
 ### Changed
 - **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.
   - 1.24.1: a member of a nested class in Java, Kotlin or Python carries every class around it in its FQN, and its class contains it. `execute` in `Outer.Worker` was `qa.Outer.execute`, contained in `Outer`, so its `super.run()` resolved against `Outer`'s hierarchy. It is now `qa.Outer.Worker.execute`, and its `super.run()` calls `WorkerBase.run`. A nested Python class is `Outer.Worker`, where it was `Worker`.

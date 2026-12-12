@@ -17,18 +17,25 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rust_mcp_sdk::schema::{
-    CallToolRequest, CallToolResult, ClientJsonrpcRequest, ClientMessage, ClientMessages,
-    InitializeRequest, JsonrpcErrorResponse, ListToolsRequest, ListToolsResult, ProtocolVersion,
-    RequestId, ResultFromServer, RpcError, ServerJsonrpcResponse,
+    CallToolRequest, CallToolResult, ClientJsonrpcRequest, ClientMessage, InitializeRequest,
+    JsonrpcErrorResponse, ListToolsRequest, ListToolsResult, ProtocolVersion, RequestId,
+    ResultFromServer, RpcError, ServerJsonrpcResponse,
 };
 use serde_json::json;
 use std::sync::Arc;
 
 use crate::handlers::models::ErrorResponse;
 use crate::models::AppState;
+
+/// The methods this server implements. A request for one of them whose
+/// params do not fit is answered `-32602`, not `-32601` (issue #47).
+const SUPPORTED_METHODS: [&str; 4] = ["initialize", "ping", "tools/list", "tools/call"];
+
+/// The header a client sends after `initialize` with the negotiated revision.
+const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 
 /// HTTP method routing for `/mcp`: POST is the protocol, GET is refused
 /// (no server-initiated stream in stateless mode), DELETE is a polite no-op.
@@ -38,10 +45,14 @@ use crate::models::AppState;
     tag = "MCP",
     responses(
         (status = 405, description = "GET is not supported: a stateless MCP server opens no server-initiated stream. The response carries 'Allow: POST, DELETE'."),
+        (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
     ),
     description = "Method probe for the MCP endpoint. A 405 with 'Allow: POST, DELETE' here is CORRECT and expected: a stateless server has no SSE stream to attach to. Use the POST operation to speak JSON-RPC.",
 )]
-pub async fn mcp_get_handler() -> Response {
+pub async fn mcp_get_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(refused) = refuse_origin(&state, &headers) {
+        return refused;
+    }
     let mut resp = (
         StatusCode::METHOD_NOT_ALLOWED,
         Json(json!({"error": "GET is not supported: this MCP server is stateless and opens no server-initiated stream"})),
@@ -58,10 +69,17 @@ pub async fn mcp_get_handler() -> Response {
     tag = "MCP",
     responses(
         (status = 200, description = "No-op: there is no session to terminate."),
+        (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
     ),
     description = "Session termination is a no-op. A stateless MCP server keeps no session state, so this always answers 200 to keep well-behaved clients quiet on shutdown. It never emits an Mcp-Session-Id.",
 )]
-pub async fn mcp_delete_handler() -> Response {
+pub async fn mcp_delete_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(refused) = refuse_origin(&state, &headers) {
+        return refused;
+    }
     // No session to terminate; answering 200 keeps well-behaved clients quiet
     // on shutdown.
     StatusCode::OK.into_response()
@@ -69,6 +87,155 @@ pub async fn mcp_delete_handler() -> Response {
 
 fn error_json_response(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
+}
+
+/// The `403` of a request whose `Origin` is not allowed, as MCP requires
+/// against DNS rebinding (issue #48): a page on another site, whose name a
+/// rebinding resolves to this server, could otherwise read the index. A
+/// request without `Origin` comes from a client that is not a browser page,
+/// and is never refused.
+fn refuse_origin(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    let origin = headers.get(header::ORIGIN)?;
+    let origin = origin.to_str().unwrap_or_default();
+    if origin_allowed(origin, &state.mcp_allowed_origins) {
+        return None;
+    }
+    tracing::warn!("MCP request refused: Origin '{origin}' is not allowed");
+    Some(error_json_response(
+        StatusCode::FORBIDDEN,
+        &format!(
+            "Origin '{origin}' is not allowed to use /mcp; \
+             add it to KNOT_SERVER_MCP_ALLOWED_ORIGINS"
+        ),
+    ))
+}
+
+/// Whether `origin` may use `/mcp`: a loopback origin (`localhost`,
+/// `127.0.0.1` or `[::1]`, over `http` or `https`, on any port), or one of
+/// `allowed`, which holds normalised origins (see [`normalize_origin`]) or
+/// `*` for any.
+pub(crate) fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
+    let origin = normalize_origin(origin);
+    allowed.iter().any(|a| a == "*" || *a == origin)
+        || origin_host(&origin)
+            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// `origin` as it is compared: trimmed, lower case, without a trailing `/`.
+pub(crate) fn normalize_origin(origin: &str) -> String {
+    origin.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// The host of a normalised `http` or `https` origin (`[::1]` keeps its
+/// brackets), or `None` when `origin` is not one.
+fn origin_host(origin: &str) -> Option<&str> {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?;
+    if authority.contains(['/', '@', '?', '#']) {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')? + 1;
+        let (host, rest) = authority.split_at(end);
+        match rest {
+            "" => (host, None),
+            rest => (host, Some(rest.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let valid_port =
+        port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    (valid_port && !host.is_empty()).then_some(host)
+}
+
+/// The `400` of a request (other than `initialize`, which negotiates the
+/// revision in its body) whose `MCP-Protocol-Version` header names a
+/// revision this server does not support (issue #46). A request without the
+/// header is served: MCP then assumes 2025-03-26.
+fn refuse_protocol_version(headers: &HeaderMap) -> Option<Response> {
+    let value = headers.get(PROTOCOL_VERSION_HEADER)?;
+    let version = value.to_str().unwrap_or_default();
+    if ProtocolVersion::try_from(version)
+        .is_ok_and(|v| ProtocolVersion::supported_versions(false).contains(&v))
+    {
+        return None;
+    }
+    let supported = ProtocolVersion::supported_versions(false)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let err = RpcError {
+        code: SERVER_ERROR,
+        message: format!(
+            "Bad Request: unsupported MCP-Protocol-Version '{version}' (supported: {supported})"
+        ),
+        data: None,
+    };
+    Some(rpc_error(StatusCode::BAD_REQUEST, err, None))
+}
+
+/// JSON-RPC's implementation-defined server error, which the reference MCP
+/// SDKs answer an unsupported protocol version with.
+const SERVER_ERROR: i64 = -32000;
+
+/// A JSON-RPC error response with `status`.
+fn rpc_error(status: StatusCode, error: RpcError, id: Option<RequestId>) -> Response {
+    let resp = JsonrpcErrorResponse::new(error, id);
+    (status, Json(json_rpc_error_body(&resp))).into_response()
+}
+
+/// The id of a request object, when it is a valid one: a string or an
+/// integer. MCP forbids a null id.
+fn request_id(value: &serde_json::Value) -> Option<RequestId> {
+    match value {
+        serde_json::Value::String(s) => Some(RequestId::String(s.clone())),
+        serde_json::Value::Number(n) => n.as_i64().map(RequestId::Integer),
+        _ => None,
+    }
+}
+
+/// The `-32600` (`400`) of a `value` that is not a JSON-RPC 2.0 request,
+/// notification or response (issue #47). It carries the message's id when
+/// that is valid, and null otherwise.
+fn refuse_invalid_message(value: &serde_json::Value) -> Option<Response> {
+    let invalid = |message: &str, id: Option<RequestId>| {
+        Some(rpc_error(
+            StatusCode::BAD_REQUEST,
+            RpcError::invalid_request().with_message(message),
+            id,
+        ))
+    };
+    let Some(obj) = value.as_object() else {
+        return invalid("A JSON-RPC message must be a JSON object", None);
+    };
+    let id = match obj.get("id") {
+        None => None,
+        Some(raw) => match request_id(raw) {
+            Some(id) => Some(id),
+            None => {
+                return invalid(
+                    "The id must be a string or an integer (MCP forbids a null id)",
+                    None,
+                );
+            }
+        },
+    };
+    if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return invalid("The jsonrpc member must be \"2.0\"", id);
+    }
+    match obj.get("method") {
+        Some(serde_json::Value::String(_)) => None,
+        Some(_) => invalid("The method must be a string", id),
+        // A response to a request of the server.
+        None if id.is_some() && (obj.contains_key("result") || obj.contains_key("error")) => None,
+        None => invalid("The message has no method", id),
+    }
 }
 
 #[utoipa::path(
@@ -81,13 +248,14 @@ fn error_json_response(status: StatusCode, message: &str) -> Response {
         example = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     ),
     responses(
-        (status = 200, description = "JSON-RPC response: a result, or a protocol-level error with code -32601 for an unknown method (a tool failure is a 200 with result.isError=true, never a JSON-RPC error).", body = serde_json::Value),
+        (status = 200, description = "JSON-RPC response: a result, or a protocol-level error with code -32601 for an unknown method or -32602 for params that do not fit a supported method (a tool failure is a 200 with result.isError=true, never a JSON-RPC error).", body = serde_json::Value),
         (status = 202, description = "Notification or client reply acknowledged; empty body."),
-        (status = 400, description = "Body is not valid JSON (-32700) or is a JSON-RPC batch (-32600, removed from the protocol in 2025-06-18).", body = serde_json::Value),
+        (status = 400, description = "Body is not valid JSON (-32700); is not a JSON-RPC message, e.g. no method or a null id (-32600); is a JSON-RPC batch (-32600, removed from the protocol in 2025-06-18); or the MCP-Protocol-Version header names an unsupported revision (-32000).", body = serde_json::Value),
+        (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
         (status = 406, description = "Accept header does not include application/json.", body = ErrorResponse),
         (status = 415, description = "Content-Type is not application/json.", body = ErrorResponse),
     ),
-    description = "Stateless MCP (Model Context Protocol) endpoint over HTTP. Serves the exact knot-mcp tool surface (search_hybrid_context, find_callers, explore_file, list_repo_dependencies, list_repositories) backed by the server's Neo4j and Qdrant connections. It never emits Mcp-Session-Id, so any node behind a load balancer can answer any request without session affinity. Troubleshooting: GET /mcp -> 405 is expected (no SSE stream); a 415 means Content-Type is not application/json; a 406 means the Accept header excludes application/json (or */*); a 404 means KNOT_SERVER_MCP_ENABLED=false."
+    description = "Stateless MCP (Model Context Protocol) endpoint over HTTP. Serves the exact knot-mcp tool surface (search_hybrid_context, find_callers, explore_file, list_repo_dependencies, list_repositories) backed by the server's Neo4j and Qdrant connections. It never emits Mcp-Session-Id, so any node behind a load balancer can answer any request without session affinity. Troubleshooting: GET /mcp -> 405 is expected (no SSE stream); a 415 means Content-Type is not application/json; a 406 means the Accept header excludes application/json (or */*); a 403 means the request's Origin is neither a loopback origin nor listed in KNOT_SERVER_MCP_ALLOWED_ORIGINS; a 404 means KNOT_SERVER_MCP_ENABLED=false."
 )]
 #[tracing::instrument(
     name = "mcp",
@@ -96,9 +264,13 @@ fn error_json_response(status: StatusCode, message: &str) -> Response {
 )]
 pub async fn mcp_post_handler(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Some(refused) = refuse_origin(&state, &headers) {
+        return refused;
+    }
+
     // Transport-level negotiation: a request that does not speak JSON at all
     // never reaches the JSON-RPC layer, so HTTP error codes are appropriate.
     let is_json = headers
@@ -136,28 +308,47 @@ pub async fn mcp_post_handler(
         );
     }
 
-    // Parse errors have no id to correlate, so they are HTTP 400 with id null.
-    let messages: ClientMessages = match serde_json::from_slice(&body) {
-        Ok(m) => m,
-        Err(_) => {
-            let resp = JsonrpcErrorResponse::new(RpcError::parse_error(), None);
-            return (StatusCode::BAD_REQUEST, Json(json_rpc_error_body(&resp))).into_response();
-        }
+    // Only a body that is not JSON is a parse error (issue #47). Parse errors
+    // have no id to correlate, so they are HTTP 400 with id null.
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return rpc_error(StatusCode::BAD_REQUEST, RpcError::parse_error(), None);
     };
 
     // Batching was removed from the MCP protocol as of 2025-06-18.
-    if messages.is_batch() {
-        let resp = JsonrpcErrorResponse::new(
+    if value.is_array() {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
             RpcError::invalid_request()
                 .with_message("Batch requests are no longer supported by the MCP protocol"),
             None,
         );
-        return (StatusCode::BAD_REQUEST, Json(json_rpc_error_body(&resp))).into_response();
     }
 
-    let Ok(message) = messages.as_single() else {
-        let resp = JsonrpcErrorResponse::new(RpcError::invalid_request(), None);
-        return (StatusCode::BAD_REQUEST, Json(json_rpc_error_body(&resp))).into_response();
+    if let Some(invalid) = refuse_invalid_message(&value) {
+        return invalid;
+    }
+
+    let has_method = value.get("method").is_some();
+    if value.get("method").and_then(serde_json::Value::as_str) != Some("initialize")
+        && let Some(refused) = refuse_protocol_version(&headers)
+    {
+        return refused;
+    }
+
+    let id = value.get("id").and_then(request_id);
+    let message: ClientMessage = match serde_json::from_value(value) {
+        Ok(message) => message,
+        // A valid envelope that does not deserialize: the params of a
+        // request or notification do not fit its method, or a response's
+        // result is not an object.
+        Err(e) => {
+            let (status, error) = match (&id, has_method) {
+                (Some(_), true) => (StatusCode::OK, RpcError::invalid_params()),
+                (None, true) => (StatusCode::BAD_REQUEST, RpcError::invalid_params()),
+                (_, false) => (StatusCode::BAD_REQUEST, RpcError::invalid_request()),
+            };
+            return rpc_error(status, error.with_message(e.to_string()), id);
+        }
     };
 
     match message {
@@ -181,6 +372,10 @@ pub async fn mcp_post_handler(
 fn json_rpc_error_body(err: &JsonrpcErrorResponse) -> serde_json::Value {
     let mut body = serde_json::to_value(err).unwrap_or_else(|_| json!({}));
     body["jsonrpc"] = json!("2.0");
+    // JSON-RPC 2.0 requires the member, null when the id is unknown.
+    if body.get("id").is_none() {
+        body["id"] = serde_json::Value::Null;
+    }
     body
 }
 
@@ -208,11 +403,22 @@ async fn handle_request(state: &AppState, request: ClientJsonrpcRequest) -> Opti
         ClientJsonrpcRequest::CallToolRequest(req) => Some(handle_call_tool(state, req).await),
         other => {
             // Unknown / unsupported method lands here (CustomRequest catch-all
-            // plus resources/*, prompts/*, tasks/*, logging, completion…).
+            // plus resources/*, prompts/*, tasks/*, logging, completion…), and
+            // so does a supported method whose params do not fit it, such as
+            // tools/call without params (issue #47).
             let method = other.method().to_string();
             record_method(&method);
+            let id = other.request_id().clone();
+            if SUPPORTED_METHODS.contains(&method.as_str()) {
+                tracing::debug!("MCP {method} with invalid params");
+                return Some(rpc_error(
+                    StatusCode::OK,
+                    RpcError::invalid_params().with_message(format!("Invalid params for {method}")),
+                    Some(id),
+                ));
+            }
             tracing::debug!("MCP method not supported: {method}");
-            Some(method_not_found_response(other.request_id().clone()))
+            Some(method_not_found_response(id))
         }
     }
 }
@@ -268,10 +474,9 @@ fn ok_response(id: RequestId, result: ResultFromServer) -> Response {
 }
 
 fn method_not_found_response(id: RequestId) -> Response {
-    let err = JsonrpcErrorResponse::new(RpcError::method_not_found(), Some(id));
     // Protocol-level failures ride in a 200: a well-formed request deserves a
     // correlated reply.
-    (StatusCode::OK, Json(json_rpc_error_body(&err))).into_response()
+    rpc_error(StatusCode::OK, RpcError::method_not_found(), Some(id))
 }
 
 /// Build a `KnotMcpHandler` over the existing `AppState` connections. Three
@@ -623,7 +828,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body = body_json(resp).await;
         assert_eq!(body["error"]["code"], -32700);
-        assert!(body["id"].is_null(), "parse error must carry id null");
+        assert_eq!(
+            body.get("id"),
+            Some(&serde_json::Value::Null),
+            "parse error must carry id null"
+        );
     }
 
     #[tokio::test]
@@ -773,6 +982,265 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ── Cycle 10: Origin, protocol version and invalid messages ──────
+
+    /// A router whose state allows `allowed` origins besides the loopback ones.
+    async fn mcp_app_allowing(allowed: &[&str]) -> Router {
+        let dir = TempDir::new().unwrap();
+        let (mut state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+        Arc::get_mut(&mut state)
+            .expect("the test state is not shared yet")
+            .mcp_allowed_origins = allowed.iter().map(|o| normalize_origin(o)).collect();
+        Router::new()
+            .route(
+                "/mcp",
+                post(mcp_post_handler)
+                    .get(mcp_get_handler)
+                    .delete(mcp_delete_handler),
+            )
+            .with_state(state)
+    }
+
+    fn request_with(
+        method: &str,
+        extra: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("accept", "application/json");
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        builder
+            .body(Body::from(serde_json::to_string(body).unwrap()))
+            .unwrap()
+    }
+
+    /// Issue #48: a page on another site, reaching the server through DNS
+    /// rebinding (its own name in Host), is refused on every method.
+    #[tokio::test]
+    async fn foreign_origin_is_403_on_every_method() {
+        let rebound = [
+            ("origin", "http://evil.example:3000"),
+            ("host", "evil.example:3000"),
+        ];
+        for method in ["POST", "GET", "DELETE"] {
+            let resp = mcp_app()
+                .await
+                .oneshot(request_with(method, &rebound, &tools_list_body()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("KNOT_SERVER_MCP_ALLOWED_ORIGINS"),
+                "{method}: {body}"
+            );
+        }
+        for origin in [
+            "null",
+            "http://localhost.evil.example",
+            "http://localhost@evil.example",
+            "http://127.0.0.1.evil.example:3000",
+            "file://",
+        ] {
+            let resp = mcp_app()
+                .await
+                .oneshot(request_with(
+                    "POST",
+                    &[("origin", origin)],
+                    &tools_list_body(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_origins_are_served() {
+        for origin in [
+            "http://localhost:6274",
+            "http://127.0.0.1:3000",
+            "https://[::1]:8443",
+            "HTTP://LOCALHOST",
+        ] {
+            let resp = mcp_app()
+                .await
+                .oneshot(request_with(
+                    "POST",
+                    &[("origin", origin)],
+                    &tools_list_body(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_origins_are_served() {
+        let app = mcp_app_allowing(&["https://Tools.Example.com/"]).await;
+        let resp = app
+            .clone()
+            .oneshot(request_with(
+                "POST",
+                &[("origin", "https://tools.example.com")],
+                &tools_list_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .oneshot(request_with(
+                "POST",
+                &[("origin", "http://tools.example.com")],
+                &tools_list_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "another scheme is another origin"
+        );
+
+        let resp = mcp_app_allowing(&["*"])
+            .await
+            .oneshot(request_with(
+                "POST",
+                &[("origin", "http://evil.example")],
+                &tools_list_body(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "* allows any origin");
+    }
+
+    /// Issue #46: an unsupported or invalid MCP-Protocol-Version is a 400.
+    #[tokio::test]
+    async fn unsupported_protocol_version_header_is_400() {
+        for version in ["1999-01-01", "not-a-version", ""] {
+            let resp = mcp_app()
+                .await
+                .oneshot(request_with(
+                    "POST",
+                    &[("mcp-protocol-version", version)],
+                    &tools_list_body(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{version:?}");
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], -32000, "{version:?}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("2025-11-25"),
+                "the error lists the supported revisions: {body}"
+            );
+        }
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let resp = mcp_app()
+            .await
+            .oneshot(request_with(
+                "POST",
+                &[("mcp-protocol-version", "1999-01-01")],
+                &notification,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "notification");
+    }
+
+    #[tokio::test]
+    async fn supported_or_absent_protocol_version_header_is_served() {
+        for version in ["2025-03-26", "2025-06-18", "2025-11-25"] {
+            let resp = mcp_app()
+                .await
+                .oneshot(request_with(
+                    "POST",
+                    &[("mcp-protocol-version", version)],
+                    &tools_list_body(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{version}");
+        }
+        // initialize negotiates the revision in its body, whatever the header.
+        let resp = mcp_app()
+            .await
+            .oneshot(request_with(
+                "POST",
+                &[("mcp-protocol-version", "1999-01-01")],
+                &initialize_body("2025-06-18"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await["result"]["protocolVersion"],
+            "2025-06-18"
+        );
+    }
+
+    /// Issue #47: valid JSON that is not a valid message is -32600, with the
+    /// message's id when it has a valid one; only a body that is not JSON is
+    /// -32700.
+    #[tokio::test]
+    async fn invalid_messages_are_invalid_request() {
+        let cases = [
+            (json!({"jsonrpc": "2.0", "id": 1}), json!(1)),
+            (
+                json!({"jsonrpc": "2.0", "id": null, "method": "tools/list"}),
+                json!(null),
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": true, "method": "tools/list"}),
+                json!(null),
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": 1.5, "method": "tools/list"}),
+                json!(null),
+            ),
+            (json!({"id": 4, "method": "tools/list"}), json!(4)),
+            (
+                json!({"jsonrpc": "1.0", "id": "a", "method": "tools/list"}),
+                json!("a"),
+            ),
+            (json!({"jsonrpc": "2.0", "id": 5, "method": 7}), json!(5)),
+            (json!("tools/list"), json!(null)),
+            (json!(42), json!(null)),
+        ];
+        for (message, id) in cases {
+            let (status, body) = post_json(mcp_app().await, &message).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(body["error"]["code"], -32600, "{message}: {body}");
+            assert_eq!(body["id"], id, "{message}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supported_method_with_invalid_params_is_invalid_params() {
+        for message in [
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}),
+        ] {
+            let (status, body) = post_json(mcp_app().await, &message).await;
+            assert_eq!(status, StatusCode::OK, "{message}");
+            assert_eq!(body["error"]["code"], -32602, "{message}: {body}");
+            assert_eq!(body["id"], 2, "{message}: {body}");
+        }
     }
 
     // ── Cycle 11: unit tests for the pure helpers ────────────────────
