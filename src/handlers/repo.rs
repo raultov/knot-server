@@ -18,7 +18,7 @@ use crate::registry::JobRequest;
     responses(
         (status = 200, description = "List of all registered repositories", body = RepoListResponse),
     ),
-    description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured.",
+    description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured. `last_full_rebuild_knot_version` is the knot version that last rebuilt a repository's index from scratch (a clean sync, or the clone after registration), null when unknown: use it to track which repositories still need the clean sync an upgrade note asks for. It records provenance only, not that the index is current.",
 )]
 pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response {
     let mut registry = state.registry.lock().unwrap();
@@ -39,7 +39,7 @@ pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response 
         (status = 200, description = "Repository details", body = RepoView),
         (status = 404, description = "Repository not found", body = ErrorResponse),
     ),
-    description = "Get detailed information about a single registered repository: its status, `last_error` (why the last job failed, until a job succeeds) and `resync_pending`. The webhook secret is never returned.",
+    description = "Get detailed information about a single registered repository: its status, `last_error` (why the last job failed, until a job succeeds), `resync_pending`, `clean_pending` and `last_full_rebuild_knot_version` (the knot version that last rebuilt its index from scratch, null when unknown). The webhook secret is never returned.",
 )]
 pub async fn get_repo_handler(
     State(state): State<Arc<AppState>>,
@@ -101,6 +101,7 @@ pub async fn register_repo_handler(
         last_error: None,
         pending_job: None,
         clean_generation: None,
+        last_full_rebuild_knot_version: None,
     };
 
     let registration = match registry.register(entry) {
@@ -340,6 +341,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -386,6 +388,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         }
     }
 
@@ -542,6 +545,40 @@ mod tests {
         assert_eq!(one["has_webhook_secret"], false);
     }
 
+    /// Issue #51: both routes report the knot version of the last rebuild,
+    /// as null while it is unknown.
+    #[tokio::test]
+    async fn test_repos_report_the_last_full_rebuild_knot_version() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+        for (id, version) in [("rebuilt", Some("1.24.2")), ("legacy", None)] {
+            let local_path = crate::models::repo_local_path(&state.workspace_dir, id);
+            let mut entry = indexed_entry(id, &format!("git@github.com:org/{id}.git"), &local_path);
+            entry.last_full_rebuild_knot_version = version.map(String::from);
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .add_or_replace(entry)
+                .unwrap();
+        }
+
+        let one =
+            json_body(get_repo_handler(State(state.clone()), Path("rebuilt".into())).await).await;
+        assert_eq!(one["last_full_rebuild_knot_version"], "1.24.2");
+        let all = json_body(list_repos_handler(State(state.clone())).await).await;
+        let legacy = all["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "legacy")
+            .unwrap();
+        assert_eq!(
+            legacy.get("last_full_rebuild_knot_version"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
     /// Issue #14: an `auth_type` that contradicts the URL is rejected before
     /// anything is stored or enqueued.
     #[tokio::test]
@@ -694,6 +731,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -739,6 +777,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry

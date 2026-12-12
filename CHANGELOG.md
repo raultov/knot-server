@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New gauges: `knot_indexing_stage_percent` (`repo_id`, `stage`), `knot_indexing_total_entities`, `knot_indexing_relationships_created` and `knot_indexing_total_relationships`.
   - The `/graph` repository dropdown shows the stage and its percentage, e.g. `my-repo (entities 97%)`, where it showed `my-repo (indexing 88%)`.
   - In a cluster, a job run by a node on 0.16.1 or earlier reports `0` for the new fields. The dropdown falls back to the overall percentage when the answering node lacks them.
+- **`last_full_rebuild_knot_version` on `GET /api/repos` and `GET /api/repos/{id}`** ([#51](https://github.com/raultov/knot-server/issues/51)). It holds the knot version that last rebuilt a repository's index from scratch, so an operator working through an upgrade note can see which repositories still need a clean sync. `last_indexed` cannot tell, since incremental syncs advance it too.
+  - It is recorded only when a rebuild from scratch succeeds, judged by what the job actually ran: a clean pass, or a fresh clone or local mirror whose wipe of both stores and the checkout was confirmed. That includes a sync that falls back to a fresh clone. To support this, the cleanup reports whether it removed everything; a database or directory it could not remove means no rebuild is recorded.
+  - It is cleared when a rebuild starts deleting the index, so a rebuild that fails, or a server killed during one, leaves `null`.
+  - Incremental syncs, re-registrations and failures before the wipe keep it.
+  - `null` means unknown, which includes every repository indexed before this version. A node on 0.16.1 or earlier drops the field when it rewrites the registry. It records provenance only, not that the index is current.
 - **`/graph` logs panel** ([#45](https://github.com/raultov/knot-server/issues/45)):
   - Each line shows the date as well as the time, `MM/DD/YYYY HH:MM:SS.mmm`, in the browser's time zone. The terminal keeps ISO 8601 UTC.
   - The panel opens or stays closed on reload as it was left, remembered in `localStorage`. A panel restored open connects to the log stream.

@@ -100,6 +100,12 @@ pub struct RepoEntry {
     /// a clean sync requested meanwhile, or one whose job failed, runs again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_generation: Option<u64>,
+    /// The knot version of the last job that rebuilt the index from scratch
+    /// and succeeded (issue #51): a clean pass, or a fresh clone or local
+    /// mirror whose wipe was confirmed. Cleared when such a rebuild starts,
+    /// so a rebuild that fails leaves it unset; kept by incremental syncs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_full_rebuild_knot_version: Option<String>,
 }
 
 /// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
@@ -125,6 +131,14 @@ pub struct RepoView {
     /// rebuilds the index from every file. It stays `true` after a failed
     /// clean pass, which the next job retries.
     pub clean_pending: bool,
+    /// The knot version that last rebuilt the repository's index from
+    /// scratch: a clean sync, or a clone after registration. `null` when
+    /// unknown: no rebuild has completed since this field was introduced,
+    /// one is running, or the last one failed. Provenance only: a later
+    /// incremental sync, or a node running another version, may have
+    /// indexed files since.
+    #[schema(example = "1.24.2")]
+    pub last_full_rebuild_knot_version: Option<String>,
 }
 
 impl RepoEntry {
@@ -157,6 +171,7 @@ impl From<&RepoEntry> for RepoView {
             last_error: entry.last_error.clone(),
             resync_pending: entry.pending_job.is_some(),
             clean_pending: entry.clean_generation.is_some(),
+            last_full_rebuild_knot_version: entry.last_full_rebuild_knot_version.clone(),
         }
     }
 }
@@ -626,6 +641,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -797,6 +813,7 @@ mod tests {
             last_error: Some("boom".into()),
             pending_job: Some(JobKind::Pull),
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

@@ -302,35 +302,59 @@ async fn verify_source_before_wipe(
 
 /// Wipe databases and local directory before the git action when the plan
 /// requires it. Runs under the file lock so no re-registration race can occur.
+/// Returns whether it wiped both, so that the job rebuilds the index from
+/// scratch (issue #51); `false` when the plan keeps them or a step failed.
 async fn wipe_before_action(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     job_plan: &plan::JobPlan,
     job: &IndexJob,
-) {
-    if job_plan.wipe_before {
-        tracing::info!(
-            "Worker: wiping databases + local dir for '{}' before {:?} (job {:?})",
-            repo.id,
-            job_plan.action,
-            job
+) -> bool {
+    if !job_plan.wipe_before {
+        return false;
+    }
+    tracing::info!(
+        "Worker: wiping databases + local dir for '{}' before {:?} (job {:?})",
+        repo.id,
+        job_plan.action,
+        job
+    );
+    forget_full_rebuild(state, repo);
+    let wiped = crate::cleanup::cleanup_repo_artifacts(
+        state,
+        &repo.id,
+        Some(&repo.url),
+        CleanupScope {
+            databases: true,
+            local_dir: true,
+            progress: false,
+        },
+    )
+    .await;
+    if let Ok(mut registry) = state.registry.lock()
+        && let Err(e) = registry.clear_last_indexed(&repo.id)
+    {
+        tracing::warn!("Failed to clear last_indexed for '{}': {e}", repo.id);
+    }
+    if !wiped {
+        tracing::warn!(
+            "Worker: the wipe of '{}' was incomplete; its next index is not recorded as a rebuild",
+            repo.id
         );
-        crate::cleanup::cleanup_repo_artifacts(
-            state,
-            &repo.id,
-            Some(&repo.url),
-            CleanupScope {
-                databases: true,
-                local_dir: true,
-                progress: false,
-            },
-        )
-        .await;
-        if let Ok(mut registry) = state.registry.lock()
-            && let Err(e) = registry.clear_last_indexed(&repo.id)
-        {
-            tracing::warn!("Failed to clear last_indexed for '{}': {e}", repo.id);
-        }
+    }
+    wiped
+}
+
+/// Forget which knot version last rebuilt `repo`'s index, as a job starts
+/// deleting it (issue #51).
+fn forget_full_rebuild(state: &Arc<crate::models::AppState>, repo: &RepoEntry) {
+    if let Ok(mut registry) = state.registry.lock()
+        && let Err(e) = registry.forget_full_rebuild(&repo.id)
+    {
+        tracing::warn!(
+            "Failed to clear last_full_rebuild_knot_version for '{}': {e}",
+            repo.id
+        );
     }
 }
 
@@ -526,12 +550,22 @@ async fn run_pipeline_with_progress(
 }
 
 /// Record the successful job, and enqueue the job requested while it ran.
-fn mark_indexed(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyhow::Result<()> {
+/// `rebuilt` says whether it rebuilt the index from scratch, which records
+/// this build's knot version (issue #51).
+fn mark_indexed(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+    rebuilt: bool,
+) -> anyhow::Result<()> {
     let pending = state
         .registry
         .lock()
         .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?
-        .complete_job(&repo.id, repo.clean_generation)?;
+        .complete_job(
+            &repo.id,
+            repo.clean_generation,
+            rebuilt.then_some(env!("KNOT_VERSION")),
+        )?;
     crate::metrics::set_last_success(&repo.id);
     match pending {
         Some(kind) => {
@@ -577,12 +611,14 @@ pub(crate) fn clean_plan(repo: &RepoEntry) -> Result<plan::JobPlan, String> {
 /// file from an empty state. The state goes first, so that whatever fails
 /// next, the next run indexes every file. The checkout and `last_indexed`
 /// stay, so a job failing from here on leaves the repository in `error` with
-/// its checkout, and its clean sync pending for the next job.
+/// its checkout, and its clean sync pending for the next job. The knot
+/// version of the last rebuild is forgotten first (issue #51).
 async fn start_clean_pass(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
 ) -> anyhow::Result<knot::pipeline::state::IndexState> {
     use anyhow::Context as _;
+    forget_full_rebuild(state, repo);
     knot::pipeline::state::IndexState::discard(&repo.local_path)?;
     crate::cleanup::delete_repo_data(&repo.id, &state.graph_db, &state.vector_db)
         .await
@@ -634,7 +670,7 @@ async fn process_repository(
         job_plan
     );
     verify_source_before_wipe(repo, &job_plan).await?;
-    wipe_before_action(state, repo, &job_plan, job).await;
+    let wiped = wipe_before_action(state, repo, &job_plan, job).await;
 
     // 3. Execute the git phase (status was set to Cloning/Pulling by worker_loop)
     run_git_phase(repo, &job_plan.action).await?;
@@ -666,8 +702,10 @@ async fn process_repository(
     // 6. Run the indexing pipeline
     run_pipeline_with_progress(state, repo, &knot_cfg, &mut index_state).await?;
 
-    // 7. Mark Indexed
-    mark_indexed(state, repo)?;
+    // 7. Mark Indexed. A clean pass deletes the index or fails the job, and a
+    //    confirmed wipe leaves no index or saved state behind: either way the
+    //    pipeline rebuilt the index from every file.
+    mark_indexed(state, repo, clean || wiped)?;
     tracing::info!("Worker: job completed for '{}'", repo.id);
     Ok(())
 }
@@ -1164,6 +1202,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
 
         state
@@ -1290,6 +1329,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -1340,6 +1380,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -1389,6 +1430,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -1537,6 +1579,7 @@ mod tests {
             last_error: None,
             pending_job: None,
             clean_generation: None,
+            last_full_rebuild_knot_version: None,
         };
         state
             .registry
@@ -1750,7 +1793,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
 
-        mark_indexed(&state, &repo).unwrap();
+        mark_indexed(&state, &repo, false).unwrap();
         let job = job_rx.try_recv().expect("one Pull after the job");
         assert!(matches!(job, IndexJob::Pull { .. }));
         assert!(job_rx.try_recv().is_err(), "exactly one extra job");
@@ -1793,7 +1836,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.url, "https://invalid.example/new/moved.git");
 
-        mark_indexed(&state, &repo).unwrap();
+        mark_indexed(&state, &repo, false).unwrap();
         let job = job_rx.try_recv().expect("the Clone after the job");
         assert!(matches!(job, IndexJob::Clone { .. }));
         assert!(matches!(
@@ -2096,17 +2139,83 @@ mod tests {
             .unwrap();
 
         post_sync(&state, "again", true).await;
-        mark_indexed(&state, &repo).unwrap();
+        mark_indexed(&state, &repo, true).unwrap();
         let job = job_rx.try_recv().expect("the clean pass after the job");
         assert_eq!(registry_entry(&state, "again").clean_generation, Some(2));
 
         assert!(claim_queued_job(&state, "again", &job).is_some());
         let claimed = registry_entry(&state, "again");
         assert!(clean_pass_plan(&claimed, &job).is_some());
-        mark_indexed(&state, &claimed).unwrap();
+        mark_indexed(&state, &claimed, true).unwrap();
         let entry = registry_entry(&state, "again");
         assert_eq!(entry.clean_generation, None);
         assert_eq!(entry.status, RepoStatus::Indexed);
+        assert_eq!(
+            entry.last_full_rebuild_knot_version.as_deref(),
+            Some(env!("KNOT_VERSION"))
+        );
+    }
+
+    /// Issue #51: a wipe that starts forgets the version of the last
+    /// rebuild, whether it completes or not; a plan that keeps the index
+    /// leaves it alone.
+    #[tokio::test]
+    async fn test_wipe_before_action_forgets_the_last_rebuild() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let mut repo = make_test_repo("rebuilt", &workspace.join("rebuilt"), RepoStatus::Cloning);
+        repo.last_full_rebuild_knot_version = Some("1.0.0".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        let job = IndexJob::Pull {
+            repo_id: "rebuilt".into(),
+        };
+
+        let keep = decide_job_plan(&job, true, false);
+        assert!(!wipe_before_action(&state, &repo, &keep, &job).await);
+        assert_eq!(
+            registry_entry(&state, "rebuilt")
+                .last_full_rebuild_knot_version
+                .as_deref(),
+            Some("1.0.0"),
+            "an incremental pull keeps it"
+        );
+
+        // The test state's databases are unreachable, so the wipe is
+        // incomplete: the job must not count as a rebuild.
+        let wipe = decide_job_plan(&job, false, false);
+        assert!(!wipe_before_action(&state, &repo, &wipe, &job).await);
+        assert_eq!(
+            registry_entry(&state, "rebuilt").last_full_rebuild_knot_version,
+            None
+        );
+    }
+
+    /// Issue #51: a local directory that is not the repository's own is not
+    /// removed, so the wipe is not confirmed.
+    #[tokio::test]
+    async fn test_cleanup_reports_a_local_dir_it_keeps() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let only_dir = CleanupScope {
+            databases: false,
+            local_dir: true,
+            progress: false,
+        };
+        std::fs::create_dir_all(workspace.join("mine")).unwrap();
+        assert!(crate::cleanup::cleanup_repo_artifacts(&state, "mine", None, only_dir).await);
+        assert!(!workspace.join("mine").exists());
+        assert!(
+            crate::cleanup::cleanup_repo_artifacts(&state, "absent", None, only_dir).await,
+            "nothing to remove is removed"
+        );
+        assert!(!crate::cleanup::cleanup_repo_artifacts(&state, "..", None, only_dir).await);
     }
 
     #[tokio::test]

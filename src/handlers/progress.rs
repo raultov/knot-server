@@ -386,6 +386,7 @@ mod tests {
                 last_error: None,
                 pending_job: None,
                 clean_generation: None,
+                last_full_rebuild_knot_version: None,
             };
             state
                 .registry

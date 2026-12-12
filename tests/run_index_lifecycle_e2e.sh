@@ -384,6 +384,20 @@ clean_sync() {
     curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/repos/$1/sync?clean=true"
 }
 
+# The knot version the server at $BASE_URL is built with (/metrics).
+knot_lib_version() {
+    curl -sf "$BASE_URL/metrics" | sed -n 's/^knot_build_info{.*knot_version="\([^"]*\)".*/\1/p' | head -1
+}
+
+# set_rebuild_version <repo> <version>: record <version> as the last full
+# rebuild of <repo> in $CLEAN_WS's registry, under the registry's lock.
+set_rebuild_version() {
+    flock "$CLEAN_WS/repos.json.lock" sh -c 'jq --arg id "$1" --arg v "$2" \
+        "(.repositories[] | select(.id == \$id)).last_full_rebuild_knot_version = \$v" \
+        "$3/repos.json" > "$3/repos.json.e2e" && mv "$3/repos.json.e2e" "$3/repos.json"' \
+        sh "$1" "$2" "$CLEAN_WS"
+}
+
 stop_side_server() {
     kill "$SIDE_PID" 2>/dev/null || true
     wait "$SIDE_PID" 2>/dev/null || true
@@ -1186,9 +1200,17 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     else
         fail "the repository is indexed (got: $REGISTERED)"
     fi
+    # #51: the knot version of the last rebuild from scratch.
+    KNOT_LIB_VERSION=$(knot_lib_version)
+    expect "$KNOT_LIB_VERSION" != "" "/metrics names the knot version"
+    expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
+        "the clone after registration records knot $KNOT_LIB_VERSION as the last full rebuild"
+    set_rebuild_version cleanrepo 0.0.0-seeded
     seed_stale cleanrepo
     if sync_and_wait cleanrepo; then
         expect_in_stores cleanrepo stale_ghost 1 "a plain sync leaves a stale entity"
+        expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = 0.0.0-seeded \
+            "a plain sync keeps the version of the last full rebuild"
     else
         fail "a plain sync completes"
     fi
@@ -1205,6 +1227,8 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     expect_in_stores cleanrepo clean_unchanged 1 "an unchanged file is rebuilt"
     expect_in_stores cleanrepo clean_filler_300 1 "every file is rebuilt"
     expect "$(repo_field cleanrepo clean_pending)" = false "no clean sync is left pending"
+    expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
+        "the clean sync records knot $KNOT_LIB_VERSION as the last full rebuild"
     expect_kept "$CLEAN_WS/cleanrepo/.git/clean-marker"
     expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the job ran a clean pass"
     BEFORE=$(repo_field cleanrepo last_indexed)
@@ -1227,8 +1251,10 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     kill -9 "$SIDE_PID" 2>/dev/null || true
     wait "$SIDE_PID" 2>/dev/null || true
     SIDE_PID=""
-    expect "$(jq -r '.repositories[] | select(.id == "cleanrepo") | "\(.status) \(.clean_generation != null)"' \
-        "$CLEAN_WS/repos.json")" = "indexing true" "the server was killed during the rebuild"
+    expect "$(jq -r '.repositories[] | select(.id == "cleanrepo")
+        | "\(.status) \(.clean_generation != null) \(.last_full_rebuild_knot_version)"' \
+        "$CLEAN_WS/repos.json")" = "indexing true null" \
+        "the server was killed during the rebuild, which had forgotten the last full rebuild"
     if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-clean-2.log" \
         KNOT_SERVER_ALLOW_CLEAN_SYNC=true && wait_indexed cleanrepo "$BEFORE"; then
         pass "the restarted server completes the rebuild"
@@ -1237,6 +1263,8 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     fi
     expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the restart ran the clean pass again"
     expect "$(repo_field cleanrepo clean_pending)" = false "no clean sync is left pending after the restart"
+    expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
+        "the resumed rebuild records the last full rebuild"
     expect_in_stores cleanrepo clean_unchanged 1 "the resumed rebuild indexed every file"
     expect_kept "$CLEAN_WS/cleanrepo/.git/clean-marker"
 
@@ -1253,6 +1281,8 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
         expect "$(repo_field cleanbranch last_error)" != null "the failure is reported"
         expect "$(repo_field cleanbranch clean_pending)" = true "the clean sync stays pending"
         expect "$(repo_field cleanbranch last_indexed)" != null "the repository is still indexed"
+        expect "$(repo_field cleanbranch last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
+            "a clean sync failing before its wipe keeps the last full rebuild"
         expect_in_stores cleanbranch branch_probe 1 "the index is kept"
         expect_kept "$CLEAN_WS/cleanbranch/a.py" "$CLEAN_WS/cleanbranch/.git/HEAD"
         mv "$CLEAN_WS/cleanbranch/.git" "$CLEAN_WS/cleanbranch/.git-away"

@@ -80,6 +80,7 @@ pub(crate) fn make_test_repo(
         last_error: None,
         pending_job: None,
         clean_generation: None,
+        last_full_rebuild_knot_version: None,
     }
 }
 
@@ -894,6 +895,7 @@ mod tests {
                     last_error: None,
                     pending_job: None,
                     clean_generation: None,
+                    last_full_rebuild_knot_version: None,
                 })
                 .unwrap();
         }
@@ -945,6 +947,7 @@ mod tests {
                 last_error: None,
                 pending_job: None,
                 clean_generation: None,
+                last_full_rebuild_knot_version: None,
             })
             .unwrap();
     }

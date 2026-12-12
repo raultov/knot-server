@@ -49,7 +49,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >
 > Upgrade every node of a cluster first, then rebuild each such repository with a
 > [clean sync](#-clean-sync) (`POST /api/repos/{id}/sync?clean=true`, which needs
-> `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`). Until then, a sync re-indexes only the files
+> `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`). `GET /api/repos` shows each repository's
+> `last_full_rebuild_knot_version`, so you can see which ones are done. Until then, a sync re-indexes only the files
 > that changed, so the index mixes old and new names. Search and callers return
 > partial results for a repository while its rebuild runs.
 > The `[Progress]` log lines change format, so update anything that parses them
@@ -173,6 +174,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.24.2"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, one is running, or the last one failed. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its local workspace. (No request body required).
 
 ### 🔄 Indexing & Webhooks

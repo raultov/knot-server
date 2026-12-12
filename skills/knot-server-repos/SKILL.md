@@ -30,6 +30,7 @@ Each repository carries:
 | `last_error` | Why the last job failed, until a later job succeeds |
 | `resync_pending` | A sync was requested while a job was running; it runs when the job ends |
 | `clean_pending` | A clean sync has not completed yet; the next job rebuilds the index from every file |
+| `last_full_rebuild_knot_version` | knot version of the last rebuild from scratch (clean sync, or the clone of a registration); `null` when unknown, while one runs or after one failed |
 | `has_webhook_secret` | Whether a webhook secret is set (the secret itself is never returned) |
 
 Only `indexed` repositories return complete results from the MCP tools.
@@ -108,6 +109,13 @@ the user first.
 - `409`: no checkout to rebuild from (or not in the workspace): re-register instead.
 - `clean_pending` stays `true` until a clean pass succeeds. A failed one is retried by
   the next job; fix the cause in `last_error` and sync again.
+- After an upgrade note asks for clean syncs, the repositories whose
+  `last_full_rebuild_knot_version` is not the new knot version still need one:
+
+  ```bash
+  curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
+    | jq -r '.repositories[] | "\(.id) \(.last_full_rebuild_knot_version // "unknown")"'
+  ```
 
 ## Delete
 
