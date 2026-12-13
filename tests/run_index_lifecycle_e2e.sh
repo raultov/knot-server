@@ -1251,15 +1251,20 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     fi
 
     # Killed once the clean pass has deleted the index: the restart resumes it.
-    # knot deletes it, then logs the files it will parse (#54).
+    # knot deletes it before parsing (#54).
     BEFORE=$(repo_field cleanrepo last_indexed)
-    LOG_FROM=$(wc -l < "$SERVER_LOG")
     sleep 1
     expect "$(clean_sync cleanrepo)" = 202 "a second clean sync answers 202"
+    REBUILDING=no
     for _ in $(seq 1 600); do
-        tail -n "+$((LOG_FROM + 1))" "$SERVER_LOG" | grep -q "Will parse and index" && break
+        if curl -sf "$BASE_URL/api/repos/cleanrepo/progress" |
+            jq -e '.stage | IN("parsing", "ingesting", "resolving_references")' >/dev/null 2>&1; then
+            REBUILDING=yes
+            break
+        fi
         sleep 0.1
     done
+    expect "$REBUILDING" = yes "the clean pass deleted the index and is rebuilding it"
     kill -9 "$SIDE_PID" 2>/dev/null || true
     wait "$SIDE_PID" 2>/dev/null || true
     SIDE_PID=""
@@ -1461,11 +1466,12 @@ if start_side_server $((SERVER_PORT + 6)) "$FIXTURE_DIR" "$DEL_WS" "$SUITE_DIR/s
     expect "$INGESTING" = yes "the sync is ingesting"
     expect "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE_URL/api/repos/$DEL_ID")" = 200 \
         "the DELETE answers 200 while the sync runs"
+    # Logged once the job's cleanup is done.
     for _ in $(seq 1 300); do
-        grep -q "'$DEL_ID' was deleted while its job ran" "$SERVER_LOG" && break
+        grep -q "'$DEL_ID' was deleted while its job ran: removed what it wrote" "$SERVER_LOG" && break
         sleep 0.5
     done
-    expect "$(grep -c "'$DEL_ID' was deleted while its job ran" "$SERVER_LOG")" = 1 \
+    expect "$(grep -c "'$DEL_ID' was deleted while its job ran: removed what it wrote" "$SERVER_LOG")" = 1 \
         "the job, once it ended, removed what it wrote"
     expect "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/repos/$DEL_ID")" = 404 "the repository is gone"
     expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: '$DEL_ID'}) RETURN count(e)")" = 0 "no entity is left in Neo4j"
