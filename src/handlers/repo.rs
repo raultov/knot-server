@@ -231,7 +231,9 @@ fn validate_register_request(
         (status = 200, description = "Repository deleted successfully", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = ErrorResponse),
     ),
-    description = "Delete a repository and clean up its databases and local files.",
+    description = "Delete a repository and clean up its databases and local files. \
+        When a job of the repository is running, on this node or another, the node running \
+        it removes what the job wrote once it ends.",
 )]
 #[tracing::instrument(name = "delete_repo", skip_all, fields(repo_id = %id))]
 pub async fn delete_repo_handler(
@@ -282,10 +284,19 @@ pub async fn delete_repo_handler(
 }
 
 /// Remove the repository's lock file on delete. It lives outside the local
-/// directory, so the cleanup above no longer takes it along; a leftover file
-/// would keep the scheduler from picking up a re-registered `Pending` repo.
+/// directory, so the cleanup above no longer takes it along. A lock file a
+/// running job holds stays: unlinked, a re-registration's job would lock a
+/// new file at the same path while that job still writes. The job removes
+/// it, with what it wrote, once it ends (issue #52).
 fn remove_repo_lock_file(state: &AppState, id: &str) {
     let lock_path = crate::locking::repo_lock_path(std::path::Path::new(&state.workspace_dir), id);
+    if crate::locking::is_lock_held(&lock_path) {
+        tracing::info!(
+            "A job of '{}' is running: the node running it removes what it writes once it ends",
+            id
+        );
+        return;
+    }
     if let Err(e) = std::fs::remove_file(&lock_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -797,6 +808,35 @@ mod tests {
             !lock_path.exists(),
             "lock file should be removed after delete"
         );
+    }
+
+    /// Issue #52: the lock file of a running job stays, so that no other
+    /// job can lock the same path while it writes; the job removes it.
+    #[tokio::test]
+    async fn test_delete_keeps_the_lock_file_of_a_running_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let entry = crate::handlers::tests_common::make_test_repo(
+            "running",
+            &workspace.join("running"),
+            crate::models::RepoStatus::Indexing,
+        );
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(entry)
+            .unwrap();
+        let lock_path = crate::locking::repo_lock_path(&workspace, "running");
+        let held = crate::locking::acquire_file_lock(&lock_path).unwrap();
+
+        let response = delete_repo_handler(State(state.clone()), Path("running".into())).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(state.registry.lock().unwrap().get("running").is_none());
+        assert!(lock_path.exists(), "the running job's lock file stays");
+        drop(held);
     }
 
     /// Issue #34: a repository an earlier version registered under `.` or
