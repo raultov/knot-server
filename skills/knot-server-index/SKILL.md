@@ -17,8 +17,11 @@ knot-server runs on (default `3000`), export `KNOT_SERVER_URL` and retry.
 ## 1. Check the server
 
 ```bash
-curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/health" | jq '{status, workspace_dir}'
+curl -sS "${KNOT_SERVER_URL:-http://localhost:3000}/api/health" | jq '{status, neo4j, qdrant, workspace_dir}'
 ```
+
+If `status` is `degraded`, Neo4j or Qdrant does not answer (`neo4j_error` /
+`qdrant_error` say why) and indexing would fail: stop and tell the user.
 
 ## 2. Find out whether this directory is registered
 

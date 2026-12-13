@@ -757,8 +757,8 @@ if [ "$INDEXED_OK" = "true" ]; then
     # Test G: Health endpoint
     echo -e "\n${CYAN}Test G: Health endpoint${NC}"
     HEALTH=$(curl -sf "$BASE_URL/api/health")
-    if echo "$HEALTH" | jq -e '.status == "ok"' > /dev/null 2>&1; then
-        echo -e "${GREEN}PASS${NC} — health check returns ok"
+    if echo "$HEALTH" | jq -e '.status == "ok" and .neo4j == "ok" and .qdrant == "ok"' > /dev/null 2>&1; then
+        echo -e "${GREEN}PASS${NC} — health check returns ok, Neo4j and Qdrant answering (#53)"
         REPO_COUNT=$(echo "$HEALTH" | jq -r '.repositories_total')
         echo "  Repositories: $REPO_COUNT"
     else

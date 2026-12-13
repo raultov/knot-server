@@ -618,24 +618,32 @@ pub(crate) fn clean_plan(repo: &RepoEntry) -> Result<plan::JobPlan, String> {
 }
 
 /// Start a clean pass (issue #44), once the fetch has succeeded: delete the
-/// repository's saved state, then its index from both stores, and index every
-/// file from an empty state. The state goes first, so that whatever fails
-/// next, the next run indexes every file. The checkout and `last_indexed`
-/// stay, so a job failing from here on leaves the repository in `error` with
-/// its checkout, and its clean sync pending for the next job. The knot
-/// version of the last rebuild is forgotten first (issue #51).
+/// repository's saved state and its `:Repository` node, and index every file
+/// from an empty state. The state goes first, so that whatever fails next,
+/// the next run indexes every file. The checkout and `last_indexed` stay, so
+/// a job failing from here on leaves the repository in `error` with its
+/// checkout, and its clean sync pending for the next job. The knot version
+/// of the last rebuild is forgotten first (issue #51).
+///
+/// The entities and points are left to knot's clean run (`clean = true`),
+/// which keeps the edges other repositories hold into them through its wipe
+/// (knot 1.25.0, #54), and fails before ingesting anything when that wipe
+/// fails, as this pass must (#44).
 async fn start_clean_pass(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
 ) -> anyhow::Result<knot::pipeline::state::IndexState> {
     use anyhow::Context as _;
+    use knot::db::graph::DeleteExt as _;
     forget_full_rebuild(state, repo)?;
     knot::pipeline::state::IndexState::discard(&repo.local_path)?;
-    crate::cleanup::delete_repo_data(&repo.id, &state.graph_db, &state.vector_db)
+    state
+        .graph_db
+        .delete_repository(&repo.id)
         .await
-        .context("clean pass: deleting the repository's index")?;
+        .context("clean pass: deleting the repository's :Repository node")?;
     tracing::info!(
-        "Worker: clean pass for '{}': index deleted, rebuilding it from every file",
+        "Worker: clean pass for '{}': saved state deleted, rebuilding the index from every file",
         repo.id
     );
     Ok(knot::pipeline::state::IndexState::default())
@@ -644,6 +652,70 @@ async fn start_clean_pass(
 /// The error of a job that refuses to touch `repo`'s directory.
 fn refusal(repo: &RepoEntry, reason: &str) -> anyhow::Error {
     anyhow::anyhow!("refusing to process '{}': {reason}", repo.id)
+}
+
+/// Whether `repo_id` is no longer registered: it was deleted while its job
+/// ran. A registry that cannot be read counts as still holding it, so that
+/// nothing is removed on a doubt.
+fn deleted_meanwhile(state: &Arc<crate::models::AppState>, repo_id: &str) -> bool {
+    let registered = state
+        .registry
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {e}"))
+        .and_then(|registry| registry.is_registered(repo_id));
+    match registered {
+        Ok(registered) => !registered,
+        Err(e) => {
+            tracing::warn!("Worker: cannot tell whether '{repo_id}' is still registered: {e:#}");
+            false
+        }
+    }
+}
+
+/// Remove what the job of a repository deleted while it ran has written
+/// (issue #52). The DELETE cleaned up while the job was still writing, and
+/// left the lock file to the job; both go now, under the lock, the lock file
+/// last. `job_error` is how the job ended, if it failed.
+async fn remove_deleted_repository(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+    lock_path: &Path,
+    job_error: Option<anyhow::Error>,
+) {
+    if let Some(e) = job_error {
+        tracing::info!(
+            "Worker: the job of '{}', deleted since, ended with: {e:#}",
+            repo.id
+        );
+    }
+    let mut removed = crate::cleanup::cleanup_repo_artifacts(
+        state,
+        &repo.id,
+        Some(&repo.url),
+        CleanupScope {
+            databases: true,
+            local_dir: true,
+            progress: true,
+        },
+    )
+    .await;
+    if let Err(e) = std::fs::remove_file(lock_path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("Failed to remove lock file {}: {e}", lock_path.display());
+        removed = false;
+    }
+    if removed {
+        tracing::info!(
+            "Worker: '{}' was deleted while its job ran: removed what it wrote",
+            repo.id
+        );
+    } else {
+        tracing::warn!(
+            "Worker: '{}' was deleted while its job ran: part of what it wrote could not be removed",
+            repo.id
+        );
+    }
 }
 
 async fn process_repository(
@@ -660,6 +732,27 @@ async fn process_repository(
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
         return Ok(());
     };
+    // A repository deleted before the lock was taken is not fetched at all.
+    let result = if deleted_meanwhile(state, &repo.id) {
+        Ok(())
+    } else {
+        run_locked_job(repo, state, job).await
+    };
+    // A repository deleted meanwhile is removed whatever the job's outcome:
+    // its pipeline kept writing after the DELETE cleaned up (issue #52).
+    if deleted_meanwhile(state, &repo.id) {
+        remove_deleted_repository(state, repo, &lock_path, result.err()).await;
+        return Ok(());
+    }
+    result
+}
+
+/// The steps of a job that run under the repository lock.
+async fn run_locked_job(
+    repo: &RepoEntry,
+    state: &Arc<crate::models::AppState>,
+    job: &IndexJob,
+) -> anyhow::Result<()> {
     // Again under the lock, which may have taken a while: the source may
     // have been moved into the repository's directory meanwhile (issue #37).
     crate::models::check_source_outside(&repo.url, Path::new(&repo.local_path))
@@ -904,6 +997,9 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A job whose repository is no longer registered (deleted since the
+    /// worker took it, issue #52) fails before cloning anything, and leaves
+    /// nothing of the repository behind.
     #[tokio::test]
     async fn test_process_repository_nonexistent_skips() {
         let dir = TempDir::new().unwrap();
@@ -917,6 +1013,7 @@ mod tests {
             &workspace.join("nonexistent"),
             RepoStatus::Indexed,
         );
+        register_then_delete(&state, &repo);
 
         let result = process_repository(
             &repo,
@@ -926,7 +1023,9 @@ mod tests {
             },
         )
         .await;
-        assert!(result.is_err());
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!workspace.join("nonexistent").exists());
+        assert!(!repo_lock_path(&workspace, "nonexistent").exists());
     }
 
     /// Issue #34: an entry whose local path is not its own directory in the
@@ -1726,6 +1825,75 @@ mod tests {
         assert!(mirror.join("a.py").is_file());
     }
 
+    /// Issue #52: the job of a repository deleted while it ran removes what
+    /// it wrote, the local dir and the lock file the DELETE left included,
+    /// even for a repository indexed before.
+    #[tokio::test]
+    async fn test_job_of_a_repository_deleted_meanwhile_removes_what_it_wrote() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("worktree");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.py"), "def f():\n    return 1\n").unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let local = PathBuf::from(crate::models::repo_local_path(&state.workspace_dir, "gone"));
+        // Taken by the worker while registered, deleted since, with what
+        // the job wrote in its local dir.
+        let mut repo = make_test_repo("gone", &local, RepoStatus::Pulling);
+        repo.url = src.to_string_lossy().into_owned();
+        repo.last_indexed = Some("2026-12-01T00:00:00Z".into());
+        register_then_delete(&state, &repo);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("a.py"), "written by the job").unwrap();
+        let lock_path = repo_lock_path(Path::new(&state.workspace_dir), "gone");
+
+        let result = process_repository(&repo, &state, &pull("gone")).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!local.exists(), "the local dir the job wrote is removed");
+        assert!(!lock_path.exists(), "the lock file is removed");
+        assert!(src.join("a.py").exists(), "the source is left alone");
+    }
+
+    /// Issue #52: a registry that cannot be read is no proof of a delete,
+    /// so the job removes nothing.
+    #[tokio::test]
+    async fn test_job_with_an_unreadable_registry_removes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("worktree");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.py"), "def f():\n    return 1\n").unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let local = PathBuf::from(crate::models::repo_local_path(&state.workspace_dir, "kept"));
+        let mut repo = make_test_repo("kept", &local, RepoStatus::Pulling);
+        repo.url = src.to_string_lossy().into_owned();
+        repo.last_indexed = Some("2026-12-01T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        std::fs::write(
+            workspace.join(crate::registry::REGISTRY_FILE),
+            "{ truncated",
+        )
+        .unwrap();
+
+        let result = process_repository(&repo, &state, &pull("kept")).await;
+
+        assert!(result.is_err(), "the job cannot record its result");
+        assert!(local.join("a.py").exists(), "the local dir is kept");
+    }
+
+    /// Register `repo`, then remove it as a DELETE does.
+    fn register_then_delete(state: &Arc<crate::models::AppState>, repo: &RepoEntry) {
+        let mut registry = state.registry.lock().unwrap();
+        registry.add_or_replace(repo.clone()).unwrap();
+        registry.remove(&repo.id).unwrap();
+    }
+
     /// Once the pre-clone wipe has run the old index is gone, so a later
     /// failure cleans up the partial clone as for a never-indexed repo.
     #[tokio::test]
@@ -2012,15 +2180,22 @@ mod tests {
 
     /// Issue #44: a clean pass fetches the existing checkout, and only then
     /// deletes the saved state and the index. A delete that fails (no
-    /// databases here) fails the job, which keeps the checkout and the
-    /// pending clean sync.
+    /// databases here) fails the job before any ingestion, which keeps the
+    /// checkout and the pending clean sync, and records no rebuild (#51).
     #[tokio::test]
     async fn test_clean_pass_fetches_then_starts_from_no_state() {
         let dir = TempDir::new().unwrap();
         let bare_url = create_bare_repo(dir.path());
         let workspace = dir.path().join("workspace");
         let state = create_test_state(&workspace).await;
-        let (repo, marker) = seed_clean_pending(&state, "cleanok", &bare_url);
+        let (mut repo, marker) = seed_clean_pending(&state, "cleanok", &bare_url);
+        repo.last_full_rebuild_knot_version = Some("0.0.0-seeded".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
         let seed = dir.path().join("seed");
         std::fs::write(seed.join("new.py"), "def fetched():\n    return 1\n").unwrap();
         commit_and_push(&seed);
@@ -2030,8 +2205,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("clean pass: deleting the repository's index"),
+            format!("{error:#}").contains("clean pass: deleting the repository's :Repository node"),
             "a failed delete fails the job: {error:#}"
+        );
+        assert!(
+            !state
+                .progress_trackers
+                .lock()
+                .unwrap()
+                .contains_key("cleanok"),
+            "the pipeline never started"
         );
         assert!(local.join("new.py").exists(), "the checkout was fetched");
         assert!(
@@ -2045,6 +2228,10 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Error);
         assert_eq!(entry.clean_generation, Some(1), "the next job retries it");
         assert!(entry.last_indexed.is_some());
+        assert_eq!(
+            entry.last_full_rebuild_knot_version, None,
+            "the pass forgot the last rebuild and recorded none"
+        );
         assert!(marker.exists(), "the failure keeps the checkout");
     }
 

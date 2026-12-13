@@ -102,8 +102,9 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/s
 Fetches the existing checkout, then deletes the repository's index and re-indexes
 every file, keeping the registration and webhook secret. Use it after a knot upgrade
 whose fixes only reach re-indexed files, or to drop stale entities a sync leaves.
-Search and callers are partial for the repository until it completes: confirm with
-the user first.
+Other repositories' calls into it are kept (knot-server 0.18.0); a re-registration
+drops them until each consumer is clean-synced. Search and callers are partial for
+the repository until it completes: confirm with the user first.
 
 - `403`: the server does not allow it; it needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.
 - `409`: no checkout to rebuild from (or not in the workspace): re-register instead.
@@ -124,7 +125,9 @@ curl -fsS -X DELETE "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID
 ```
 
 Removes the registry entry, the local checkout, the progress snapshot and its
-Qdrant and Neo4j data. Irreversible: confirm with the user first.
+Qdrant and Neo4j data. Irreversible: confirm with the user first. A job already
+running for it is not stopped: the node running it removes what it wrote once it
+ends. Wait for that before registering the same repository again.
 
 ## Diagnose a repository in `error`
 

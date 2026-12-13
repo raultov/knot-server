@@ -18,21 +18,21 @@ contain repository URLs, paths and git output.
 ## 1. Is the node up?
 
 ```bash
-curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/health" | jq
+curl -sS -w '\nHTTP %{http_code}\n' "${KNOT_SERVER_URL:-http://localhost:3000}/api/health"
 ```
 
-Returns `status`, `uptime_seconds`, `queue_capacity` (free slots in the indexing
-queue), `repositories_total`, `repositories_cloning`/`_pulling`/`_indexing`,
-`workspace_dir`, and the embedding setup: `embed_model`, `embed_dim`,
-`qdrant_collection`.
+Returns `status`, `neo4j` and `qdrant` (`ok` or `error`), `uptime_seconds`,
+`queue_capacity` (free slots in the indexing queue), `repositories_total`,
+`repositories_cloning`/`_pulling`/`_indexing`, `workspace_dir`, and the embedding
+setup: `embed_model`, `embed_dim`, `qdrant_collection`. Each request checks that
+Neo4j answers a query and that Qdrant holds the collection, within 3 s each
+(knot-server 0.18.0 and later; earlier versions always say `ok`).
 
 | Symptom | Meaning |
 |---|---|
 | connection refused / timeout | Server down or wrong host/port. |
-| HTTP 5xx | A proxy in front of the node, or the node itself, failed: read the logs. |
-
-`/api/health` does not probe Neo4j or Qdrant. Database problems show up as `db`
-errors in the logs (step 3) and as failed jobs (step 2).
+| HTTP 503, `status` is `degraded` | Neo4j or Qdrant does not answer: `neo4j_error` / `qdrant_error` say why. Jobs and queries fail until it is back. |
+| other HTTP 5xx | A proxy in front of the node, or the node itself, failed: read the logs. |
 | `queue_capacity` is `0` | Queue full: new jobs get `429`. Wait, or raise `KNOT_SERVER_QUEUE_CAPACITY`. |
 
 ## 2. What is being indexed?

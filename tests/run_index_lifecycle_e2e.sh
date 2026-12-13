@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # E2E index lifecycle tests for knot-server: how registrations and syncs
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
-# knot 1.22.0, issue #36; knot 1.23.0), and what the server makes of it
-# (issues #28-#31, #34, #35, #37-#39, #41-#44).
+# knot 1.22.0, issue #36; knot 1.23.0; knot 1.25.0, issue #54), and what the
+# server makes of it (issues #28-#31, #34, #35, #37-#39, #41-#44, #52).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -75,6 +75,16 @@
 #      clean pass deleted the index resumes the rebuild on restart. A clean
 #      sync whose fetch fails (deleted branch) keeps the index and checkout
 #      and stays pending, and one without a checkout answers 409.
+#  AC. On the same server, a clean sync of a library keeps the consumer's
+#      CALLS into it, and drops the one into a method it no longer declares
+#      (knot 1.25.0, knot#125, #54).
+#  AB. A nested Java class's method is qualified by, contained in and
+#      dispatched from its own class (knot#115, #50). An Outer.Zeta receiver
+#      and `extends Outer.Zeta` go through the imported Outer, and Python's
+#      Outer.Worker(1) calls Outer.Worker.__init__ (knot#126, knot#127).
+#  AD. On a sixth server ingesting one entity per batch, a repository deleted
+#      while its sync ingests: once the job ends, nothing of it is left in
+#      Neo4j, Qdrant or the workspace (#52).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1230,7 +1240,7 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
         "the clean sync records knot $KNOT_LIB_VERSION as the last full rebuild"
     expect_kept "$CLEAN_WS/cleanrepo/.git/clean-marker"
-    expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the job ran a clean pass"
+    expect "$(grep -c "clean pass for 'cleanrepo': saved state deleted" "$SERVER_LOG")" = 1 "the job ran a clean pass"
     BEFORE=$(repo_field cleanrepo last_indexed)
     sleep 1
     CODE=$(deliver_push cleanrepo "$CLEAN_SECRET" "$FIXTURE_DIR/push-clean.json")
@@ -1241,13 +1251,20 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     fi
 
     # Killed once the clean pass has deleted the index: the restart resumes it.
+    # knot deletes it before parsing (#54).
     BEFORE=$(repo_field cleanrepo last_indexed)
     sleep 1
     expect "$(clean_sync cleanrepo)" = 202 "a second clean sync answers 202"
+    REBUILDING=no
     for _ in $(seq 1 600); do
-        [ "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" -ge 2 ] && break
+        if curl -sf "$BASE_URL/api/repos/cleanrepo/progress" |
+            jq -e '.stage | IN("parsing", "ingesting", "resolving_references")' >/dev/null 2>&1; then
+            REBUILDING=yes
+            break
+        fi
         sleep 0.1
     done
+    expect "$REBUILDING" = yes "the clean pass deleted the index and is rebuilding it"
     kill -9 "$SIDE_PID" 2>/dev/null || true
     wait "$SIDE_PID" 2>/dev/null || true
     SIDE_PID=""
@@ -1261,7 +1278,7 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     else
         fail "the restarted server completes the rebuild"
     fi
-    expect "$(grep -c "clean pass for 'cleanrepo': index deleted" "$SERVER_LOG")" = 1 "the restart ran the clean pass again"
+    expect "$(grep -c "clean pass for 'cleanrepo': saved state deleted" "$SERVER_LOG")" = 1 "the restart ran the clean pass again"
     expect "$(repo_field cleanrepo clean_pending)" = false "no clean sync is left pending after the restart"
     expect "$(repo_field cleanrepo last_full_rebuild_knot_version)" = "$KNOT_LIB_VERSION" \
         "the resumed rebuild records the last full rebuild"
@@ -1295,6 +1312,58 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
     else
         fail "the repository on a branch is indexed (got: $REGISTERED)"
     fi
+
+    # ── Test AC: a clean sync of a library keeps its consumers' calls (knot 1.25.0, knot#125, #54) ──
+    echo -e "\n${CYAN}Test AC: a clean sync of a library keeps the calls other repositories make into it${NC}"
+    KL_SRC="$FIXTURE_DIR/keeplib-src"
+    KA_SRC="$FIXTURE_DIR/keepapp-src"
+    mkdir -p "$KL_SRC/src/main/java/com/acme/lib" "$KA_SRC/src/main/java/com/acme/app"
+    printf '<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>keep-lib</artifactId>\n  <version>1.0.0</version>\n</project>\n' \
+        > "$KL_SRC/pom.xml"
+    printf '<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>keep-app</artifactId>\n  <version>1.0.0</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.acme</groupId>\n      <artifactId>keep-lib</artifactId>\n      <version>1.0.0</version>\n    </dependency>\n  </dependencies>\n</project>\n' \
+        > "$KA_SRC/pom.xml"
+    printf 'package com.acme.lib;\n\npublic class Util {\n    public static int run() { return 1; }\n\n    public static int stop() { return 0; }\n}\n' \
+        > "$KL_SRC/src/main/java/com/acme/lib/Util.java"
+    printf 'package com.acme.app;\n\nimport com.acme.lib.Util;\n\npublic class App {\n    public int go() { return Util.run(); }\n\n    public int halt() { return Util.stop(); }\n}\n' \
+        > "$KA_SRC/src/main/java/com/acme/app/App.java"
+    make_bare keeplib
+    make_bare keepapp
+    KL_ID=$(register_repo "$FIXTURE_DIR/keeplib.git")
+    wait_indexed "$KL_ID" || exit 1
+    KA_ID=$(register_repo "$FIXTURE_DIR/keepapp.git")
+    wait_indexed "$KA_ID" || exit 1
+    echo "  registered '$KL_ID' and its consumer '$KA_ID'"
+    # The consumer's CALLS into the library, as "caller>callee".
+    keep_calls() {
+        neo4j_query_value "MATCH (s:Entity {repo_name: '$KA_ID'})-[:CALLS]->(t:Entity {repo_name: '$KL_ID'})
+            WITH s.name + '>' + t.name AS e ORDER BY e RETURN collect(e)"
+    }
+    run_callers() {
+        curl -sf --max-time 60 "$BASE_URL/api/callers?entity=com.acme.lib.Util.run" |
+            jq -r '[.calls[]? | "\(.name)@\(.repo_name)"] | join(",")'
+    }
+    expect "$(keep_calls)" = '["go>run","halt>stop"]' "the consumer calls the library"
+    BEFORE=$(repo_field "$KL_ID" last_indexed)
+    sleep 1
+    expect "$(clean_sync "$KL_ID")" = 202 "a clean sync of the library answers 202"
+    if wait_indexed "$KL_ID" "$BEFORE"; then
+        pass "the clean sync of the library completes"
+    else
+        fail "the clean sync of the library completes"
+    fi
+    expect "$(keep_calls)" = '["go>run","halt>stop"]' "the consumer's calls survive the library's clean sync"
+    expect "$(run_callers)" = "go@$KA_ID" "callers of Util.run still list the consumer"
+    printf 'package com.acme.lib;\n\npublic class Util {\n    public static int run() { return 1; }\n}\n' \
+        > "$KL_SRC/src/main/java/com/acme/lib/Util.java"
+    push_change keeplib "drop Util.stop"
+    BEFORE=$(repo_field "$KL_ID" last_indexed)
+    sleep 1
+    expect "$(clean_sync "$KL_ID")" = 202 "a clean sync of the library without stop() answers 202"
+    if wait_indexed "$KL_ID" "$BEFORE"; then
+        expect "$(keep_calls)" = '["go>run"]' "a call into a method the library no longer declares is dropped"
+    else
+        fail "the clean sync of the library without stop() completes"
+    fi
 else
     fail "the server that allows clean syncs starts"
 fi
@@ -1308,6 +1377,18 @@ printf 'package qa.nest;\n\npublic class OuterBase {\n    public int run() {\n  
 printf 'package qa.nest;\n\npublic class WorkerBase {\n    public int run() {\n        return 2;\n    }\n}\n' > "$NC_PKG/WorkerBase.java"
 printf 'package qa.nest;\n\npublic class Outer extends OuterBase {\n    public static class Worker extends WorkerBase {\n        public int execute() {\n            return super.run();\n        }\n    }\n}\n' \
     > "$NC_PKG/Outer.java"
+# knot 1.25.0 (knot#126, knot#127, #54): an Outer.Zeta receiver and
+# `extends Outer.Zeta` go through the imported Outer, never the homonym of
+# another package; Python's Outer.Worker(1) calls Outer.Worker.__init__.
+mkdir -p "$FIXTURE_DIR/nested-src/qa/alpha" "$FIXTURE_DIR/nested-src/qa/zed" "$FIXTURE_DIR/nested-src/py"
+printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 2;\n        }\n\n        public int pong() {\n            return 3;\n        }\n    }\n}\n' \
+    > "$FIXTURE_DIR/nested-src/qa/alpha/Outer.java"
+printf 'package qa.zed;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 1;\n        }\n    }\n}\n' \
+    > "$FIXTURE_DIR/nested-src/qa/zed/Outer.java"
+printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n}\n' \
+    > "$NC_PKG/ZetaUser.java"
+printf 'class Outer:\n    class Worker:\n        def __init__(self, n):\n            self.n = n\n\n\nclass Worker:\n    def __init__(self, n):\n        self.n = n\n\n\ndef build():\n    return Outer.Worker(1)\n' \
+    > "$FIXTURE_DIR/nested-src/py/shapes.py"
 make_bare nested
 NC_ID=$(register_repo "$FIXTURE_DIR/nested.git")
 echo "  registered as '$NC_ID'"
@@ -1326,7 +1407,18 @@ nested_members() {
     echo "$fqn|$contains|$calls|$worker|$outer"
 }
 NC_EXPECTED='["qa.nest.Outer.Worker.execute"]|["qa.nest.Outer.Worker"]|["qa.nest.WorkerBase.run"]|execute@qa/nest/Outer.java|'
+# "<ZetaUser EXTENDS>|<use CALLS>|<miss CALLS>|<build CALLS>"
+member_types() {
+    local edges=() name
+    edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: 'ZetaUser'})-[:EXTENDS]->(t:Entity) RETURN collect(t.fqn)")")
+    for name in use miss build; do
+        edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: '$name'})-[:CALLS]->(t:Entity) RETURN collect(t.fqn)")")
+    done
+    (IFS='|'; echo "${edges[*]}")
+}
+MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]'
 expect "$(nested_members)" = "$NC_EXPECTED" "clone: execute is Outer.Worker's, and super.run() calls WorkerBase.run"
+expect "$(member_types)" = "$MT_EXPECTED" "clone: Outer.Zeta is the imported one's, Outer.Worker(1) calls its own __init__"
 expect "$(explored "$NC_ID" qa/nest/Outer.java execute)" -eq 1 "explore lists the nested method in its file"
 printf '\n// touched\n' >> "$NC_PKG/Outer.java"
 push_change nested "touch the nested class's file only"
@@ -1336,6 +1428,68 @@ else
     fail "sync of the nested class's file completed"
 fi
 expect "$(nested_members)" = "$NC_EXPECTED" "sync: the re-indexed nested method keeps its class and its call"
+expect "$(member_types)" = "$MT_EXPECTED" "sync: the member-type and __init__ edges are kept"
+
+# ── Test AD: a repository deleted while its sync runs (#52) ──
+echo -e "\n${CYAN}Test AD: a repository deleted while its sync ingests leaves nothing behind${NC}"
+DEL_WS="$FIXTURE_DIR/ws-delete"
+mkdir -p "$DEL_WS"
+ln -s /tmp/fastembed_cache_shared "$DEL_WS/fastembed_cache"
+DEL_SRC="$FIXTURE_DIR/delsync"
+mkdir -p "$DEL_SRC"
+for i in $(seq 1 200); do
+    printf 'def del_probe_%s():\n    return del_helper_%s()\n\n\ndef del_helper_%s():\n    return %s\n' "$i" "$i" "$i" "$i" > "$DEL_SRC/m$i.py"
+done
+(cd "$DEL_SRC" && git init -q -b main && git add -A && $GIT commit -qm init)
+# Batches of one entity, so that the sync is still ingesting when the DELETE arrives.
+if start_side_server $((SERVER_PORT + 6)) "$FIXTURE_DIR" "$DEL_WS" "$SUITE_DIR/side-delete.log" \
+    KNOT_SERVER_BATCH_SIZE=1 KNOT_SERVER_INGEST_CONCURRENCY=1; then
+    DEL_ID=$(register_repo "$DEL_SRC")
+    if wait_indexed "$DEL_ID"; then
+        pass "the repository is indexed"
+    else
+        fail "the repository is indexed"
+    fi
+    # A local source syncs its working tree, uncommitted edits included (#24).
+    for i in $(seq 1 200); do
+        printf '\n\ndef del_extra_%s():\n    return 0\n' "$i" >> "$DEL_SRC/m$i.py"
+    done
+    curl -s -o /dev/null -X POST "$BASE_URL/api/repos/$DEL_ID/sync"
+    INGESTING=no
+    for _ in $(seq 1 600); do
+        if curl -sf "$BASE_URL/api/repos/$DEL_ID/progress" | jq -e '.stage == "ingesting"' >/dev/null 2>&1; then
+            INGESTING=yes
+            break
+        fi
+        sleep 0.1
+    done
+    expect "$INGESTING" = yes "the sync is ingesting"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE_URL/api/repos/$DEL_ID")" = 200 \
+        "the DELETE answers 200 while the sync runs"
+    # Logged once the job's cleanup is done.
+    for _ in $(seq 1 300); do
+        grep -q "'$DEL_ID' was deleted while its job ran: removed what it wrote" "$SERVER_LOG" && break
+        sleep 0.5
+    done
+    expect "$(grep -c "'$DEL_ID' was deleted while its job ran: removed what it wrote" "$SERVER_LOG")" = 1 \
+        "the job, once it ended, removed what it wrote"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/repos/$DEL_ID")" = 404 "the repository is gone"
+    expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: '$DEL_ID'}) RETURN count(e)")" = 0 "no entity is left in Neo4j"
+    expect "$(neo4j_query_value "MATCH (r:Repository {name: '$DEL_ID'}) RETURN count(r)")" = 0 "no :Repository node is left"
+    expect "$(curl -sS -f --max-time 30 -X POST -H 'Content-Type: application/json' \
+        -d "$(jq -n --arg repo "$DEL_ID" '{exact: true, filter: {must: [{key: "repo_name", match: {value: $repo}}]}}')" \
+        "$E2E_QDRANT_HTTP/collections/$QDRANT_COLLECTION/points/count" | jq -r '.result.count')" = 0 \
+        "no point is left in Qdrant"
+    if [ -e "$DEL_WS/$DEL_ID" ] || [ -e "$DEL_WS/.locks/$DEL_ID.lock" ]; then
+        fail "the local dir and the lock file are removed"
+    else
+        pass "the local dir and the lock file are removed"
+    fi
+    expect_kept "$DEL_SRC/m1.py"
+else
+    fail "the server with batches of one entity starts"
+fi
+stop_side_server
 
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
@@ -1434,6 +1588,9 @@ echo "  - A relative or symlinked workspace stores repo-relative file paths"
 echo "  - A Rust crate linking to itself twice is indexed"
 echo "  - A file nested 20,000 levels deep is skipped and the server stays up"
 echo "  - A clean sync rebuilds the index on the checkout, and resumes after a restart"
+echo "  - A clean sync of a library keeps its consumers' calls into it"
+echo "  - Nested classes and member types bind through their own and imported classes"
+echo "  - A repository deleted while its sync runs leaves nothing behind"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
