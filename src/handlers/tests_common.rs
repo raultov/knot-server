@@ -33,9 +33,9 @@ pub(crate) async fn create_test_state_with_capacity(
             workspace_dir: workspace.to_string_lossy().into(),
             registry: Arc::new(Mutex::new(registry)),
             job_tx,
-            qdrant_url: "http://localhost:6334".into(),
+            qdrant_url: "http://localhost:9999".into(),
             qdrant_collection: "knot_entities".into(),
-            neo4j_uri: "bolt://localhost:7687".into(),
+            neo4j_uri: "bolt://localhost:9999".into(),
             neo4j_user: "neo4j".into(),
             neo4j_password: "secret".into(),
             embed_dim: crate::config::default_embed_dim(),
@@ -314,8 +314,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Issue #53: with neither store answering (nothing listens on the test
+    /// state's ports), health is degraded and says why, and still reports
+    /// the server's own statistics.
     #[tokio::test]
-    async fn test_health_returns_ok() {
+    async fn test_health_reports_unreachable_stores() {
         let dir = TempDir::new().unwrap();
         let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
         let app = build_test_app(state);
@@ -325,13 +328,20 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         let body_bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
         let health: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(health["status"], "ok");
+        assert_eq!(health["status"], "degraded");
+        for store in ["neo4j", "qdrant"] {
+            assert_eq!(health[store], "error", "{health}");
+            let reason = health[format!("{store}_error")]
+                .as_str()
+                .unwrap_or_default();
+            assert!(!reason.is_empty(), "{health}");
+        }
         assert!(health["uptime_seconds"].as_u64().is_some());
         assert!(health["repositories_total"].as_u64().is_some());
         // Transparency: the payload reports which embedding model answers,
