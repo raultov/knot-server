@@ -25,7 +25,7 @@ Returns `status`, `neo4j` and `qdrant` (`ok` or `error`), `uptime_seconds`,
 `queue_capacity` (free slots in the indexing queue), `repositories_total`,
 `repositories_cloning`/`_pulling`/`_indexing`, `workspace_dir`, and the embedding
 setup: `embed_model`, `embed_dim`, `qdrant_collection`. Each request checks that
-Neo4j answers `RETURN 1` and that Qdrant holds the collection, within 3 s each
+Neo4j answers a query and that Qdrant holds the collection, within 3 s each
 (knot-server 0.18.0 and later; earlier versions always say `ok`).
 
 | Symptom | Meaning |

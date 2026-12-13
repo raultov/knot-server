@@ -192,7 +192,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
   - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.25.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
-- **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. A job run by a node on 0.17.0 or earlier leaves what it wrote behind.
+- **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
 - **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
@@ -254,11 +254,12 @@ operators, for example through a reverse proxy.
   repository.
 - A clean pass that fails before its fetch completes, for instance because the
   tracked branch was deleted, leaves the index and the checkout as a failed sync
-  does: a repository indexed before keeps both. One that fails later may leave the
-  repository in `error` with an empty index, and the other repositories' edges
-  into it lost until each of them is clean-synced. Either way, `clean_pending` stays `true` and the next job, a
-  webhook push or the scheduler's included, runs the clean pass again. A server
-  restarted during a clean pass resumes it.
+  does: a repository indexed before keeps both. One that fails later keeps the index
+  if it fails before knot deletes it, and otherwise may leave the repository in
+  `error` with an empty index, the other repositories' edges into it lost until
+  each of them is clean-synced. Either way, `clean_pending` stays `true` and the
+  next job, a webhook push or the scheduler's included, runs the clean pass again.
+  A server restarted during a clean pass resumes it.
 - It does not help after switching to an embedding model of another dimension: the
   [startup guard](#startup-embed-guard) stops the server before it serves anything.
 
@@ -413,7 +414,7 @@ Caveats:
 The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crates/utoipa) and embedded directly in the binary — no external CDN or internet access required.
 
 ### ⚙️ Cluster & Health
-- **`GET /api/health`**: Check the health of the server, including connections to Qdrant and Neo4j, and view repository statistics. Each request opens a connection of its own to Neo4j, which must answer `RETURN 1`, and checks that Qdrant holds the server's collection, each within 3 seconds. `neo4j` and `qdrant` are `"ok"` or `"error"`, with the reason in `neo4j_error` / `qdrant_error`. With both answering, `status` is `"ok"` (`200`); otherwise `"degraded"` with `503`, the repository statistics still included. Use it as a readiness check, not a liveness one, which would restart the node during a database outage.
+- **`GET /api/health`**: Check the health of the server, including connections to Qdrant and Neo4j, and view repository statistics. Each request runs a query on the server's own Neo4j connection pool and checks that Qdrant holds the server's collection, each within 3 seconds. `neo4j` and `qdrant` are `"ok"` or `"error"`, with the reason in `neo4j_error` / `qdrant_error`. With both answering, `status` is `"ok"` (`200`); otherwise `"degraded"` with `503`, the repository statistics still included. Use it as a readiness check, not a liveness one, which would restart the node during a database outage.
 - **`GET /api/logs?service=<name>&limit=<n>`**: Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first, as `{ "lines": [...] }`. Only the lines the `RUST_LOG` filter lets through are kept. Unknown `service` → `400`.
 - **`GET /api/logs/stream?service=<name>`**: New log lines as Server-Sent Events, one JSON line per `data` field. A client that falls too far behind skips the lines it missed. Fetch `/api/logs` after the stream opens and use `seq` to drop the lines present in both. The server ends every stream when it shuts down (`SIGTERM`, `Ctrl+C`), so an open stream does not hold up the shutdown.
 

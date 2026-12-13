@@ -834,7 +834,7 @@
             "health"
           ]
         },
-        "description": "Server health. Each request checks that Neo4j answers `RETURN 1` and that Qdrant holds the server's collection, within 3 s each: `neo4j` and `qdrant` are `ok` or `error`, with the reason in `neo4j_error` / `qdrant_error`. With either failing, `status` is `degraded` and the answer 503."
+        "description": "Server health. Each request checks that Neo4j answers a query and that Qdrant holds the server's collection, within 3 s each: `neo4j` and `qdrant` are `ok` or `error`, with the reason in `neo4j_error` / `qdrant_error`. With either failing, `status` is `degraded` and the answer 503."
       },
       "response": []
     },
