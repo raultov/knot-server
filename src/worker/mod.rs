@@ -618,24 +618,32 @@ pub(crate) fn clean_plan(repo: &RepoEntry) -> Result<plan::JobPlan, String> {
 }
 
 /// Start a clean pass (issue #44), once the fetch has succeeded: delete the
-/// repository's saved state, then its index from both stores, and index every
-/// file from an empty state. The state goes first, so that whatever fails
-/// next, the next run indexes every file. The checkout and `last_indexed`
-/// stay, so a job failing from here on leaves the repository in `error` with
-/// its checkout, and its clean sync pending for the next job. The knot
-/// version of the last rebuild is forgotten first (issue #51).
+/// repository's saved state and its `:Repository` node, and index every file
+/// from an empty state. The state goes first, so that whatever fails next,
+/// the next run indexes every file. The checkout and `last_indexed` stay, so
+/// a job failing from here on leaves the repository in `error` with its
+/// checkout, and its clean sync pending for the next job. The knot version
+/// of the last rebuild is forgotten first (issue #51).
+///
+/// The entities and points are left to knot's clean run (`clean = true`),
+/// which keeps the edges other repositories hold into them through its wipe
+/// (knot 1.25.0, #54), and fails before ingesting anything when that wipe
+/// fails, as this pass must (#44).
 async fn start_clean_pass(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
 ) -> anyhow::Result<knot::pipeline::state::IndexState> {
     use anyhow::Context as _;
+    use knot::db::graph::DeleteExt as _;
     forget_full_rebuild(state, repo)?;
     knot::pipeline::state::IndexState::discard(&repo.local_path)?;
-    crate::cleanup::delete_repo_data(&repo.id, &state.graph_db, &state.vector_db)
+    state
+        .graph_db
+        .delete_repository(&repo.id)
         .await
-        .context("clean pass: deleting the repository's index")?;
+        .context("clean pass: deleting the repository's :Repository node")?;
     tracing::info!(
-        "Worker: clean pass for '{}': index deleted, rebuilding it from every file",
+        "Worker: clean pass for '{}': saved state deleted, rebuilding the index from every file",
         repo.id
     );
     Ok(knot::pipeline::state::IndexState::default())
@@ -2012,15 +2020,22 @@ mod tests {
 
     /// Issue #44: a clean pass fetches the existing checkout, and only then
     /// deletes the saved state and the index. A delete that fails (no
-    /// databases here) fails the job, which keeps the checkout and the
-    /// pending clean sync.
+    /// databases here) fails the job before any ingestion, which keeps the
+    /// checkout and the pending clean sync, and records no rebuild (#51).
     #[tokio::test]
     async fn test_clean_pass_fetches_then_starts_from_no_state() {
         let dir = TempDir::new().unwrap();
         let bare_url = create_bare_repo(dir.path());
         let workspace = dir.path().join("workspace");
         let state = create_test_state(&workspace).await;
-        let (repo, marker) = seed_clean_pending(&state, "cleanok", &bare_url);
+        let (mut repo, marker) = seed_clean_pending(&state, "cleanok", &bare_url);
+        repo.last_full_rebuild_knot_version = Some("0.0.0-seeded".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
         let seed = dir.path().join("seed");
         std::fs::write(seed.join("new.py"), "def fetched():\n    return 1\n").unwrap();
         commit_and_push(&seed);
@@ -2030,8 +2045,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("clean pass: deleting the repository's index"),
+            format!("{error:#}").contains("clean pass: deleting the repository's :Repository node"),
             "a failed delete fails the job: {error:#}"
+        );
+        assert!(
+            !state
+                .progress_trackers
+                .lock()
+                .unwrap()
+                .contains_key("cleanok"),
+            "the pipeline never started"
         );
         assert!(local.join("new.py").exists(), "the checkout was fetched");
         assert!(
@@ -2045,6 +2068,10 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Error);
         assert_eq!(entry.clean_generation, Some(1), "the next job retries it");
         assert!(entry.last_indexed.is_some());
+        assert_eq!(
+            entry.last_full_rebuild_knot_version, None,
+            "the pass forgot the last rebuild and recorded none"
+        );
         assert!(marker.exists(), "the failure keeps the checkout");
     }
 
