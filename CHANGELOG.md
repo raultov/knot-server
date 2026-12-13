@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-13
+
 ### Fixed
 - **A clean sync keeps the calls other repositories make into the repository** ([#54](https://github.com/raultov/knot-server/issues/54)). A clean sync of a library deleted its entities, and with them every consumer's `CALLS`, `REFERENCES` and other edges into it. Callers of the library lost those rows until each consumer was rebuilt, and nothing said they were missing.
   - The clean pass now deletes only the saved state and the `:Repository` node itself, and leaves the entities and points to knot's own clean run. knot 1.25.0 reads the edges from other repositories before its delete and re-points them once every file is indexed again: same FQN, kind and signature, even in another file. An edge into an entity the library no longer declares is dropped.
