@@ -833,7 +833,8 @@
             "api",
             "health"
           ]
-        }
+        },
+        "description": "Server health. Each request checks that Neo4j answers `RETURN 1` and that Qdrant holds the server's collection, within 3 s each: `neo4j` and `qdrant` are `ok` or `error`, with the reason in `neo4j_error` / `qdrant_error`. With either failing, `status` is `degraded` and the answer 503."
       },
       "response": []
     },
@@ -1092,7 +1093,8 @@
             "repos",
             "HikariCP"
           ]
-        }
+        },
+        "description": "Removes the repository from the registry and deletes its index and local directory. When a job of the repository is running, the node running it removes what the job wrote once it ends."
       },
       "response": []
     },

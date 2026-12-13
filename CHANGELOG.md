@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A clean sync keeps the calls other repositories make into the repository** ([#54](https://github.com/raultov/knot-server/issues/54)). A clean sync of a library deleted its entities, and with them every consumer's `CALLS`, `REFERENCES` and other edges into it. Callers of the library lost those rows until each consumer was rebuilt, and nothing said they were missing.
+  - The clean pass now deletes only the saved state and the `:Repository` node itself, and leaves the entities and points to knot's own clean run. knot 1.25.0 reads the edges from other repositories before its delete and re-points them once every file is indexed again: same FQN, kind and signature, even in another file. An edge into an entity the library no longer declares is dropped.
+  - knot's delete fails the run before anything is ingested, so a clean pass still never indexes on top of data it could not delete (#44), and a failed one records no rebuild (#51).
+  - A re-registration, or a sync that has to clone again, still drops those edges. A clean pass that fails after the delete loses them too: they are held only while the job runs. Calls already lost come back with a clean sync of each consumer.
+- **`DELETE /api/repos/{id}` during a running job leaves nothing behind** ([#52](https://github.com/raultov/knot-server/issues/52)). The DELETE cleaned the stores and the directory while the job kept writing. The job then failed to record its result, and since the repository had been indexed before, kept everything it wrote: entities, the `:Repository` node, points and the local directory stayed behind.
+  - Once a job ends, it checks under the repository lock whether its repository is still registered. If it is not, it removes the index from both stores, the local directory, the progress snapshot and the lock file, whatever the job's outcome. This also works when the DELETE was served by another node.
+  - A DELETE no longer removes the lock file of a running job. Unlinked, a re-registration's job could lock a new file at the same path and index while the first one still wrote. The job removes it at the end.
+  - A job run by a node on 0.17.0 or earlier still leaves what it wrote behind.
+- **`GET /api/health` reports an unreachable Neo4j or Qdrant** ([#53](https://github.com/raultov/knot-server/issues/53)). It answered `200` with `"status": "ok"` whatever the state of the stores, though the README said it checked them.
+  - Each request now opens a connection of its own to Neo4j, which must answer `RETURN 1`, and checks that Qdrant holds the server's collection, each within 3 seconds.
+  - New fields: `neo4j` and `qdrant` (`"ok"` or `"error"`), and `neo4j_error` / `qdrant_error` with the reason. With either failing, `status` is `"degraded"` and the code `503`.
+  - A liveness probe on it now restarts the node during a database outage: use it as a readiness probe.
+
+### Changed
+- **knot 1.25.0** ([#54](https://github.com/raultov/knot-server/issues/54)), from 1.24.2. Read the README's upgrade note before upgrading.
+  - knot#125: a full run keeps the edges other repositories hold into the repository (see above).
+  - knot#126: a Java receiver typed `Outer.Zeta` (a field, `new Outer.Zeta()`) binds within the `Outer` the file imports, never a same-named `Outer.Zeta` of another package. A method only that other class declares binds to nothing, and `extends Outer.Zeta` gets its `EXTENDS` edge.
+  - knot#127: Python `Outer.Worker(1)` calls `Outer.Worker.__init__`, not the `__init__` of another `Worker`.
+
+  Clean-sync each consumer of a library once, to recover the calls an earlier clean sync of the library dropped, and Java and Python repositories for knot#126 and knot#127; the next sync re-indexing a calling file also fixes its calls. The lifecycle suite's Test AC checks a consumer's calls through two clean syncs of its library. Test AB checks the knot#126 and knot#127 cases; on 0.17.0 all four of those checks fail.
+
+### Tests
+- Unit tests no longer reach `localhost:6334` and `localhost:7687`, where a developer's own Qdrant and Neo4j may listen: the test state points every store address at a closed port.
+
 ## [0.17.0] - 2026-12-12
 
 ### Added
