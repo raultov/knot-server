@@ -3,12 +3,18 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::models::AppState;
 
 /// How long each store has to answer a health probe.
 const STORE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether the last probe of each store failed, so that an outage is logged
+/// when it starts and ends, not on every probe.
+static NEO4J_DOWN: AtomicBool = AtomicBool::new(false);
+static QDRANT_DOWN: AtomicBool = AtomicBool::new(false);
 
 #[utoipa::path(
     get,
@@ -19,7 +25,7 @@ const STORE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
         (status = 503, description = "Degraded: Neo4j or Qdrant does not answer; `neo4j_error` or `qdrant_error` says why"),
     ),
     description = "Check server health, uptime, queue capacity, and repository statistics. \
-        Neo4j must answer `RETURN 1` and Qdrant must hold the server's collection, each within \
+        Neo4j must answer a query and Qdrant must hold the server's collection, each within \
         3 seconds: `neo4j` and `qdrant` are `ok` or `error`, and with an error the answer is 503 \
         with `status` `degraded`.",
 )]
@@ -28,8 +34,8 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     let mut health = server_stats(&state);
     let healthy = neo4j.is_ok() && qdrant.is_ok();
     health["status"] = (if healthy { "ok" } else { "degraded" }).into();
-    record_probe(&mut health, "neo4j", neo4j);
-    record_probe(&mut health, "qdrant", qdrant);
+    record_probe(&mut health, "neo4j", &NEO4J_DOWN, neo4j);
+    record_probe(&mut health, "qdrant", &QDRANT_DOWN, qdrant);
     let code = if healthy {
         StatusCode::OK
     } else {
@@ -62,26 +68,38 @@ fn server_stats(state: &AppState) -> serde_json::Value {
 }
 
 /// `<store>`: `ok` or `error`, and `<store>_error` with the reason.
-fn record_probe(health: &mut serde_json::Value, store: &str, probe: Result<(), String>) {
+fn record_probe(
+    health: &mut serde_json::Value,
+    store: &str,
+    down: &AtomicBool,
+    probe: Result<(), String>,
+) {
     match probe {
-        Ok(()) => health[store] = "ok".into(),
+        Ok(()) => {
+            if down.swap(false, Ordering::Relaxed) {
+                tracing::info!("Health: {store} answers again");
+            }
+            health[store] = "ok".into();
+        }
         Err(reason) => {
-            tracing::warn!("Health: {store} does not answer: {reason}");
+            if !down.swap(true, Ordering::Relaxed) {
+                tracing::warn!("Health: {store} does not answer: {reason}");
+            }
             health[store] = "error".into();
             health[format!("{store}_error")] = reason.into();
         }
     }
 }
 
-/// Whether Neo4j answers `RETURN 1` with the server's credentials, on a
-/// connection of its own.
+/// Whether Neo4j answers a query on the server's own connection pool, the
+/// one search and the worker use. The query looks up a `:Repository` node by
+/// its unique name, one no repository has: the cheapest query knot's API
+/// offers. A new connection per probe would log a pool's creation each time.
 async fn probe_neo4j(state: &AppState) -> Result<(), String> {
-    let probe = async {
-        let graph = neo4rs::Graph::new(&state.neo4j_uri, &state.neo4j_user, &state.neo4j_password)?;
-        graph.run(neo4rs::query("RETURN 1")).await
-    };
+    use knot::db::graph::RepoQueryExt as _;
+    let probe = state.graph_db.find_repository_identity("");
     match tokio::time::timeout(STORE_PROBE_TIMEOUT, probe).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
+        Ok(result) => result.map(drop).map_err(|e| format!("{e:#}")),
         Err(_) => Err(no_answer()),
     }
 }
@@ -92,7 +110,7 @@ async fn probe_qdrant(state: &AppState) -> Result<(), String> {
     match tokio::time::timeout(STORE_PROBE_TIMEOUT, probe).await {
         Ok(Ok(Some(_))) => Ok(()),
         Ok(Ok(None)) => Err(format!(
-            "collection '{}' does not exist",
+            "collection '{}' is missing, or has no single vector size",
             state.qdrant_collection
         )),
         Ok(Err(e)) => Err(format!("{e:#}")),
