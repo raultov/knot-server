@@ -176,6 +176,22 @@ impl Registry {
         })
     }
 
+    /// Whether `id` is registered, read from the registry file itself rather
+    /// than from the cache, which an mtime may keep stale. Unlike the other
+    /// readers, a missing, empty or unparseable file is an error, not an
+    /// empty registry: a caller deciding to delete a repository's data must
+    /// not do so on a doubt (issue #52).
+    pub fn is_registered(&self, id: &str) -> anyhow::Result<bool> {
+        let content = fs::read_to_string(&self.json_path)?;
+        anyhow::ensure!(
+            !content.trim().is_empty(),
+            "{} is empty",
+            self.json_path.display()
+        );
+        let data: RegistryData = serde_json::from_str(&content)?;
+        Ok(data.repositories.iter().any(|r| r.id == id))
+    }
+
     pub fn get(&mut self, id: &str) -> Option<&RepoEntry> {
         let _ = self.reload_if_stale();
         self.data.repositories.iter().find(|r| r.id == id)
@@ -464,6 +480,29 @@ mod tests {
             assert_eq!(entry.status, RepoStatus::Queued);
             assert_eq!(entry.pending_job, None);
         }
+    }
+
+    /// Issue #52: a delete another registry instance wrote is seen at once,
+    /// and a missing, empty or unparseable file is an error, never "not
+    /// registered".
+    #[test]
+    fn test_is_registered_reads_the_file_and_fails_on_a_doubt() {
+        let (dir, registry) = registry_with(RepoStatus::Indexing);
+        assert!(registry.is_registered("r1").unwrap());
+        assert!(!registry.is_registered("ghost").unwrap());
+        Registry::load_or_create(dir.path())
+            .unwrap()
+            .remove("r1")
+            .unwrap();
+        assert!(!registry.is_registered("r1").unwrap(), "the other's delete");
+
+        let path = dir.path().join(REGISTRY_FILE);
+        for content in ["", "  \n", "{ truncated"] {
+            fs::write(&path, content).unwrap();
+            assert!(registry.is_registered("r1").is_err(), "{content:?}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(registry.is_registered("r1").is_err(), "missing file");
     }
 
     #[test]

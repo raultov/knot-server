@@ -658,26 +658,37 @@ fn refusal(repo: &RepoEntry, reason: &str) -> anyhow::Error {
 /// ran. A registry that cannot be read counts as still holding it, so that
 /// nothing is removed on a doubt.
 fn deleted_meanwhile(state: &Arc<crate::models::AppState>, repo_id: &str) -> bool {
-    state
+    let registered = state
         .registry
         .lock()
-        .is_ok_and(|mut registry| registry.get(repo_id).is_none())
+        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {e}"))
+        .and_then(|registry| registry.is_registered(repo_id));
+    match registered {
+        Ok(registered) => !registered,
+        Err(e) => {
+            tracing::warn!("Worker: cannot tell whether '{repo_id}' is still registered: {e:#}");
+            false
+        }
+    }
 }
 
 /// Remove what the job of a repository deleted while it ran has written
 /// (issue #52). The DELETE cleaned up while the job was still writing, and
 /// left the lock file to the job; both go now, under the lock, the lock file
-/// last.
+/// last. `job_error` is how the job ended, if it failed.
 async fn remove_deleted_repository(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     lock_path: &Path,
+    job_error: Option<anyhow::Error>,
 ) {
-    tracing::info!(
-        "Worker: '{}' was deleted while its job ran: removing its index and local dir",
-        repo.id
-    );
-    let removed = crate::cleanup::cleanup_repo_artifacts(
+    if let Some(e) = job_error {
+        tracing::info!(
+            "Worker: the job of '{}', deleted since, ended with: {e:#}",
+            repo.id
+        );
+    }
+    let mut removed = crate::cleanup::cleanup_repo_artifacts(
         state,
         &repo.id,
         Some(&repo.url),
@@ -688,16 +699,22 @@ async fn remove_deleted_repository(
         },
     )
     .await;
-    if !removed {
-        tracing::warn!(
-            "Worker: '{}' was deleted, but part of its index or local dir could not be removed",
-            repo.id
-        );
-    }
     if let Err(e) = std::fs::remove_file(lock_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!("Failed to remove lock file {}: {e}", lock_path.display());
+        removed = false;
+    }
+    if removed {
+        tracing::info!(
+            "Worker: '{}' was deleted while its job ran: removed what it wrote",
+            repo.id
+        );
+    } else {
+        tracing::warn!(
+            "Worker: '{}' was deleted while its job ran: part of what it wrote could not be removed",
+            repo.id
+        );
     }
 }
 
@@ -715,11 +732,16 @@ async fn process_repository(
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
         return Ok(());
     };
-    let result = run_locked_job(repo, state, job).await;
+    // A repository deleted before the lock was taken is not fetched at all.
+    let result = if deleted_meanwhile(state, &repo.id) {
+        Ok(())
+    } else {
+        run_locked_job(repo, state, job).await
+    };
     // A repository deleted meanwhile is removed whatever the job's outcome:
     // its pipeline kept writing after the DELETE cleaned up (issue #52).
     if deleted_meanwhile(state, &repo.id) {
-        remove_deleted_repository(state, repo, &lock_path).await;
+        remove_deleted_repository(state, repo, &lock_path, result.err()).await;
         return Ok(());
     }
     result
@@ -991,6 +1013,7 @@ mod tests {
             &workspace.join("nonexistent"),
             RepoStatus::Indexed,
         );
+        register_then_delete(&state, &repo);
 
         let result = process_repository(
             &repo,
@@ -1814,11 +1837,14 @@ mod tests {
         let workspace = dir.path().join("workspace");
         let state = create_test_state(&workspace).await;
         let local = PathBuf::from(crate::models::repo_local_path(&state.workspace_dir, "gone"));
-        // Taken by the worker while registered, deleted since: the job
-        // mirrors the source, then finds the repository gone.
+        // Taken by the worker while registered, deleted since, with what
+        // the job wrote in its local dir.
         let mut repo = make_test_repo("gone", &local, RepoStatus::Pulling);
         repo.url = src.to_string_lossy().into_owned();
         repo.last_indexed = Some("2026-12-01T00:00:00Z".into());
+        register_then_delete(&state, &repo);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("a.py"), "written by the job").unwrap();
         let lock_path = repo_lock_path(Path::new(&state.workspace_dir), "gone");
 
         let result = process_repository(&repo, &state, &pull("gone")).await;
@@ -1827,6 +1853,45 @@ mod tests {
         assert!(!local.exists(), "the local dir the job wrote is removed");
         assert!(!lock_path.exists(), "the lock file is removed");
         assert!(src.join("a.py").exists(), "the source is left alone");
+    }
+
+    /// Issue #52: a registry that cannot be read is no proof of a delete,
+    /// so the job removes nothing.
+    #[tokio::test]
+    async fn test_job_with_an_unreadable_registry_removes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("worktree");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.py"), "def f():\n    return 1\n").unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let local = PathBuf::from(crate::models::repo_local_path(&state.workspace_dir, "kept"));
+        let mut repo = make_test_repo("kept", &local, RepoStatus::Pulling);
+        repo.url = src.to_string_lossy().into_owned();
+        repo.last_indexed = Some("2026-12-01T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        std::fs::write(
+            workspace.join(crate::registry::REGISTRY_FILE),
+            "{ truncated",
+        )
+        .unwrap();
+
+        let result = process_repository(&repo, &state, &pull("kept")).await;
+
+        assert!(result.is_err(), "the job cannot record its result");
+        assert!(local.join("a.py").exists(), "the local dir is kept");
+    }
+
+    /// Register `repo`, then remove it as a DELETE does.
+    fn register_then_delete(state: &Arc<crate::models::AppState>, repo: &RepoEntry) {
+        let mut registry = state.registry.lock().unwrap();
+        registry.add_or_replace(repo.clone()).unwrap();
+        registry.remove(&repo.id).unwrap();
     }
 
     /// Once the pre-clone wipe has run the old index is gone, so a later

@@ -287,16 +287,20 @@ pub async fn delete_repo_handler(
 /// directory, so the cleanup above no longer takes it along. A lock file a
 /// running job holds stays: unlinked, a re-registration's job would lock a
 /// new file at the same path while that job still writes. The job removes
-/// it, with what it wrote, once it ends (issue #52).
+/// it, with what it wrote, once it ends (issue #52). The lock is taken
+/// before the unlink, so that no job can take it in between.
 fn remove_repo_lock_file(state: &AppState, id: &str) {
     let lock_path = crate::locking::repo_lock_path(std::path::Path::new(&state.workspace_dir), id);
-    if crate::locking::is_lock_held(&lock_path) {
+    if !lock_path.exists() {
+        return;
+    }
+    let Ok(_held) = crate::locking::acquire_file_lock(&lock_path) else {
         tracing::info!(
-            "A job of '{}' is running: the node running it removes what it writes once it ends",
+            "A job of '{}' holds its lock: the node running it removes what it writes once it ends",
             id
         );
         return;
-    }
+    };
     if let Err(e) = std::fs::remove_file(&lock_path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
