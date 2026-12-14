@@ -32,6 +32,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
     cmd.arg("clone")
         .arg("--branch")
         .arg(&repo.branch)
+        .arg("--")
         .arg(&repo.url)
         .arg(local_path);
 
@@ -52,7 +53,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 /// worker runs it before wiping a repository for a fresh clone.
 pub async fn check_remote_reachable(repo: &RepoEntry) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
-    cmd.args(["ls-remote", "--exit-code"])
+    cmd.args(["ls-remote", "--exit-code", "--"])
         .arg(&repo.url)
         .arg(format!("refs/heads/{}", repo.branch))
         .arg(format!("refs/tags/{}", repo.branch));
@@ -475,6 +476,25 @@ mod tests {
         assert_eq!(tracked_commit(branch_only, branch, tag, true), Some("bbb"));
         let other = "ddd\trefs/heads/v10\n";
         assert_eq!(tracked_commit(other, branch, tag, false), None);
+    }
+
+    /// A URL that reads as an option is a repository name to git, never an
+    /// option that runs a command.
+    #[tokio::test]
+    async fn test_a_url_is_never_read_as_an_option() {
+        let dir = TempDir::new().unwrap();
+        // `touch` creates `pwned:x` and the paths git appends.
+        let marker = dir.path().join("pwned");
+        let url = format!("--upload-pack=touch {}:x", marker.display());
+        let repo = create_test_repo_entry("r", url, &dir.path().join("r"));
+        assert!(check_remote_reachable(&repo).await.is_err());
+        assert!(remote_revision(&repo).await.is_err());
+        assert!(run_git_clone(&repo).await.is_err());
+        let ran = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("pwned"));
+        assert!(!ran, "git ran the URL as a command");
     }
 
     #[tokio::test]
