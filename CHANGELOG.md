@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Change check: sync a repository when its source changed** ([#57](https://github.com/raultov/knot-server/issues/57)). `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS`, `0` (off) by default, makes a node check at that interval every `indexed` repository with no job queued, pending or running, and enqueue a `Pull` only for those whose source changed since their last successful job.
+  - A git remote is read with `git ls-remote` (the ref the checkout tracks: the branch, else the tag, peeled), at most 30 s, with prompts off. A local source is read as a SHA-256 of the paths, sizes and modification times of the files a sync mirrors, through the same selection as the mirror.
+  - Each successful job records the source it indexed in the registry entry (`source_revision`): the commit a clone or pull checked out, or the local source's fingerprint, taken before mirroring so that an edit made meanwhile shows on the next check. A job whose revision cannot be read records none, and the next check syncs again. A git repository with none recorded is compared with its checkout's commit; a local source with none is synced once.
+  - Sources are read four at a time, and each repository is read again from the registry before its sync is requested, so a job that ended meanwhile is not repeated. The next check starts an interval after the previous one ends.
+  - A source that cannot be read, or a full job queue, is logged (`service=scheduler`), and the repository left to the next check and to the age rule.
+  - The local mirror still copies every file on each sync; only the repositories that changed are synced.
+
+### Fixed
+- **The scheduler ran late, or never** ([#57](https://github.com/raultov/knot-server/issues/57)).
+  - It skipped its first tick, so a server restarted more often than `KNOT_SERVER_POLL_INTERVAL_SECS` (24 h by default) never ran a pass. The first pass now runs at startup.
+  - Its interval counted on a clock that stops while the host is suspended, so a daily pass on a laptop could run days late. Passes now follow the wall clock, and a pass is at most a minute late after the host resumes.
+  - `last_indexed` is stamped when a job ends, so with the poll interval equal to `KNOT_SERVER_MAX_INDEX_AGE_SECS`, the next pass found the repository just under the age and skipped it: repositories were synced every other pass, every 48 h with the defaults. A pass now syncs a repository whose index reaches the age within half a poll interval, and `KNOT_SERVER_POLL_INTERVAL_SECS` defaults to `3600` (was `86400`), so a repository is synced within half an hour of its maximum age.
+  - A pass now logs a repository it could not enqueue because the job queue was full.
+- **A registration URL starting with `-` reached git as an option.** `--upload-pack=<command>` written as an scp-like URL (a colon before any slash) passed validation, and the job's `git ls-remote` ran the command. Such a URL is now rejected with `400`, and every git call takes the URL after `--`.
+- **Java `new Outer.Zeta().ping()` bound to nothing beside a homonym `Outer.Zeta` in another package** ([#55](https://github.com/raultov/knot-server/issues/55)), through knot 1.25.2: a call on a `new` expression now takes the created type as its receiver, as `Outer.Zeta z = new Outer.Zeta(); z.ping();` does. A type written with its package (`new qa.alpha.Outer.Zeta().ping()`) still leaves the call without a receiver.
+
+### Changed
+- **knot 1.25.2** ([#55](https://github.com/raultov/knot-server/issues/55), [#56](https://github.com/raultov/knot-server/issues/56)), from 1.25.0. `/mcp` serves knot's tool list, dispatcher and server details, so these reach it with no server change:
+  - knot#131: `tools/list` declares `repo_name` as a name, an array of names or `null`, the forms the dispatcher accepts, so a client validating its arguments can scope a call to several repositories.
+  - knot#130: `max_results`, `max_targets` and `max_depth` sent as an integral float (`1000.0`) or an integer beyond `i64` are read as integers and clamped with a notice, instead of falling back to the default. REST keeps its integer query parameters.
+  - knot#129: `initialize` advertises `websiteUrl` `https://github.com/raultov/knot`.
+  - knot#132: a Python call through a dotted receiver (`models.Outer.Mid.Leaf(3)`) no longer binds to a homonym nested in another class.
+
+  Wrong calls of the #55 and knot#132 cases already indexed are fixed by a clean sync, or by the next sync that re-indexes the calling file.
+
+### Tests
+- `run_index_lifecycle_e2e.sh` Test AE: on a server checking every 2 s, the check runs, unchanged sources are not synced, an uncommitted local edit and a push to a git remote are synced once each, and a server restarted with a poll interval of a day and a maximum age of 1 s syncs an overdue repository at startup. Test AB adds `new Outer.Zeta().ping()`, from a class outside `Zeta`'s hierarchy, and `models.Outer.Mid.Leaf(3)` beside their homonyms, on a clone and after a sync re-parsing the caller.
+- `run_mcp_e2e.sh` checks the `repo_name` forms of the five scoped tools, `websiteUrl`, `max_targets` `1.0`, and `max_results` `1000.0` and `18446744073709551615`; `run_cross_repo_search_e2e.sh` G0 scopes a search to an array of two of three repositories.
+
 ## [0.18.0] - 2026-12-13
 
 ### Fixed

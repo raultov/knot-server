@@ -14,8 +14,10 @@ services:
       # SSH agent forwarding — required for passphrase-protected keys (common in corporate environments)
       - SSH_AUTH_SOCK=/ssh-agent
       # Scheduler tuning — override via shell or .env without rebuilding the image
-      - KNOT_SERVER_POLL_INTERVAL_SECS=${KNOT_SERVER_POLL_INTERVAL_SECS:-86400}
+      - KNOT_SERVER_POLL_INTERVAL_SECS=${KNOT_SERVER_POLL_INTERVAL_SECS:-3600}
       - KNOT_SERVER_MAX_INDEX_AGE_SECS=${KNOT_SERVER_MAX_INDEX_AGE_SECS:-86400}
+      # Sync only the repositories whose source changed, checked every N seconds (0 = off)
+      - KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS=${KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS:-0}
       - KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS=${KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS:-3600}
       - KNOT_SERVER_METRICS_ENABLED=${KNOT_SERVER_METRICS_ENABLED:-true}
       # Recent log lines kept in memory for GET /api/logs and the /graph logs panel
