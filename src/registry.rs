@@ -366,16 +366,19 @@ impl Registry {
     /// cleared unless a clean sync requested meanwhile has bumped it.
     /// `rebuilt_with` is the knot version, when the job rebuilt the index from
     /// scratch (issue #51); an incremental job passes `None` and keeps the
-    /// version recorded.
+    /// version recorded. `source_revision` is the source the job indexed
+    /// (issue #57), `None` when unknown.
     pub fn complete_job(
         &mut self,
         id: &str,
         clean_generation: Option<u64>,
         rebuilt_with: Option<&str>,
+        source_revision: Option<&str>,
     ) -> anyhow::Result<Option<JobKind>> {
         self.mutate_entry(id, |entry| {
             entry.last_indexed = Some(crate::time_utils::chrono_now());
             entry.last_error = None;
+            entry.source_revision = source_revision.map(str::to_string);
             if clean_generation.is_some() && entry.clean_generation == clean_generation {
                 entry.clean_generation = None;
             }
@@ -458,6 +461,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         }
     }
 
@@ -563,7 +567,7 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.fail_job("r1", "old".into()).unwrap();
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        assert_eq!(registry.complete_job("r1", None, None).unwrap(), None);
+        assert_eq!(registry.complete_job("r1", None, None, None).unwrap(), None);
         let entry = registry.get("r1").unwrap();
         assert_eq!(entry.status, RepoStatus::Indexed);
         assert!(entry.last_indexed.is_some());
@@ -575,7 +579,7 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.request_job("r1", JobKind::Pull).unwrap();
         assert_eq!(
-            registry.complete_job("r1", None, None).unwrap(),
+            registry.complete_job("r1", None, None, None).unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
@@ -686,20 +690,20 @@ mod tests {
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry.request_clean_sync("r1").unwrap();
         assert_eq!(
-            registry.complete_job("r1", Some(1), None).unwrap(),
+            registry.complete_job("r1", Some(1), None, None).unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().clean_generation, Some(2));
 
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        assert_eq!(registry.complete_job("r1", None, None).unwrap(), None);
+        assert_eq!(registry.complete_job("r1", None, None, None).unwrap(), None);
         assert_eq!(
             registry.get("r1").unwrap().clean_generation,
             Some(2),
             "a job that did not claim it leaves it"
         );
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        registry.complete_job("r1", Some(2), None).unwrap();
+        registry.complete_job("r1", Some(2), None, None).unwrap();
         assert_eq!(registry.get("r1").unwrap().clean_generation, None);
     }
 
@@ -721,13 +725,13 @@ mod tests {
         registry.request_clean_sync("r1").unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry
-            .complete_job("r1", Some(1), Some("1.24.2"))
+            .complete_job("r1", Some(1), Some("1.24.2"), None)
             .unwrap();
         assert_eq!(version(&mut registry).as_deref(), Some("1.24.2"));
 
         registry.request_job("r1", JobKind::Pull).unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        registry.complete_job("r1", None, None).unwrap();
+        registry.complete_job("r1", None, None, None).unwrap();
         assert_eq!(
             version(&mut registry).as_deref(),
             Some("1.24.2"),
@@ -754,7 +758,9 @@ mod tests {
         registry.request_job("r1", JobKind::Clone).unwrap();
         registry.claim_job("r1", JobKind::Clone).unwrap();
         registry.forget_full_rebuild("r1").unwrap();
-        registry.complete_job("r1", None, Some("1.25.0")).unwrap();
+        registry
+            .complete_job("r1", None, Some("1.25.0"), None)
+            .unwrap();
         assert_eq!(version(&mut registry).as_deref(), Some("1.25.0"));
     }
 
@@ -768,6 +774,44 @@ mod tests {
         assert_eq!(entry.last_full_rebuild_knot_version, None);
         let json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("last_full_rebuild_knot_version").is_none());
+    }
+
+    /// Issue #57: each successful job records the source it indexed, an
+    /// unknown one included, so that a stale revision never vouches for it;
+    /// a failed job and a legacy entry have none.
+    #[test]
+    fn test_source_revision_is_the_last_successful_jobs() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let revision =
+            |registry: &mut Registry| registry.get("r1").unwrap().source_revision.clone();
+        assert_eq!(revision(&mut registry), None);
+
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry
+            .complete_job("r1", None, None, Some("abc"))
+            .unwrap();
+        assert_eq!(revision(&mut registry).as_deref(), Some("abc"));
+
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry.fail_job("r1", "pull failed".into()).unwrap();
+        assert_eq!(revision(&mut registry).as_deref(), Some("abc"));
+
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        registry.complete_job("r1", None, None, None).unwrap();
+        assert_eq!(revision(&mut registry), None);
+
+        let legacy = r#"{"id":"r1","url":"u","auth_type":"ssh","local_path":"/tmp/r1"}"#;
+        let entry: RepoEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.source_revision, None);
+        assert!(
+            serde_json::to_value(&entry)
+                .unwrap()
+                .get("source_revision")
+                .is_none()
+        );
     }
 
     /// Issue #44: a clean pass that fails keeps its generation for the next
@@ -878,7 +922,7 @@ mod tests {
         assert_eq!(stored.pending_job, Some(JobKind::Clone));
 
         assert_eq!(
-            registry.complete_job("r1", None, None).unwrap(),
+            registry.complete_job("r1", None, None, None).unwrap(),
             Some(JobKind::Clone)
         );
         assert_eq!(

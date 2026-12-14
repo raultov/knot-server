@@ -32,6 +32,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
     cmd.arg("clone")
         .arg("--branch")
         .arg(&repo.branch)
+        .arg("--")
         .arg(&repo.url)
         .arg(local_path);
 
@@ -52,7 +53,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 /// worker runs it before wiping a repository for a fresh clone.
 pub async fn check_remote_reachable(repo: &RepoEntry) -> anyhow::Result<()> {
     let mut cmd = Command::new("git");
-    cmd.args(["ls-remote", "--exit-code"])
+    cmd.args(["ls-remote", "--exit-code", "--"])
         .arg(&repo.url)
         .arg(format!("refs/heads/{}", repo.branch))
         .arg(format!("refs/tags/{}", repo.branch));
@@ -128,6 +129,110 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
+}
+
+/// How long the change check waits for `git ls-remote` (issue #57).
+const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The commit the checkout at `local_path` is at.
+pub async fn checkout_revision(local_path: &str) -> anyhow::Result<String> {
+    let output = tokio::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .current_dir(local_path)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git rev-parse HEAD failed in {local_path}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The commit `repo.branch` names in `repo.url` now, as a pull would check
+/// it out: the ref the checkout tracks ([`TrackedRef`]), or without a
+/// checkout the branch when the remote has one, otherwise the tag, peeled to
+/// its commit. Asks the remote without touching the checkout, never prompts
+/// for credentials, and gives up on a transfer slower than 1 KB/s for 20 s.
+pub async fn remote_revision(repo: &RepoEntry) -> anyhow::Result<String> {
+    let branch = format!("refs/heads/{}", repo.branch);
+    let tag = format!("refs/tags/{}", repo.branch);
+    // The peeled line of an annotated tag is only listed when asked for.
+    let peeled = format!("{tag}^{{}}");
+    let tracks_tag = tokio::task::spawn_blocking({
+        let clone = std::path::PathBuf::from(&repo.local_path);
+        let name = repo.branch.clone();
+        move || {
+            clone.join(".git").exists()
+                && TrackedRef::of(&clone, &name)
+                    .local_ref
+                    .starts_with("refs/tags/")
+        }
+    })
+    .await?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=20",
+    ])
+    .args(["ls-remote", "--exit-code", "--"])
+    .arg(&repo.url)
+    .args([&branch, &tag, &peeled])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(std::process::Stdio::null())
+    .kill_on_drop(true);
+    let output = tokio::time::timeout(LS_REMOTE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "git ls-remote {} gave no answer within {}s",
+                repo.url,
+                LS_REMOTE_TIMEOUT.as_secs()
+            )
+        })??;
+    // `--exit-code` exits with 2 when the remote answered but no ref matched.
+    anyhow::ensure!(
+        output.status.code() != Some(2),
+        "branch '{}' not found in {}",
+        repo.branch,
+        repo.url
+    );
+    anyhow::ensure!(
+        output.status.success(),
+        "git ls-remote {} failed (exit code {:?}): {}",
+        repo.url,
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let listing = String::from_utf8_lossy(&output.stdout);
+    tracked_commit(&listing, &branch, &tag, tracks_tag)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("branch '{}' not found in {}", repo.branch, repo.url))
+}
+
+/// The commit of `branch` in a `git ls-remote` listing, otherwise that of
+/// `tag`, peeled (`<tag>^{}`) when it is an annotated tag; the tag first when
+/// the checkout `tracks_tag`.
+fn tracked_commit<'a>(
+    listing: &'a str,
+    branch: &str,
+    tag: &str,
+    tracks_tag: bool,
+) -> Option<&'a str> {
+    let commit_of = |name: &str| {
+        listing.lines().find_map(|line| {
+            let (sha, reference) = line.split_once('\t')?;
+            (reference == name).then_some(sha)
+        })
+    };
+    let of_tag = || commit_of(&format!("{tag}^{{}}")).or_else(|| commit_of(tag));
+    if tracks_tag {
+        of_tag().or_else(|| commit_of(branch))
+    } else {
+        commit_of(branch).or_else(of_tag)
+    }
 }
 
 /// The remote ref a clone tracks, and the local ref a pull resets it to.
@@ -239,6 +344,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         }
     }
 
@@ -338,6 +444,70 @@ mod tests {
 
         run_git_pull(&repo).await.unwrap();
         assert!(clone_dest.join("moved.txt").exists());
+        // Issue #57: the remote's annotated tag reads as the commit the
+        // checkout is at, not as the tag object, even once a branch of the
+        // same name appears.
+        assert_eq!(
+            remote_revision(&repo).await.unwrap(),
+            checkout_revision(&repo.local_path).await.unwrap()
+        );
+        git(&work, &["push", "origin", "HEAD~1:refs/heads/v1"]);
+        run_git_pull(&repo).await.unwrap();
+        assert_eq!(
+            remote_revision(&repo).await.unwrap(),
+            checkout_revision(&repo.local_path).await.unwrap()
+        );
+    }
+
+    /// Issue #57: the branch wins over a same-named tag, as with
+    /// `git clone --branch`, unless the checkout tracks the tag (a branch
+    /// created after a tag clone); an annotated tag is read peeled.
+    #[test]
+    fn test_tracked_commit_reads_the_ref_a_pull_checks_out() {
+        let (branch, tag) = ("refs/heads/v1", "refs/tags/v1");
+        let annotated = "aaa\trefs/tags/v1\nccc\trefs/tags/v1^{}\n";
+        assert_eq!(tracked_commit(annotated, branch, tag, false), Some("ccc"));
+        let lightweight = "aaa\trefs/tags/v1\n";
+        assert_eq!(tracked_commit(lightweight, branch, tag, false), Some("aaa"));
+        let both = "aaa\trefs/tags/v1\nbbb\trefs/heads/v1\nccc\trefs/tags/v1^{}\n";
+        assert_eq!(tracked_commit(both, branch, tag, false), Some("bbb"));
+        assert_eq!(tracked_commit(both, branch, tag, true), Some("ccc"));
+        let branch_only = "bbb\trefs/heads/v1\n";
+        assert_eq!(tracked_commit(branch_only, branch, tag, true), Some("bbb"));
+        let other = "ddd\trefs/heads/v10\n";
+        assert_eq!(tracked_commit(other, branch, tag, false), None);
+    }
+
+    /// A URL that reads as an option is a repository name to git, never an
+    /// option that runs a command.
+    #[tokio::test]
+    async fn test_a_url_is_never_read_as_an_option() {
+        let dir = TempDir::new().unwrap();
+        // `touch` creates `pwned:x` and the paths git appends.
+        let marker = dir.path().join("pwned");
+        let url = format!("--upload-pack=touch {}:x", marker.display());
+        let repo = create_test_repo_entry("r", url, &dir.path().join("r"));
+        assert!(check_remote_reachable(&repo).await.is_err());
+        assert!(remote_revision(&repo).await.is_err());
+        assert!(run_git_clone(&repo).await.is_err());
+        let ran = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("pwned"));
+        assert!(!ran, "git ran the URL as a command");
+    }
+
+    #[tokio::test]
+    async fn test_remote_revision_reports_a_missing_branch_or_source() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let mut repo = create_test_repo_entry("r", bare_url, &dir.path().join("r"));
+        repo.branch = "nope".into();
+        let err = remote_revision(&repo).await.unwrap_err().to_string();
+        assert!(err.contains("not found"), "{err}");
+        repo.url = dir.path().join("missing").to_string_lossy().into_owned();
+        let err = remote_revision(&repo).await.unwrap_err().to_string();
+        assert!(err.contains("git ls-remote"), "{err}");
     }
 
     #[tokio::test]

@@ -104,7 +104,10 @@ The server heals itself; check before intervening:
   `<workspace>/.locks/<repo_id>.lock`; a lock still held by a running job is never
   removed, whatever its age. Do not delete lock files by hand while a node runs.
 - Repositories not indexed for `KNOT_SERVER_MAX_INDEX_AGE_SECS` (default 24 h) are
-  re-synced by the scheduler.
+  re-synced by the scheduler, whose first pass runs at startup. With
+  `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set (knot-server 0.19.0), an `indexed`
+  repository is also synced when its source changed: look for `changed since its
+  last sync` and `cannot read the source` in the `scheduler` service's logs.
 
 If a repository stays in progress: compare `stage_percent` and its counters
 (`entities_ingested`/`total_entities`, `relationships_created`/`total_relationships`)

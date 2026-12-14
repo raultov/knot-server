@@ -102,6 +102,7 @@ pub async fn register_repo_handler(
         pending_job: None,
         clean_generation: None,
         last_full_rebuild_knot_version: None,
+        source_revision: None,
     };
 
     let registration = match registry.register(entry) {
@@ -174,6 +175,13 @@ fn validate_register_request(
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
             "Repository URL cannot be empty",
+        )));
+    }
+    // git would read it as an option: `--upload-pack=<command>` runs a command.
+    if body.url.starts_with('-') {
+        return Err(HandlerError::from(error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid repository URL: it cannot start with '-'",
         )));
     }
 
@@ -357,6 +365,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -404,6 +413,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         }
     }
 
@@ -523,6 +533,21 @@ mod tests {
         }
         assert!(!one.to_string().contains("s3cret"));
         assert!(!all.to_string().contains("s3cret"));
+    }
+
+    /// A URL git would read as an option is rejected before anything is
+    /// stored or enqueued.
+    #[tokio::test]
+    async fn test_url_starting_with_a_dash_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
+        let body = request("--upload-pack=touch${IFS}pwned:x", None);
+        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let json = json_body(response).await;
+        assert!(json["error"].as_str().unwrap().contains("'-'"), "{json}");
+        assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+        assert!(state.registry.lock().unwrap().list().is_empty());
     }
 
     /// Issue #38: a blank webhook secret is rejected before anything is
@@ -747,6 +772,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -793,6 +819,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry

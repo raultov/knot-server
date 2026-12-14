@@ -1,11 +1,70 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::locking::{is_lock_held, is_lock_stale, remove_stale_lock, repo_lock_path};
 use crate::models::AppState;
 use crate::models::{IndexJob, RepoEntry, RepoStatus};
+
+/// The longest a [`Pacer`] sleeps before it looks at the wall clock again,
+/// and so the longest a pass can be late after the host resumes.
+const MAX_NAP: Duration = Duration::from_secs(60);
+
+/// Runs a loop every `period` of wall-clock time, the first pass at once.
+/// `tokio::time::interval` counts on a clock that stops while the host is
+/// suspended, so a daily pass on a laptop asleep most of the night ran days
+/// late (issue #57).
+pub(crate) struct Pacer {
+    period: Duration,
+    next: SystemTime,
+}
+
+impl Pacer {
+    pub(crate) fn new(period: Duration) -> Self {
+        Self {
+            period,
+            next: SystemTime::now(),
+        }
+    }
+
+    /// Start the period again from now: the next pass is a period after it.
+    pub(crate) fn restart(&mut self) {
+        self.next = self.after(SystemTime::now());
+    }
+
+    /// Wait for the next pass.
+    pub(crate) async fn wait(&mut self) {
+        while let Some(nap) = self.nap(SystemTime::now()) {
+            tokio::time::sleep(nap).await;
+        }
+    }
+
+    /// `None` when a pass is due at `now`, the next one then being a period
+    /// later; otherwise how long to sleep before looking again. A wall clock
+    /// set back by more than a period delays the next pass by one period.
+    fn nap(&mut self, now: SystemTime) -> Option<Duration> {
+        match self.next.duration_since(now) {
+            Ok(remaining) if !remaining.is_zero() => {
+                if remaining > self.period {
+                    self.next = self.after(now);
+                }
+                Some(remaining.min(self.period).min(MAX_NAP))
+            }
+            _ => {
+                self.next = self.after(now);
+                None
+            }
+        }
+    }
+
+    /// A period after `now`, or a year for a period too long to add.
+    fn after(&self, now: SystemTime) -> SystemTime {
+        now.checked_add(self.period)
+            .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
+            .unwrap_or(now + MAX_NAP)
+    }
+}
 
 pub async fn scheduler_loop(
     state: Arc<AppState>,
@@ -13,13 +72,17 @@ pub async fn scheduler_loop(
     stale_lock_timeout_secs: u64,
     max_index_age_secs: u64,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(poll_interval_secs));
-    // Skip the immediate first tick
-    interval.tick().await;
-
+    // The first pass runs at startup: a server restarted more often than the
+    // poll interval would otherwise never run one (issue #57).
+    let mut pacer = Pacer::new(Duration::from_secs(poll_interval_secs));
     loop {
-        interval.tick().await;
-        run_scheduler_iteration(&state, stale_lock_timeout_secs, max_index_age_secs);
+        pacer.wait().await;
+        run_scheduler_iteration(
+            &state,
+            stale_lock_timeout_secs,
+            max_index_age_secs,
+            poll_interval_secs,
+        );
     }
 }
 
@@ -187,12 +250,17 @@ fn pickup_pending_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
     }
 }
 
-/// Enqueue a Pull job when the repo's last-indexed timestamp is older than the
-/// threshold. Returns `true` when a job was successfully enqueued.
+/// Enqueue a Pull job when the repo is due: its index reaches the maximum
+/// age within half a poll interval, so that it is synced at the pass nearest
+/// that age. `last_indexed` is stamped when a job ends, so with a poll
+/// interval equal to the maximum age, a strict comparison skipped every
+/// other pass and synced at twice the interval (issue #57). Returns `true`
+/// when a job was successfully enqueued.
 fn enqueue_if_overdue(
     state: &Arc<AppState>,
     repo: &crate::models::RepoEntry,
     max_index_age_secs: u64,
+    poll_interval_secs: u64,
 ) -> bool {
     let Some(ref last_indexed_str) = repo.last_indexed else {
         return false;
@@ -200,7 +268,7 @@ fn enqueue_if_overdue(
     let Ok(elapsed) = crate::time_utils::elapsed_since_iso8601(last_indexed_str) else {
         return false;
     };
-    if elapsed <= Duration::from_secs(max_index_age_secs) {
+    if !is_due(elapsed, max_index_age_secs, poll_interval_secs) {
         return false;
     }
     tracing::info!(
@@ -211,8 +279,23 @@ fn enqueue_if_overdue(
     );
     // Through the registry: a Pull enqueued without moving the repo to
     // `Queued` would be dropped as stale by the worker's claim.
-    crate::jobs::request_job(state, &repo.id, crate::models::JobKind::Pull)
-        == crate::jobs::JobOutcome::Enqueued
+    match crate::jobs::request_job(state, &repo.id, crate::models::JobKind::Pull) {
+        crate::jobs::JobOutcome::Enqueued => true,
+        crate::jobs::JobOutcome::QueueFull => {
+            tracing::warn!(
+                "Repository {} is due, but the job queue is full: it is retried on the next pass",
+                repo.id
+            );
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether an index `elapsed` old reaches `max_index_age_secs` within half
+/// of `poll_interval_secs`.
+fn is_due(elapsed: Duration, max_index_age_secs: u64, poll_interval_secs: u64) -> bool {
+    elapsed + Duration::from_secs(poll_interval_secs) / 2 > Duration::from_secs(max_index_age_secs)
 }
 
 /// A single scheduler poll: scan every repo for stale locks, pick up stuck
@@ -233,6 +316,7 @@ fn run_scheduler_iteration(
     state: &Arc<AppState>,
     stale_lock_timeout_secs: u64,
     max_index_age_secs: u64,
+    poll_interval_secs: u64,
 ) {
     tracing::info!("Scheduler: checking repositories for stale locks and overdue indexing");
 
@@ -265,7 +349,7 @@ fn run_scheduler_iteration(
             continue;
         }
 
-        if enqueue_if_overdue(state, repo, max_index_age_secs) {
+        if enqueue_if_overdue(state, repo, max_index_age_secs, poll_interval_secs) {
             jobs_enqueued += 1;
         }
     }
@@ -292,7 +376,7 @@ mod tests {
 
         let repo = make_repo("r1", &workspace.join("r1"), RepoStatus::Indexed);
         // no last_indexed → must return false
-        assert!(!enqueue_if_overdue(&state, &repo, 3600));
+        assert!(!enqueue_if_overdue(&state, &repo, 3600, 60));
     }
 
     #[tokio::test]
@@ -309,7 +393,7 @@ mod tests {
         let mut repo = make_repo("r2", &workspace.join("r2"), RepoStatus::Indexed);
         repo.last_indexed = Some(crate::time_utils::format_iso8601(now - 60));
 
-        assert!(!enqueue_if_overdue(&state, &repo, 3600));
+        assert!(!enqueue_if_overdue(&state, &repo, 3600, 60));
     }
 
     #[tokio::test]
@@ -328,7 +412,7 @@ mod tests {
             .add_or_replace(repo.clone())
             .unwrap();
 
-        assert!(enqueue_if_overdue(&state, &repo, 3600));
+        assert!(enqueue_if_overdue(&state, &repo, 3600, 60));
         assert!(rx.try_recv().is_ok(), "expected a job in the channel");
         // Queued, so the worker claims the job instead of dropping it as stale.
         let status = state
@@ -358,7 +442,7 @@ mod tests {
             .add_or_replace(repo.clone())
             .unwrap();
 
-        assert!(!enqueue_if_overdue(&state, &repo, 3600));
+        assert!(!enqueue_if_overdue(&state, &repo, 3600, 60));
         assert!(rx.try_recv().is_err(), "no job while one is running");
         let entry = state.registry.lock().unwrap().get("r5").unwrap().clone();
         assert_eq!(entry.status, RepoStatus::Indexing);
@@ -599,7 +683,7 @@ mod tests {
         leave_old_lock(&workspace, "idle", Duration::from_secs(10));
 
         for _ in 0..3 {
-            run_scheduler_iteration(&state, 3, 86_400);
+            run_scheduler_iteration(&state, 3, 86_400, 60);
         }
         assert_eq!(status_of(&state, "idle"), RepoStatus::Indexed);
         assert!(rx.try_recv().is_err(), "an idle repo is not re-indexed");
@@ -616,7 +700,7 @@ mod tests {
         add_repo(&state, &workspace, "pend", RepoStatus::Pending);
         leave_old_lock(&workspace, "pend", Duration::ZERO);
 
-        run_scheduler_iteration(&state, 3600, 86_400);
+        run_scheduler_iteration(&state, 3600, 86_400, 60);
         assert_eq!(status_of(&state, "pend"), RepoStatus::Queued);
         match rx.try_recv() {
             Ok(IndexJob::Clone { repo_id }) => assert_eq!(repo_id, "pend"),
@@ -633,9 +717,67 @@ mod tests {
         add_repo(&state, &workspace, "pend", RepoStatus::Pending);
         let _held = crate::locking::acquire_file_lock(&repo_lock_path(&workspace, "pend")).unwrap();
 
-        run_scheduler_iteration(&state, 3600, 86_400);
+        run_scheduler_iteration(&state, 3600, 86_400, 60);
         assert_eq!(status_of(&state, "pend"), RepoStatus::Pending);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Issue #57: the first pass is due at once; the next one a period of
+    /// wall-clock time later, however long the sleeps in between lasted.
+    #[test]
+    fn test_pacer_follows_the_wall_clock() {
+        let period = Duration::from_secs(600);
+        let mut pacer = Pacer::new(period);
+        let start = pacer.next;
+        assert_eq!(pacer.nap(start), None, "the first pass runs at startup");
+        assert_eq!(pacer.nap(start), Some(MAX_NAP), "naps are capped");
+        assert_eq!(
+            pacer.nap(start + Duration::from_secs(590)),
+            Some(Duration::from_secs(10))
+        );
+        // A host suspended for hours: the pass is due as soon as it wakes.
+        let resumed = start + Duration::from_secs(5 * 3600);
+        assert_eq!(pacer.nap(resumed), None);
+        assert_eq!(pacer.next, resumed + period);
+        // A pass that outlasts the period: the next one is a period after it.
+        let before = SystemTime::now();
+        pacer.restart();
+        assert!(pacer.next >= before + period);
+    }
+
+    #[test]
+    fn test_pacer_takes_any_period() {
+        let mut pacer = Pacer::new(Duration::from_secs(u64::MAX));
+        assert_eq!(pacer.nap(pacer.next), None);
+        assert!(pacer.nap(SystemTime::now()).is_some());
+        assert!(is_due(Duration::from_secs(1), 1, u64::MAX));
+    }
+
+    #[test]
+    fn test_pacer_survives_a_clock_set_back() {
+        let period = Duration::from_secs(600);
+        let mut pacer = Pacer::new(period);
+        let start = pacer.next;
+        assert_eq!(pacer.nap(start), None);
+        let set_back = start - Duration::from_secs(86_400);
+        assert_eq!(pacer.nap(set_back), Some(MAX_NAP));
+        assert_eq!(pacer.next, set_back + period, "one period, not a day");
+    }
+
+    /// Issue #57: with a poll interval equal to the maximum age, a repository
+    /// synced on one pass is due on the next one, not every other pass; one
+    /// synced half a poll or more before its age is due waits a pass.
+    #[test]
+    fn test_is_due_at_the_pass_nearest_the_maximum_age() {
+        let age = |secs| Duration::from_secs(secs);
+        // Synced on the last pass: its job ended a few seconds after it.
+        assert!(is_due(age(600 - 5), 600, 600));
+        assert!(!is_due(age(200), 600, 600));
+        assert!(is_due(age(301), 600, 600));
+        // A daily age polled hourly: due within half an hour of the age.
+        assert!(!is_due(age(23 * 3600), 86_400, 3600));
+        assert!(is_due(age(23 * 3600 + 1801), 86_400, 3600));
+        assert!(!is_due(age(60), 3600, 60));
     }
 
     #[test]

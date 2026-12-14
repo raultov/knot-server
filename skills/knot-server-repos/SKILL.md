@@ -176,4 +176,6 @@ curl -sS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/webhook/REPO_ID"
 ```
 
 Pushes that never arrive are still picked up by the scheduler, which re-indexes
-repositories older than `KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default).
+repositories older than `KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default), and
+by the change check when `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` is set (knot-server
+0.19.0), which syncs a repository soon after its source changes.

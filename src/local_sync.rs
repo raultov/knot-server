@@ -87,6 +87,15 @@ fn is_scp_like(url: &str) -> bool {
     !drive_letter
 }
 
+/// The directory a local sync of `url` mirrors: a `file://` URL names the
+/// same working tree as its plain path.
+pub fn mirror_source(url: &str) -> String {
+    local_source_path(url).map_or_else(
+        || url.to_string(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
+
 pub fn is_local_path(url: &str) -> bool {
     let Some(p) = local_source_path(url) else {
         return false;
@@ -389,36 +398,136 @@ fn copy_tree(
         let Some((entry, file_type)) = classify_entry(result, src) else {
             continue;
         };
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-
-        if name_str == ".git" || name_str == ".knot" || name_str == ".knot.lock" {
-            continue;
-        }
-        if file_type.is_dir() && should_skip_dir(&name_str) {
-            continue;
-        }
-
         let src_child = entry.path();
-        if should_skip_entry(&src_child, &file_type, tree, gitignore) {
-            continue;
-        }
-
-        let dst_child = dst.join(&name);
-
-        if file_type.is_dir() {
-            sync_dir_child(&src_child, &dst_child, tree);
-        } else if file_type.is_file() {
-            copy_file_child(&src_child, &dst_child);
-        } else {
-            // FIFOs, sockets, device nodes, etc. — not meaningful to copy.
-            tracing::debug!(
-                "skipping non-regular file during local sync: {}",
-                src_child.display()
-            );
+        let dst_child = dst.join(entry.file_name());
+        match mirrored_as(&entry, &file_type, tree, gitignore) {
+            Some(Mirrored::Dir) => sync_dir_child(&src_child, &dst_child, tree),
+            Some(Mirrored::File) => copy_file_child(&src_child, &dst_child),
+            None => {}
         }
     }
     Ok(())
+}
+
+/// How a local sync mirrors an entry of the source tree.
+enum Mirrored {
+    Dir,
+    File,
+}
+
+/// How the source entry `entry` is mirrored, or `None` when it is not: the
+/// `.git` and `.knot` entries, generated directories ([`SKIP_DIRS`]), the
+/// workspace, gitignored paths, symlinks and special files. The mirror and
+/// [`source_fingerprint`] both select entries through it.
+fn mirrored_as(
+    entry: &fs::DirEntry,
+    file_type: &fs::FileType,
+    tree: &SourceTree,
+    gitignore: &Gitignore,
+) -> Option<Mirrored> {
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    if name_str == ".git" || name_str == ".knot" || name_str == ".knot.lock" {
+        return None;
+    }
+    if file_type.is_dir() && should_skip_dir(&name_str) {
+        return None;
+    }
+    let src_child = entry.path();
+    if should_skip_entry(&src_child, file_type, tree, gitignore) {
+        return None;
+    }
+    if file_type.is_dir() {
+        Some(Mirrored::Dir)
+    } else if file_type.is_file() {
+        Some(Mirrored::File)
+    } else {
+        // FIFOs, sockets, device nodes, etc. — not meaningful to copy.
+        tracing::debug!(
+            "skipping non-regular file during local sync: {}",
+            src_child.display()
+        );
+        None
+    }
+}
+
+/// A fingerprint of the files a local sync of `src` into `dst` mirrors: a
+/// SHA-256 of their paths, sizes and modification times, so that an edit, a
+/// new file, a deleted one or a branch switch changes it (issue #57). Only
+/// metadata is read. A directory or file that cannot be read is left out, as
+/// the mirror leaves it out.
+pub fn source_fingerprint(src: &str, dst: &str) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let src_path = PathBuf::from(src);
+    let dst_path = PathBuf::from(dst);
+    if !src_path.is_dir() {
+        anyhow::bail!("Source path is not a directory: {}", src);
+    }
+    let tree = SourceTree {
+        root: &src_path,
+        workspace: workspace_within(&src_path, &dst_path),
+    };
+    let mut files = Vec::new();
+    collect_mirrored_files(
+        &src_path,
+        &tree,
+        &build_gitignore(&src_path, &src_path),
+        &mut files,
+    );
+    files.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (path, len, modified) in &files {
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(modified.to_le_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The files under `dir` a local sync mirrors, as their path relative to
+/// the source root, size and modification time (nanoseconds since the Unix
+/// epoch, 0 when unknown).
+fn collect_mirrored_files(
+    dir: &Path,
+    tree: &SourceTree,
+    gitignore: &Gitignore,
+    files: &mut Vec<(String, u64, i128)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        match mirrored_as(&entry, &file_type, tree, gitignore) {
+            Some(Mirrored::Dir) => {
+                let path = entry.path();
+                collect_mirrored_files(&path, tree, &build_gitignore(tree.root, &path), files);
+            }
+            Some(Mirrored::File) => {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                let modified = metadata.modified().ok().map_or(0, |time| {
+                    match time.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(after) => after.as_nanos() as i128,
+                        Err(before) => -(before.duration().as_nanos() as i128),
+                    }
+                });
+                let path = entry.path();
+                let relative = path.strip_prefix(tree.root).unwrap_or(&path);
+                files.push((
+                    relative.to_string_lossy().into_owned(),
+                    metadata.len(),
+                    modified,
+                ));
+            }
+            None => {}
+        }
+    }
 }
 
 /// Strip the read-only bit from an existing path so a subsequent
@@ -1524,5 +1633,119 @@ mod tests {
 
         assert!(dst.path().join("app.log").exists());
         assert!(dst.path().join("main.rs").exists());
+    }
+
+    /// The source tree of the fingerprint tests: a mirrored file in a
+    /// subdirectory, and entries the mirror leaves out.
+    fn fingerprint_tree() -> (TempDir, String, String) {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("pkg")).unwrap();
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::create_dir_all(src.join("target")).unwrap();
+        fs::write(src.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(src.join("pkg/a.py"), "x = 1\n").unwrap();
+        fs::write(src.join("app.log"), "log\n").unwrap();
+        fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(src.join("target/out.bin"), "bin").unwrap();
+        let dst = dir.path().join("ws").join("repo");
+        let (src, dst) = (
+            src.to_string_lossy().into_owned(),
+            dst.to_string_lossy().into_owned(),
+        );
+        (dir, src, dst)
+    }
+
+    /// Issue #57: an edit, a new file, a deletion or a touch changes the
+    /// fingerprint; an entry the mirror leaves out does not, and neither
+    /// does reading it again.
+    #[test]
+    fn test_source_fingerprint_follows_the_mirrored_files_only() {
+        let (dir, src, dst) = fingerprint_tree();
+        let root = dir.path().join("src");
+        let fingerprint = || source_fingerprint(&src, &dst).unwrap();
+        let first = fingerprint();
+        assert_eq!(first, fingerprint(), "reading twice gives the same");
+
+        fs::write(root.join("app.log"), "more log\n").unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+        fs::write(root.join("target/out.bin"), "rebuilt").unwrap();
+        fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        fs::write(root.join("node_modules/x/i.js"), "1").unwrap();
+        assert_eq!(fingerprint(), first, "entries the mirror leaves out");
+
+        let mut seen = vec![first];
+        let mut changed = |what: &str| {
+            let now = fingerprint();
+            assert!(!seen.contains(&now), "{what} changes the fingerprint");
+            seen.push(now);
+        };
+        fs::write(root.join("pkg/a.py"), "x = 22\n").unwrap();
+        changed("an edit");
+        fs::write(root.join("pkg/b.py"), "").unwrap();
+        changed("a new file");
+        fs::remove_file(root.join("pkg/b.py")).unwrap();
+        fs::rename(root.join("pkg/a.py"), root.join("pkg/c.py")).unwrap();
+        changed("a rename");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(root.join("pkg/c.py"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        changed("a touch");
+        fs::write(root.join(".gitignore"), "").unwrap();
+        changed("a .gitignore that no longer hides app.log");
+    }
+
+    /// Issue #57: the fingerprint covers exactly the files the mirror holds.
+    #[test]
+    fn test_source_fingerprint_covers_the_mirrored_files() {
+        let (_dir, src, dst) = fingerprint_tree();
+        sync_local_working_tree(&src, &dst).unwrap();
+        let src_path = PathBuf::from(&src);
+        let tree = SourceTree {
+            root: &src_path,
+            workspace: None,
+        };
+        let mut fingerprinted = Vec::new();
+        collect_mirrored_files(
+            &src_path,
+            &tree,
+            &build_gitignore(&src_path, &src_path),
+            &mut fingerprinted,
+        );
+        let mut fingerprinted: Vec<String> = fingerprinted.into_iter().map(|f| f.0).collect();
+        fingerprinted.sort();
+        let mut mirrored: Vec<String> = ignore::WalkBuilder::new(&dst)
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| {
+                e.path()
+                    .strip_prefix(&dst)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        mirrored.sort();
+        assert_eq!(fingerprinted, mirrored);
+        assert_eq!(
+            fingerprinted,
+            [
+                ".gitignore",
+                &Path::new("pkg").join("a.py").to_string_lossy()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_source_fingerprint_of_a_missing_source_fails() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        assert!(source_fingerprint(&missing, &dir.path().join("ws/r").to_string_lossy()).is_err());
     }
 }

@@ -72,6 +72,25 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >
 > Upgrade every node of a cluster first: a node still on 0.17.0 runs clean syncs that
 > drop the consumers' calls.
+>
+> ⚠️ **Upgrading to v0.19.0 (knot 1.26.0) — scheduler timing, Java and Python calls.**
+> - `KNOT_SERVER_POLL_INTERVAL_SECS` defaults to `3600` (was `86400`), and the
+>   scheduler's first pass runs at startup. A pass syncs a repository whose index
+>   reaches `KNOT_SERVER_MAX_INDEX_AGE_SECS` within half a poll interval, so with the
+>   defaults a restart syncs at once every repository indexed more than 23.5 h ago.
+>   With a poll interval set equal to the maximum age, repositories are now synced
+>   every interval, not every other one, and a restart syncs every repository
+>   indexed more than half the interval ago.
+> - A registration whose URL starts with `-` is rejected with `400`: git would read
+>   it as an option.
+> - Java: `new Outer.Zeta().ping()` binds like a call through a variable of that type
+>   (it bound to nothing beside a homonym `Outer.Zeta` of another package). Python:
+>   `models.Outer.Mid.Leaf(3)` calls `Outer.Mid.Leaf.__init__`, never that of a
+>   homonym nested in another class. A clean sync fixes the calls already indexed, as
+>   does the next sync that re-indexes the calling file.
+> - The entities of a file whose path holds `:` get new UUIDs as the file is
+>   re-indexed (knot#133); nothing else changes UUID.
+> - `/mcp`'s `tools/list` declares `repo_name` as a name, an array of names or `null`.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -191,7 +210,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
-  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.25.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.26.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
@@ -219,6 +238,11 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 
   The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
 - **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
+- **Change check** (off by default): with `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set, a node checks at that interval the source of every `indexed` repository with no job queued, pending or running, and enqueues a sync only for those whose source changed since their last successful job. It suits local sources, which have no webhook, and remotes that cannot reach the server.
+  - **Git remote**: the commit of the tracked branch, or tag, as `git ls-remote` reads it, against the commit the last job checked out. One `ls-remote` per repository per check, four at a time, at most 30 s each, never prompting for credentials.
+  - **Local source**: the paths, sizes and modification times of the files a sync mirrors (`.gitignore` and the skipped directories apply), against those read before the last job's mirror. Only file metadata is read, so an edit, a new or deleted file, or a branch switch shows; an edit that keeps a file's size and modification time does not. A file the mirror copies that changes all the time, such as a log or a local database, triggers a sync on every check: add it to `.gitignore`.
+  - A source that cannot be read is logged once, under the `scheduler` service, and left to the age rule (`KNOT_SERVER_MAX_INDEX_AGE_SECS`), which still applies to every repository; so is a repository in `error`. A local source whose last successful job ran on 0.18.0 or earlier has no fingerprint recorded, so the first check syncs it; a git repository is compared with its checkout's commit instead.
+  - In a cluster, enable it only once every node runs 0.19.0 or later: an older node rewriting the registry drops the recorded sources, and each local source is synced again. Every node with the setting checks every repository: set it on one node to keep one `ls-remote` per repository per check.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🧹 Clean sync
@@ -429,7 +453,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
   | `webhook` | `knot_server::handlers::webhooks` |
   | `mcp` | `knot_server::handlers::mcp` |
   | `worker` | `knot_server::worker*`, `knot_server::git`, `knot_server::locking` |
-  | `scheduler` | `knot_server::scheduler` |
+  | `scheduler` | `knot_server::scheduler`, `knot_server::change_check` |
   | `pipeline` | `knot::pipeline::*` |
   | `db` | `knot::db::*` |
   | `other` | anything else |
@@ -438,7 +462,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 
   > **Security:** logs include repository URLs, local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
 - **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held.
-- **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently.
+- **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently. With the change check on, it also syncs, within minutes, only the repositories whose source changed.
 
 ### 🛠️ Development & Quality Gates
 
@@ -1178,8 +1202,9 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). |
 | `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1`. |
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1`. |
-| `KNOT_SERVER_POLL_INTERVAL_SECS` | `86400` (24h) | How often the background scheduler runs. Must be at least `1`. |
-| `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed |
+| `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler runs. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
+| `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed. A pass syncs a repository whose index reaches this age within half a poll interval, so each repository is synced on the pass nearest that age. |
+| `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` | `0` (off) | Seconds between the end of one change check and the start of the next: the source of each idle `indexed` repository is checked, a sync being enqueued only when it changed (see [Change check](#-indexing--webhooks)). `60` or more suits most setups. |
 | `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. Only a repository still in `cloning` / `pulling` / `indexing` can have an orphaned lock: its lock file is removed and the repository re-queued. A lock file that a live worker still holds is never removed, however old, and the file every finished job leaves on an idle repository is left alone. |
 | `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS` | `60` | How often the server looks for repositories stuck in `cloning` / `pulling` / `indexing` with no worker holding their lock (left by a crashed node). A repository seen stuck on two consecutive checks is re-enqueued. Must be at least `1`. |
 | `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. Must be at least `1`. |
@@ -1567,7 +1592,8 @@ The Git provider must be able to reach that URL. A server that is only on a
 private network needs a reverse proxy or a tunnel; publish only `/api/webhook/`,
 because the rest of the API is unauthenticated. Pushes that never arrive are
 still picked up by the scheduler, which re-indexes any repository older than
-`KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default).
+`KNOT_SERVER_MAX_INDEX_AGE_SECS` (24 h by default), or sooner by the
+[change check](#-indexing--webhooks) when `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` is set.
 
 After the signature is validated, only a push to the tracked ref
 (`refs/heads/<branch>`, or `refs/tags/<branch>` when the tracked ref is a tag)

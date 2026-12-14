@@ -783,6 +783,45 @@ mod tests {
         );
     }
 
+    /// knot 1.25.1 (knot#131): `repo_name` is declared as a name, an array of
+    /// names or null, the forms the dispatcher accepts, so a client that
+    /// validates its arguments can scope a call to several repositories.
+    #[tokio::test]
+    async fn tools_list_declares_repo_name_as_a_name_an_array_or_null() {
+        let (_, body) = post_json(mcp_app().await, &tools_list_body()).await;
+        let tools = body["result"]["tools"].as_array().expect("tools array");
+        for name in [
+            "search_hybrid_context",
+            "find_callers",
+            "explore_file",
+            "list_files",
+            "list_endpoints",
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == name).expect(name);
+            let branches = tool["inputSchema"]["properties"]["repo_name"]["anyOf"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: repo_name has no anyOf: {tool}"));
+            let has = |kind: &str| branches.iter().any(|b| b["type"] == kind);
+            assert!(has("string") && has("null"), "{name}: {branches:?}");
+            assert!(
+                branches
+                    .iter()
+                    .any(|b| b["type"] == "array" && b["items"]["type"] == "string"),
+                "{name}: no array of names: {branches:?}"
+            );
+        }
+    }
+
+    /// knot 1.25.1 (knot#129): `handle_initialize` keeps knot's `websiteUrl`.
+    #[tokio::test]
+    async fn initialize_advertises_the_knot_repository() {
+        let (_, body) = post_json(mcp_app().await, &initialize_body("2025-11-25")).await;
+        assert_eq!(
+            body["result"]["serverInfo"]["websiteUrl"],
+            "https://github.com/raultov/knot"
+        );
+    }
+
     // ── Cycle 4: notifications ───────────────────────────────────────
 
     #[tokio::test]
