@@ -73,7 +73,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > Upgrade every node of a cluster first: a node still on 0.17.0 runs clean syncs that
 > drop the consumers' calls.
 >
-> ⚠️ **Upgrading to v0.19.0 (knot 1.25.1) — scheduler timing, Python calls.**
+> ⚠️ **Upgrading to v0.19.0 (knot 1.26.0) — scheduler timing, Java and Python calls.**
 > - `KNOT_SERVER_POLL_INTERVAL_SECS` defaults to `3600` (was `86400`), and the
 >   scheduler's first pass runs at startup. A pass syncs a repository whose index
 >   reaches `KNOT_SERVER_MAX_INDEX_AGE_SECS` within half a poll interval, so with the
@@ -83,9 +83,13 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   indexed more than half the interval ago.
 > - A registration whose URL starts with `-` is rejected with `400`: git would read
 >   it as an option.
-> - Python: `models.Outer.Mid.Leaf(3)` calls `Outer.Mid.Leaf.__init__`, never that of a
->   homonym nested in another class. A clean sync fixes the wrong calls already
->   indexed, as does the next sync that re-indexes the calling file.
+> - Java: `new Outer.Zeta().ping()` binds like a call through a variable of that type
+>   (it bound to nothing beside a homonym `Outer.Zeta` of another package). Python:
+>   `models.Outer.Mid.Leaf(3)` calls `Outer.Mid.Leaf.__init__`, never that of a
+>   homonym nested in another class. A clean sync fixes the calls already indexed, as
+>   does the next sync that re-indexes the calling file.
+> - The entities of a file whose path holds `:` get new UUIDs as the file is
+>   re-indexed (knot#133); nothing else changes UUID.
 > - `/mcp`'s `tools/list` declares `repo_name` as a name, an array of names or `null`.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
@@ -206,7 +210,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
-  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.25.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.26.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks

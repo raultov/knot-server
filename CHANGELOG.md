@@ -23,19 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Its interval counted on a clock that stops while the host is suspended, so a daily pass on a laptop could run days late. Passes now follow the wall clock, and a pass is at most a minute late after the host resumes.
   - `last_indexed` is stamped when a job ends, so with the poll interval equal to `KNOT_SERVER_MAX_INDEX_AGE_SECS`, the next pass found the repository just under the age and skipped it: repositories were synced every other pass, every 48 h with the defaults. A pass now syncs a repository whose index reaches the age within half a poll interval, and `KNOT_SERVER_POLL_INTERVAL_SECS` defaults to `3600` (was `86400`), so a repository is synced within half an hour of its maximum age.
   - A pass now logs a repository it could not enqueue because the job queue was full.
+- **Java `new Outer.Zeta().ping()` bound to nothing beside a homonym `Outer.Zeta` in another package** ([#55](https://github.com/raultov/knot-server/issues/55)), through knot 1.26.0 (knot#138): a call on a `new` expression now takes the created type as its receiver, as `Outer.Zeta z = new Outer.Zeta(); z.ping();` does. A type written with its package (`new qa.alpha.Outer.Zeta().ping()`) still leaves the call without a receiver.
 - **A registration URL starting with `-` reached git as an option.** `--upload-pack=<command>` written as an scp-like URL (a colon before any slash) passed validation, and the job's `git ls-remote` ran the command. Such a URL is now rejected with `400`, and every git call takes the URL after `--`.
 
 ### Changed
-- **knot 1.25.1** ([#56](https://github.com/raultov/knot-server/issues/56)), from 1.25.0. `/mcp` serves knot's tool list, dispatcher and server details, so these reach it with no server change:
+- **knot 1.26.0** ([#55](https://github.com/raultov/knot-server/issues/55), [#56](https://github.com/raultov/knot-server/issues/56)), from 1.25.0. `/mcp` serves knot's tool list, dispatcher and server details, so these reach it with no server change:
   - knot#131: `tools/list` declares `repo_name` as a name, an array of names or `null`, the forms the dispatcher accepts, so a client validating its arguments can scope a call to several repositories.
   - knot#130: `max_results`, `max_targets` and `max_depth` sent as an integral float (`1000.0`) or an integer beyond `i64` are read as integers and clamped with a notice, instead of falling back to the default. REST keeps its integer query parameters.
   - knot#129: `initialize` advertises `websiteUrl` `https://github.com/raultov/knot`.
   - knot#132: a Python call through a dotted receiver (`models.Outer.Mid.Leaf(3)`) no longer binds to a homonym nested in another class.
+  - knot#138: a Java call on a `new` expression is typed by the created type (see #55 above).
+  - knot#133: entities of two files whose paths, with the repository name, collide once joined by `:` no longer share UUIDs. Repository ids cannot hold `:`, so in knot-server only a file path holding `:` is concerned: its entities get new UUIDs as the file is re-indexed.
+  - knot#136, knot#137: a sync with no file changed now links the repository's dependencies both ways, and records the embedding-model marker of an index that has none.
+  - knot#135: a sync re-parsing only a nested module's `pom.xml` no longer takes that module for the repository's identity, which dropped the consumers' `DEPENDS_ON` edges.
 
-  Wrong calls of the knot#132 case already indexed are fixed by a clean sync, or by the next sync that re-indexes the calling file.
+  Wrong calls of the knot#132 and knot#138 cases already indexed are fixed by a clean sync, or by the next sync that re-indexes the calling file.
 
 ### Tests
-- `run_index_lifecycle_e2e.sh` Test AE: on a server checking every 2 s, the check runs, unchanged sources are not synced, an uncommitted local edit and a push to a git remote are synced once each, and a server restarted with a poll interval of a day and a maximum age of 1 s syncs an overdue repository at startup. Test AB adds `models.Outer.Mid.Leaf(3)` beside its homonym `Other.Mid.Leaf`, on a clone and after a sync re-parsing the caller.
+- `run_index_lifecycle_e2e.sh` Test AE: on a server checking every 2 s, the check runs, unchanged sources are not synced, an uncommitted local edit and a push to a git remote are synced once each, and a server restarted with a poll interval of a day and a maximum age of 1 s syncs an overdue repository at startup. Test AB adds `models.Outer.Mid.Leaf(3)` and `new Outer.Zeta().ping()`, from a class outside `Zeta`'s hierarchy, beside their homonyms, on a clone and after a sync re-parsing the caller.
 - `run_mcp_e2e.sh` checks the `repo_name` forms of the five scoped tools, `websiteUrl`, `max_targets` `1.0`, and `max_results` `1000.0` and `18446744073709551615`; `run_cross_repo_search_e2e.sh` G0 scopes a search to an array of two of three repositories.
 
 ## [0.18.0] - 2026-12-13
