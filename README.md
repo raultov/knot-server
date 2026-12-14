@@ -73,7 +73,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > Upgrade every node of a cluster first: a node still on 0.17.0 runs clean syncs that
 > drop the consumers' calls.
 >
-> ⚠️ **Upgrading to v0.19.0 (knot 1.25.2) — scheduler timing, Java and Python calls.**
+> ⚠️ **Upgrading to v0.19.0 (knot 1.25.1) — scheduler timing, Python calls.**
 > - `KNOT_SERVER_POLL_INTERVAL_SECS` defaults to `3600` (was `86400`), and the
 >   scheduler's first pass runs at startup. A pass syncs a repository whose index
 >   reaches `KNOT_SERVER_MAX_INDEX_AGE_SECS` within half a poll interval, so with the
@@ -83,8 +83,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   indexed more than half the interval ago.
 > - A registration whose URL starts with `-` is rejected with `400`: git would read
 >   it as an option.
-> - Java: `new Outer.Zeta().ping()` binds like a call through a variable of that type.
->   Python: `models.Outer.Mid.Leaf(3)` calls `Outer.Mid.Leaf.__init__`, never that of a
+> - Python: `models.Outer.Mid.Leaf(3)` calls `Outer.Mid.Leaf.__init__`, never that of a
 >   homonym nested in another class. A clean sync fixes the wrong calls already
 >   indexed, as does the next sync that re-indexes the calling file.
 > - `/mcp`'s `tools/list` declares `repo_name` as a name, an array of names or `null`.

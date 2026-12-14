@@ -82,8 +82,7 @@
 #      dispatched from its own class (knot#115, #50). An Outer.Zeta receiver
 #      and `extends Outer.Zeta` go through the imported Outer, and Python's
 #      Outer.Worker(1) calls Outer.Worker.__init__ (knot#126, knot#127), as
-#      do models.Outer.Mid.Leaf(3) (knot#132) and new Outer.Zeta().ping()
-#      (#55).
+#      models.Outer.Mid.Leaf(3) calls its own (knot#132).
 #  AD. On a sixth server ingesting one entity per batch, a repository deleted
 #      while its sync ingests: once the job ends, nothing of it is left in
 #      Neo4j, Qdrant or the workspace (#52).
@@ -1389,7 +1388,6 @@ printf 'package qa.nest;\n\npublic class Outer extends OuterBase {\n    public s
 # another package; Python's Outer.Worker(1) calls Outer.Worker.__init__.
 # knot 1.25.1 (knot#132, #56): models.Outer.Mid.Leaf(3) calls
 # Outer.Mid.Leaf.__init__, never that of the homonym Other.Mid.Leaf.
-# knot 1.25.2 (#55): so does new Outer.Zeta().ping(), as through a variable.
 mkdir -p "$FIXTURE_DIR/nested-src/qa/alpha" "$FIXTURE_DIR/nested-src/qa/zed" "$FIXTURE_DIR/nested-src/py" \
     "$FIXTURE_DIR/nested-src/py132"
 printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 2;\n        }\n\n        public int pong() {\n            return 3;\n        }\n    }\n}\n' \
@@ -1398,9 +1396,6 @@ printf 'package qa.zed;\n\npublic class Outer {\n    public static class Zeta {\
     > "$FIXTURE_DIR/nested-src/qa/zed/Outer.java"
 printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n}\n' \
     > "$NC_PKG/ZetaUser.java"
-# Not a subclass of Zeta, whose hierarchy would bind ping() without a receiver.
-printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaFresh {\n    public int fresh() {\n        return new Outer.Zeta().ping();\n    }\n}\n' \
-    > "$NC_PKG/ZetaFresh.java"
 printf 'class Other:\n    class Mid:\n        class Leaf:\n            def __init__(self):\n                pass\n\n\nclass Outer:\n    class Mid:\n        class Leaf:\n            def __init__(self, k):\n                self.k = k\n' \
     > "$FIXTURE_DIR/nested-src/py132/models.py"
 printf 'import models\n\n\ndef via_module():\n    return models.Outer.Mid.Leaf(3)\n' > "$FIXTURE_DIR/nested-src/py132/app.py"
@@ -1424,16 +1419,16 @@ nested_members() {
     echo "$fqn|$contains|$calls|$worker|$outer"
 }
 NC_EXPECTED='["qa.nest.Outer.Worker.execute"]|["qa.nest.Outer.Worker"]|["qa.nest.WorkerBase.run"]|execute@qa/nest/Outer.java|'
-# "<ZetaUser EXTENDS>|<use CALLS>|<miss CALLS>|<build CALLS>|<fresh CALLS>|<via_module CALLS>"
+# "<ZetaUser EXTENDS>|<use CALLS>|<miss CALLS>|<build CALLS>|<via_module CALLS>"
 member_types() {
     local edges=() name
     edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: 'ZetaUser'})-[:EXTENDS]->(t:Entity) RETURN collect(t.fqn)")")
-    for name in use miss build fresh via_module; do
+    for name in use miss build via_module; do
         edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: '$name'})-[:CALLS]->(t:Entity) RETURN collect(t.fqn)")")
     done
     (IFS='|'; echo "${edges[*]}")
 }
-MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]|["qa.zed.Outer.Zeta.ping"]|["Outer.Mid.Leaf.__init__"]'
+MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]|["Outer.Mid.Leaf.__init__"]'
 expect "$(nested_members)" = "$NC_EXPECTED" "clone: execute is Outer.Worker's, and super.run() calls WorkerBase.run"
 expect "$(member_types)" = "$MT_EXPECTED" "clone: Outer.Zeta is the imported one's, nested classes' calls reach their own __init__"
 expect "$(explored "$NC_ID" qa/nest/Outer.java execute)" -eq 1 "explore lists the nested method in its file"
