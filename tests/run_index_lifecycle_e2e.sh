@@ -81,10 +81,17 @@
 #  AB. A nested Java class's method is qualified by, contained in and
 #      dispatched from its own class (knot#115, #50). An Outer.Zeta receiver
 #      and `extends Outer.Zeta` go through the imported Outer, and Python's
-#      Outer.Worker(1) calls Outer.Worker.__init__ (knot#126, knot#127).
+#      Outer.Worker(1) calls Outer.Worker.__init__ (knot#126, knot#127), as
+#      do models.Outer.Mid.Leaf(3) (knot#132) and new Outer.Zeta().ping()
+#      (#55).
 #  AD. On a sixth server ingesting one entity per batch, a repository deleted
 #      while its sync ingests: once the job ends, nothing of it is left in
 #      Neo4j, Qdrant or the workspace (#52).
+#  AE. On a seventh server checking sources for changes every 2 s: unchanged
+#      sources are not synced, and an uncommitted edit of a local source and
+#      a push to a git remote are synced once. Restarted with a poll interval
+#      of a day and a maximum age of 1 s, its first scheduler pass runs at
+#      startup (#57).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1389,8 +1396,11 @@ printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta 
     > "$FIXTURE_DIR/nested-src/qa/alpha/Outer.java"
 printf 'package qa.zed;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 1;\n        }\n    }\n}\n' \
     > "$FIXTURE_DIR/nested-src/qa/zed/Outer.java"
-printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n\n    public int fresh() {\n        return new Outer.Zeta().ping();\n    }\n}\n' \
+printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n}\n' \
     > "$NC_PKG/ZetaUser.java"
+# Not a subclass of Zeta, whose hierarchy would bind ping() without a receiver.
+printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaFresh {\n    public int fresh() {\n        return new Outer.Zeta().ping();\n    }\n}\n' \
+    > "$NC_PKG/ZetaFresh.java"
 printf 'class Other:\n    class Mid:\n        class Leaf:\n            def __init__(self):\n                pass\n\n\nclass Outer:\n    class Mid:\n        class Leaf:\n            def __init__(self, k):\n                self.k = k\n' \
     > "$FIXTURE_DIR/nested-src/py132/models.py"
 printf 'import models\n\n\ndef via_module():\n    return models.Outer.Mid.Leaf(3)\n' > "$FIXTURE_DIR/nested-src/py132/app.py"
@@ -1496,6 +1506,77 @@ if start_side_server $((SERVER_PORT + 6)) "$FIXTURE_DIR" "$DEL_WS" "$SUITE_DIR/s
     expect_kept "$DEL_SRC/m1.py"
 else
     fail "the server with batches of one entity starts"
+fi
+stop_side_server
+
+# ── Test AE: change-based scheduling, and the first scheduler pass (#57) ──
+echo -e "\n${CYAN}Test AE: only a changed source is synced, and the first scheduler pass runs at startup${NC}"
+CC_WS="$FIXTURE_DIR/ws-change"
+mkdir -p "$CC_WS" "$FIXTURE_DIR/cclocal" "$FIXTURE_DIR/ccgit-src"
+ln -s /tmp/fastembed_cache_shared "$CC_WS/fastembed_cache"
+printf 'def cc_local_one():\n    return 1\n' > "$FIXTURE_DIR/cclocal/one.py"
+printf 'def cc_git_one():\n    return 1\n' > "$FIXTURE_DIR/ccgit-src/one.py"
+make_bare ccgit
+# changes_seen <id>: how many times the change check enqueued a sync of <id>.
+changes_seen() {
+    grep -c "the source of '$1' changed since its last sync" "$SERVER_LOG" || true
+}
+# entity_count <repo> <name>
+entity_count() {
+    neo4j_query_value "MATCH (e:Entity {repo_name: '$1', name: '$2'}) RETURN count(e)"
+}
+if start_side_server $((SERVER_PORT + 7)) "$FIXTURE_DIR" "$CC_WS" "$SUITE_DIR/side-change.log" \
+    KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS=2; then
+    expect "$(grep -c 'Change check started (every 2s)' "$SERVER_LOG")" = 1 "the change check runs"
+    CC_LOCAL_ID=$(register_repo "$FIXTURE_DIR/cclocal")
+    CC_GIT_ID=$(register_repo "$FIXTURE_DIR/ccgit.git")
+    if wait_indexed "$CC_LOCAL_ID" && wait_indexed "$CC_GIT_ID"; then
+        pass "a local source and a git remote are indexed"
+    else
+        fail "a local source and a git remote are indexed"
+    fi
+    CC_LOCAL_AT=$(repo_field "$CC_LOCAL_ID" last_indexed)
+    CC_GIT_AT=$(repo_field "$CC_GIT_ID" last_indexed)
+    sleep 8
+    expect "$(repo_field "$CC_LOCAL_ID" last_indexed)|$(repo_field "$CC_GIT_ID" last_indexed)" = \
+        "$CC_LOCAL_AT|$CC_GIT_AT" "four change checks later, neither unchanged source was synced"
+    expect "$(changes_seen "$CC_LOCAL_ID")|$(changes_seen "$CC_GIT_ID")" = "0|0" "no change was seen"
+
+    printf '\n\ndef cc_local_two():\n    return 2\n' >> "$FIXTURE_DIR/cclocal/one.py"
+    if wait_indexed "$CC_LOCAL_ID" "$CC_LOCAL_AT"; then
+        pass "an uncommitted edit of the local source is synced"
+    else
+        fail "an uncommitted edit of the local source is synced"
+    fi
+    expect "$(entity_count "$CC_LOCAL_ID" cc_local_two)" -eq 1 "the edit is indexed"
+    printf 'def cc_git_two():\n    return 2\n' > "$FIXTURE_DIR/ccgit-src/two.py"
+    push_change ccgit "add two.py"
+    if wait_indexed "$CC_GIT_ID" "$CC_GIT_AT"; then
+        pass "a push to the git remote is synced"
+    else
+        fail "a push to the git remote is synced"
+    fi
+    expect "$(entity_count "$CC_GIT_ID" cc_git_two)" -eq 1 "the pushed file is indexed"
+    sleep 6
+    expect "$(changes_seen "$CC_LOCAL_ID")|$(changes_seen "$CC_GIT_ID")" = "1|1" \
+        "each change was synced once: the job recorded the source it indexed"
+    CC_GIT_AT=$(repo_field "$CC_GIT_ID" last_indexed)
+    stop_side_server
+
+    # A poll interval of a day used to delay the first pass by a day.
+    sleep 1
+    if start_side_server $((SERVER_PORT + 7)) "$FIXTURE_DIR" "$CC_WS" "$SUITE_DIR/side-change-2.log" \
+        KNOT_SERVER_POLL_INTERVAL_SECS=86400 KNOT_SERVER_MAX_INDEX_AGE_SECS=1; then
+        if wait_indexed "$CC_GIT_ID" "$CC_GIT_AT"; then
+            pass "the first scheduler pass runs at startup and syncs an overdue repository"
+        else
+            fail "the first scheduler pass runs at startup and syncs an overdue repository"
+        fi
+    else
+        fail "the server restarts with a poll interval of a day"
+    fi
+else
+    fail "the server checking sources for changes starts"
 fi
 stop_side_server
 
