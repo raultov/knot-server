@@ -373,8 +373,11 @@ fn action_label(action: &GitAction) -> &'static str {
 
 /// Execute the git-level operation (clone / pull / local-sync) for the plan
 /// action, emitting a single "starting" and "complete" log regardless of which
-/// branch is taken.
-async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<()> {
+/// branch is taken. Returns the source revision the job indexes (issue #57),
+/// `None` when it cannot be read: a local source's fingerprint, taken before
+/// mirroring so that an edit made meanwhile shows as a change, or the commit
+/// the checkout is at.
+async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<Option<String>> {
     tracing::info!(
         "Worker: starting {} for '{}' from {}",
         action_label(action),
@@ -383,17 +386,16 @@ async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<(
     );
     match action {
         GitAction::LocalSync => {
-            // A `file://` URL names the same working tree as its plain path.
-            let src = crate::local_sync::local_source_path(&repo.url).map_or_else(
-                || repo.url.clone(),
-                |path| path.to_string_lossy().into_owned(),
-            );
+            let src = crate::local_sync::mirror_source(&repo.url);
             let dst = repo.local_path.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::local_sync::sync_local_working_tree(&src, &dst)
+            let fingerprint = tokio::task::spawn_blocking(move || {
+                let fingerprint = crate::local_sync::source_fingerprint(&src, &dst);
+                crate::local_sync::sync_local_working_tree(&src, &dst).map(|()| fingerprint)
             })
             .instrument(tracing::info_span!("git_sync"))
             .await??;
+            log_git_phase_complete(repo, action);
+            return Ok(revision_or_log(repo, fingerprint));
         }
         GitAction::Pull => {
             crate::git::run_git_pull(repo)
@@ -406,12 +408,30 @@ async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<(
                 .await?;
         }
     }
+    log_git_phase_complete(repo, action);
+    let commit = crate::git::checkout_revision(&repo.local_path).await;
+    Ok(revision_or_log(repo, commit))
+}
+
+fn log_git_phase_complete(repo: &RepoEntry, action: &GitAction) {
     tracing::info!(
         "Worker: {} complete for '{}'",
         action_label(action),
         repo.id
     );
-    Ok(())
+}
+
+/// The source revision, or `None` after logging why it is unknown: the next
+/// change check then syncs the repository again.
+fn revision_or_log(repo: &RepoEntry, revision: anyhow::Result<String>) -> Option<String> {
+    revision
+        .inspect_err(|e| {
+            tracing::warn!(
+                "Worker: the source revision of '{}' is unknown: {e:#}",
+                repo.id
+            );
+        })
+        .ok()
 }
 
 fn mark_indexing(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyhow::Result<()> {
@@ -562,11 +582,13 @@ fn known_knot_version() -> Option<&'static str> {
 
 /// Record the successful job, and enqueue the job requested while it ran.
 /// `rebuilt` says whether it rebuilt the index from scratch, which records
-/// this build's knot version (issue #51).
+/// this build's knot version (issue #51). `source_revision` is the source it
+/// indexed (issue #57).
 fn mark_indexed(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     rebuilt: bool,
+    source_revision: Option<&str>,
 ) -> anyhow::Result<()> {
     let pending = state
         .registry
@@ -576,6 +598,7 @@ fn mark_indexed(
             &repo.id,
             repo.clean_generation,
             rebuilt.then(known_knot_version).flatten(),
+            source_revision,
         )?;
     crate::metrics::set_last_success(&repo.id);
     match pending {
@@ -777,7 +800,7 @@ async fn run_locked_job(
     let wiped = wipe_before_action(state, repo, &job_plan, job).await?;
 
     // 3. Execute the git phase (status was set to Cloning/Pulling by worker_loop)
-    run_git_phase(repo, &job_plan.action).await?;
+    let source_revision = run_git_phase(repo, &job_plan.action).await?;
 
     // 4. Mark Indexing
     mark_indexing(state, repo)?;
@@ -809,7 +832,7 @@ async fn run_locked_job(
     // 7. Mark Indexed. A clean pass deletes the index or fails the job, and a
     //    confirmed wipe leaves no index or saved state behind: either way the
     //    pipeline rebuilt the index from every file.
-    mark_indexed(state, repo, clean || wiped)?;
+    mark_indexed(state, repo, clean || wiped, source_revision.as_deref())?;
     tracing::info!("Worker: job completed for '{}'", repo.id);
     Ok(())
 }
@@ -1313,6 +1336,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
 
         state
@@ -1440,6 +1464,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -1491,6 +1516,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -1541,6 +1567,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -1690,6 +1717,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -1820,9 +1848,44 @@ mod tests {
         repo.url = format!("file://{}", src.display());
         assert!(crate::local_sync::is_local_path(&repo.url));
 
-        run_git_phase(&repo, &GitAction::LocalSync).await.unwrap();
+        let revision = run_git_phase(&repo, &GitAction::LocalSync).await.unwrap();
 
         assert!(mirror.join("a.py").is_file());
+        // Issue #57: the job indexes the source the change check reads.
+        assert_eq!(
+            revision.unwrap(),
+            crate::local_sync::source_fingerprint(
+                &src.to_string_lossy(),
+                &mirror.to_string_lossy()
+            )
+            .unwrap()
+        );
+    }
+
+    /// Issue #57: a clone or a pull indexes the commit the remote's branch is
+    /// at, as `git ls-remote` reads it.
+    #[tokio::test]
+    async fn test_git_phase_returns_the_remote_commit_it_checked_out() {
+        let dir = TempDir::new().unwrap();
+        let bare = create_bare_repo(dir.path());
+        let mut repo = make_test_repo("rev", &dir.path().join("rev"), RepoStatus::Cloning);
+        repo.url = bare;
+
+        let cloned = run_git_phase(&repo, &GitAction::FreshClone).await.unwrap();
+        assert_eq!(
+            cloned,
+            Some(crate::git::remote_revision(&repo).await.unwrap())
+        );
+
+        let seed = dir.path().join("seed");
+        std::fs::write(seed.join("b.py"), "x = 1\n").unwrap();
+        commit_and_push(&seed);
+        let pulled = run_git_phase(&repo, &GitAction::Pull).await.unwrap();
+        assert_ne!(pulled, cloned);
+        assert_eq!(
+            pulled,
+            Some(crate::git::remote_revision(&repo).await.unwrap())
+        );
     }
 
     /// Issue #52: the job of a repository deleted while it ran removes what
@@ -1972,7 +2035,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
 
-        mark_indexed(&state, &repo, false).unwrap();
+        mark_indexed(&state, &repo, false, None).unwrap();
         let job = job_rx.try_recv().expect("one Pull after the job");
         assert!(matches!(job, IndexJob::Pull { .. }));
         assert!(job_rx.try_recv().is_err(), "exactly one extra job");
@@ -2015,7 +2078,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.url, "https://invalid.example/new/moved.git");
 
-        mark_indexed(&state, &repo, false).unwrap();
+        mark_indexed(&state, &repo, false, None).unwrap();
         let job = job_rx.try_recv().expect("the Clone after the job");
         assert!(matches!(job, IndexJob::Clone { .. }));
         assert!(matches!(
@@ -2337,14 +2400,14 @@ mod tests {
             .unwrap();
 
         post_sync(&state, "again", true).await;
-        mark_indexed(&state, &repo, true).unwrap();
+        mark_indexed(&state, &repo, true, None).unwrap();
         let job = job_rx.try_recv().expect("the clean pass after the job");
         assert_eq!(registry_entry(&state, "again").clean_generation, Some(2));
 
         assert!(claim_queued_job(&state, "again", &job).is_some());
         let claimed = registry_entry(&state, "again");
         assert!(clean_pass_plan(&claimed, &job).is_some());
-        mark_indexed(&state, &claimed, true).unwrap();
+        mark_indexed(&state, &claimed, true, None).unwrap();
         let entry = registry_entry(&state, "again");
         assert_eq!(entry.clean_generation, None);
         assert_eq!(entry.status, RepoStatus::Indexed);

@@ -1,3 +1,4 @@
+mod change_check;
 mod cleanup;
 mod config;
 mod fs_utils;
@@ -177,6 +178,17 @@ async fn main() -> anyhow::Result<()> {
         stale_lock_timeout,
         max_index_age
     );
+
+    if cfg.change_check_interval_secs > 0 {
+        tokio::spawn(change_check::change_check_loop(
+            state.clone(),
+            cfg.change_check_interval_secs,
+        ));
+        tracing::info!(
+            "Change check started (every {}s)",
+            cfg.change_check_interval_secs
+        );
+    }
 
     tokio::spawn(scheduler::stuck_repo_loop(
         state.clone(),

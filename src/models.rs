@@ -106,6 +106,12 @@ pub struct RepoEntry {
     /// so a rebuild that fails leaves it unset; kept by incremental syncs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_full_rebuild_knot_version: Option<String>,
+    /// The source the last successful job indexed (issue #57): the commit a
+    /// git checkout was at, or a fingerprint of the files a local sync
+    /// mirrored ([`crate::local_sync::source_fingerprint`]). Unset when
+    /// unknown. The change check compares it with the source's current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 /// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
@@ -643,6 +649,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -815,6 +822,7 @@ mod tests {
             pending_job: Some(JobKind::Pull),
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

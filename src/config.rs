@@ -91,7 +91,7 @@ pub struct ServerConfig {
     #[arg(
         long,
         env = "KNOT_SERVER_POLL_INTERVAL_SECS",
-        default_value_t = 86400,
+        default_value_t = 3600,
         value_parser = at_least_one::<u64>("KNOT_SERVER_POLL_INTERVAL_SECS")
     )]
     pub poll_interval_secs: u64,
@@ -115,6 +115,16 @@ pub struct ServerConfig {
 
     #[arg(long, env = "KNOT_SERVER_MAX_INDEX_AGE_SECS", default_value_t = 86400)]
     pub max_index_age_secs: u64,
+
+    /// How often the sources of `indexed` repositories are checked for a
+    /// change, a sync being enqueued only for those that changed (issue #57).
+    /// `0`, the default, turns the check off.
+    #[arg(
+        long,
+        env = "KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS",
+        default_value_t = 0
+    )]
+    pub change_check_interval_secs: u64,
 
     #[arg(
         long,
@@ -393,6 +403,24 @@ mod tests {
         // hidden, deprecated and `Option<u64>`.
         let cfg = parse_args(&["--embed-dim", "384"]);
         assert_eq!(cfg.embed_dim, Some(384));
+    }
+
+    /// Issue #57: hourly passes sync a repository within half an hour of its
+    /// maximum age.
+    #[test]
+    fn test_poll_interval_is_hourly_by_default() {
+        let cfg = parse_args(&[]);
+        assert_eq!(
+            (cfg.poll_interval_secs, cfg.max_index_age_secs),
+            (3600, 86_400)
+        );
+    }
+
+    #[test]
+    fn test_change_check_interval_is_off_by_default() {
+        assert_eq!(parse_args(&[]).change_check_interval_secs, 0);
+        let cfg = parse_args(&["--change-check-interval-secs", "600"]);
+        assert_eq!(cfg.change_check_interval_secs, 600);
     }
 
     #[test]

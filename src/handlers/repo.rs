@@ -102,6 +102,7 @@ pub async fn register_repo_handler(
         pending_job: None,
         clean_generation: None,
         last_full_rebuild_knot_version: None,
+        source_revision: None,
     };
 
     let registration = match registry.register(entry) {
@@ -357,6 +358,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -404,6 +406,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         }
     }
 
@@ -747,6 +750,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
@@ -793,6 +797,7 @@ mod tests {
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
+            source_revision: None,
         };
         state
             .registry
