@@ -1380,13 +1380,20 @@ printf 'package qa.nest;\n\npublic class Outer extends OuterBase {\n    public s
 # knot 1.25.0 (knot#126, knot#127, #54): an Outer.Zeta receiver and
 # `extends Outer.Zeta` go through the imported Outer, never the homonym of
 # another package; Python's Outer.Worker(1) calls Outer.Worker.__init__.
-mkdir -p "$FIXTURE_DIR/nested-src/qa/alpha" "$FIXTURE_DIR/nested-src/qa/zed" "$FIXTURE_DIR/nested-src/py"
+# knot 1.25.1 (knot#132, #56): models.Outer.Mid.Leaf(3) calls
+# Outer.Mid.Leaf.__init__, never that of the homonym Other.Mid.Leaf.
+# knot 1.25.2 (#55): so does new Outer.Zeta().ping(), as through a variable.
+mkdir -p "$FIXTURE_DIR/nested-src/qa/alpha" "$FIXTURE_DIR/nested-src/qa/zed" "$FIXTURE_DIR/nested-src/py" \
+    "$FIXTURE_DIR/nested-src/py132"
 printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 2;\n        }\n\n        public int pong() {\n            return 3;\n        }\n    }\n}\n' \
     > "$FIXTURE_DIR/nested-src/qa/alpha/Outer.java"
 printf 'package qa.zed;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 1;\n        }\n    }\n}\n' \
     > "$FIXTURE_DIR/nested-src/qa/zed/Outer.java"
-printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n}\n' \
+printf 'package qa.nest;\n\nimport qa.zed.Outer;\n\npublic class ZetaUser extends Outer.Zeta {\n    private Outer.Zeta zeta = new Outer.Zeta();\n\n    public int use() {\n        return zeta.ping();\n    }\n\n    public int miss() {\n        return zeta.pong();\n    }\n\n    public int fresh() {\n        return new Outer.Zeta().ping();\n    }\n}\n' \
     > "$NC_PKG/ZetaUser.java"
+printf 'class Other:\n    class Mid:\n        class Leaf:\n            def __init__(self):\n                pass\n\n\nclass Outer:\n    class Mid:\n        class Leaf:\n            def __init__(self, k):\n                self.k = k\n' \
+    > "$FIXTURE_DIR/nested-src/py132/models.py"
+printf 'import models\n\n\ndef via_module():\n    return models.Outer.Mid.Leaf(3)\n' > "$FIXTURE_DIR/nested-src/py132/app.py"
 printf 'class Outer:\n    class Worker:\n        def __init__(self, n):\n            self.n = n\n\n\nclass Worker:\n    def __init__(self, n):\n        self.n = n\n\n\ndef build():\n    return Outer.Worker(1)\n' \
     > "$FIXTURE_DIR/nested-src/py/shapes.py"
 make_bare nested
@@ -1407,25 +1414,26 @@ nested_members() {
     echo "$fqn|$contains|$calls|$worker|$outer"
 }
 NC_EXPECTED='["qa.nest.Outer.Worker.execute"]|["qa.nest.Outer.Worker"]|["qa.nest.WorkerBase.run"]|execute@qa/nest/Outer.java|'
-# "<ZetaUser EXTENDS>|<use CALLS>|<miss CALLS>|<build CALLS>"
+# "<ZetaUser EXTENDS>|<use CALLS>|<miss CALLS>|<build CALLS>|<fresh CALLS>|<via_module CALLS>"
 member_types() {
     local edges=() name
     edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: 'ZetaUser'})-[:EXTENDS]->(t:Entity) RETURN collect(t.fqn)")")
-    for name in use miss build; do
+    for name in use miss build fresh via_module; do
         edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: '$name'})-[:CALLS]->(t:Entity) RETURN collect(t.fqn)")")
     done
     (IFS='|'; echo "${edges[*]}")
 }
-MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]'
+MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]|["qa.zed.Outer.Zeta.ping"]|["Outer.Mid.Leaf.__init__"]'
 expect "$(nested_members)" = "$NC_EXPECTED" "clone: execute is Outer.Worker's, and super.run() calls WorkerBase.run"
-expect "$(member_types)" = "$MT_EXPECTED" "clone: Outer.Zeta is the imported one's, Outer.Worker(1) calls its own __init__"
+expect "$(member_types)" = "$MT_EXPECTED" "clone: Outer.Zeta is the imported one's, nested classes' calls reach their own __init__"
 expect "$(explored "$NC_ID" qa/nest/Outer.java execute)" -eq 1 "explore lists the nested method in its file"
 printf '\n// touched\n' >> "$NC_PKG/Outer.java"
-push_change nested "touch the nested class's file only"
+printf '\n# touched\n' >> "$FIXTURE_DIR/nested-src/py132/app.py"
+push_change nested "touch the nested class's file and a caller only"
 if sync_and_wait "$NC_ID"; then
-    pass "sync of the nested class's file completed"
+    pass "sync of the nested class's file and a caller completed"
 else
-    fail "sync of the nested class's file completed"
+    fail "sync of the nested class's file and a caller completed"
 fi
 expect "$(nested_members)" = "$NC_EXPECTED" "sync: the re-indexed nested method keeps its class and its call"
 expect "$(member_types)" = "$MT_EXPECTED" "sync: the member-type and __init__ edges are kept"

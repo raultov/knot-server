@@ -14,7 +14,8 @@
 #   M6 — parity with the REST surface (MCP on node A vs REST on node B)
 #        plus byte-identical find_callers output across nodes
 #   M7 — explicit truncation: max_targets is forwarded and both surfaces
-#        report the same TRUE total / shown count / truncated flag
+#        report the same TRUE total / shown count / truncated flag; an
+#        integral float or a huge integer limit is honoured (knot#130)
 #
 # The statelessness invariant (D2: no Mcp-Session-Id) is asserted on EVERY
 # response captured by this suite — both nodes, including the restarted node
@@ -263,6 +264,8 @@ assert_eq "$M1_STATUS" "200" "M1: initialize returns 200"
 assert_contains "$M1_CT" "application/json" "M1: response is application/json"
 assert_contains "$(cat "$TMP/init-resp.json")" '"tools"' "M1: tools capability advertised"
 assert_contains "$(cat "$TMP/init-resp.json")" '"knot-server"' "M1: serverInfo identifies knot-server"
+assert_eq "$(jq -r '.result.serverInfo.websiteUrl' "$TMP/init-resp.json")" "https://github.com/raultov/knot" \
+    "M1: serverInfo keeps knot's websiteUrl (knot#129)"
 assert_no_session_header "$TMP/init-headers.txt" \
     "M1: no Mcp-Session-Id on initialize (node A)"
 
@@ -284,6 +287,16 @@ assert_contains "$M2_TOOLS" "explore_file" "M2: explore_file listed"
 assert_contains "$M2_TOOLS" "list_endpoints" "M2: list_endpoints listed"
 assert_contains "$M2_TOOLS" "list_repo_dependencies" "M2: list_repo_dependencies listed"
 assert_contains "$M2_TOOLS" "list_repositories" "M2: list_repositories listed"
+# knot#131: each scoped tool declares repo_name as a name, an array of names
+# or null, the forms the dispatcher accepts.
+M2_REPO_NAME_FORMS=$(jq -r '[.result.tools[]
+    | select(.name | IN("search_hybrid_context", "find_callers", "explore_file", "list_files", "list_endpoints"))
+    | .name + ":" + ([.inputSchema.properties.repo_name.anyOf[]?
+        | if .type == "array" then "array<" + (.items.type // "?") + ">" else .type end] | sort | join("|"))]
+    | join(" ")' "$TMP/tools-list-resp.json")
+assert_eq "$M2_REPO_NAME_FORMS" \
+    "search_hybrid_context:array<string>|null|string find_callers:array<string>|null|string explore_file:array<string>|null|string list_files:array<string>|null|string list_endpoints:array<string>|null|string" \
+    "M2: repo_name is a name, an array of names or null in every scoped tool (knot#131)"
 assert_no_session_header "$TMP/tools-list-headers.txt" \
     "M2: no Mcp-Session-Id on tools/list (node B)"
 
@@ -509,6 +522,26 @@ assert_eq "$M7_MCP_TOTAL" "$M7_REST_TOTAL" \
 assert_eq "$M7_MCP_SHOWN" "$M7_REST_SHOWN" \
     "M7: /mcp and REST agree on the shown target count (mcp: $M7_MCP_SHOWN vs rest: $M7_REST_SHOWN)"
 
+# knot#130: an integral float is the same request as the integer, not an
+# absent argument (whose default of 25 targets would not truncate here).
+sed 's/"max_targets":1}/"max_targets":1.0}/' "$TMP/callers-truncated.json" > "$TMP/callers-float.json"
+M7_FLOAT_STATUS=$(mcp_post "$BASE_A" "$TMP/callers-float.json" "callers-float")
+M7_FLOAT_TEXT=$(jq -r '.result.content[0].text' "$TMP/callers-float-resp.json" 2>/dev/null || echo "")
+assert_eq "$M7_FLOAT_STATUS $(grep -oE 'cover only the [0-9]+ of [0-9]+ targets shown' <<< "$M7_FLOAT_TEXT")" \
+    "200 cover only the $M7_MCP_SHOWN of $M7_MCP_TOTAL targets shown" \
+    "M7: max_targets 1.0 truncates as max_targets 1 does (knot#130)"
+
+# An integral float or an integer beyond i64 above the maximum is clamped
+# with a notice, not replaced by the default.
+for RAW in 1000.0 18446744073709551615; do
+    printf '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"greeting","repo_name":"mcp-fixture","max_results":%s}}}' \
+        "$RAW" > "$TMP/search-max.json"
+    M7_MAX_STATUS=$(mcp_post "$BASE_B" "$TMP/search-max.json" "search-max")
+    M7_MAX_TEXT=$(jq -r '.result.content[0].text' "$TMP/search-max-resp.json" 2>/dev/null || echo "")
+    assert_eq "$M7_MAX_STATUS $(grep -c '`max_results` was clamped from .* to the advertised maximum of 100' <<< "$M7_MAX_TEXT")" \
+        "200 1" "M7: max_results $RAW is clamped to 100 with a notice (knot#130)"
+done
+
 # ── M8: Origin, protocol version header, invalid messages ────────
 echo -e "\n${YELLOW}[M8] Origin (#48), MCP-Protocol-Version (#46) and invalid messages (#47)${NC}"
 
@@ -559,6 +592,7 @@ echo "  - Real indexed content served through the MCP surface (M4)"
 echo "  - Protocol-level error contract, on both nodes (M5)"
 echo "  - MCP/REST parity across nodes + identical output per node (M6)"
 echo "  - max_targets forwarding + same true total/truncation on both surfaces (M7)"
+echo "  - repo_name forms in tools/list, websiteUrl, integral-float and huge limits (M1/M2/M7)"
 echo "  - Origin check, MCP-Protocol-Version check and JSON-RPC error codes (M8)"
 
 if [ "$FAILED" -gt 0 ]; then

@@ -7,7 +7,8 @@
 #
 # Group S — cross-repo search scenarios
 # Group C — cross-repo callers scenarios
-# Group G — repo=all registry-confinement scenarios (ghost repository)
+# Group G — repo=all registry-confinement scenarios (ghost repository), and
+#           an /mcp repo_name array scoped to two of three repositories
 # Regression guards pin the per-repo routes as unchanged.
 
 set -e
@@ -627,6 +628,28 @@ if [ "$GHOST_SANITY_CODE" = "200" ] && [ "$GHOST_SANITY_HITS" -ge 1 ]; then
 else
     echo -e "${RED}SETUP FAILED${NC} — GhostEntity not retrievable from registered repo C (status=$GHOST_SANITY_CODE, hits=$GHOST_SANITY_HITS)"
     cat /tmp/ghost_sanity.json 2>/dev/null; exit 1
+fi
+
+# ── G0: /mcp scopes a call to an array of repositories (knot#131) ──
+echo -e "\n${CYAN}G0: /mcp repo_name as an array answers from the listed repositories only${NC}"
+# mcp_search_repos <repo_name JSON>: the repositories a search answers from.
+mcp_search_repos() {
+    local body
+    body=$(jq -cn --argjson scope "$1" '{jsonrpc: "2.0", id: 62, method: "tools/call",
+        params: {name: "search_hybrid_context",
+                 arguments: {query: "GhostEntity SharedUtil work", repo_name: $scope, max_results: 50}}}')
+    curl -s -X POST "$BASE_URL/mcp" -H "Content-Type: application/json" -H "Accept: application/json" \
+        --data-binary "$body" | jq -r '.result.content[0].text // ""' \
+        | grep -oE '\(repo: [^)]+\)' | sed 's/^(repo: //; s/)$//' | sort -u | paste -sd, -
+}
+G0_PAIR=$(mcp_search_repos "[\"$REPO_A_ID\",\"$REPO_B_ID\"]")
+G0_ALL=$(mcp_search_repos "[\"$REPO_A_ID\",\"$REPO_B_ID\",\"$REPO_C_ID\"]")
+G0_EXPECTED_PAIR=$(printf '%s\n' "$REPO_A_ID" "$REPO_B_ID" | sort | paste -sd, -)
+G0_EXPECTED_ALL=$(printf '%s\n' "$REPO_A_ID" "$REPO_B_ID" "$REPO_C_ID" | sort | paste -sd, -)
+if [ "$G0_PAIR" = "$G0_EXPECTED_PAIR" ] && [ "$G0_ALL" = "$G0_EXPECTED_ALL" ]; then
+    pass "G0 — [A, B] answers from '$G0_PAIR' only; [A, B, C] reaches '$G0_ALL'"
+else
+    fail "G0 — [A, B] answered from '$G0_PAIR' (expected '$G0_EXPECTED_PAIR'), [A, B, C] from '$G0_ALL' (expected '$G0_EXPECTED_ALL')"
 fi
 
 echo -n "  Stopping knot-server..."
