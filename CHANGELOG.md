@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
 ### Added
 - **Change check: sync a repository when its source changed** ([#57](https://github.com/raultov/knot-server/issues/57)). `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS`, `0` (off) by default, makes a node check at that interval every `indexed` repository with no job queued, pending or running, and enqueue a `Pull` only for those whose source changed since their last successful job.
   - A git remote is read with `git ls-remote` (the ref the checkout tracks: the branch, else the tag, peeled), at most 30 s, with prompts off. A local source is read as a SHA-256 of the paths, sizes and modification times of the files a sync mirrors, through the same selection as the mirror.
