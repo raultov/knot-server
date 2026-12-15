@@ -95,6 +95,9 @@
 #  AF. A signed push to refs/tags/main on a repository cloned on the branch
 #      main, and to refs/heads/v1 on one cloned on the tag v1, answer 200 and
 #      enqueue nothing; a push to each one's tracked ref syncs it (#58).
+#  AG. A working tree's .git, registered on master while the tree is on a
+#      feature branch with an uncommitted file, gets the tree's id and indexes
+#      master's commits only; a sync follows a new commit on master (#59).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1624,6 +1627,33 @@ else
     fail "the webhook repositories are indexed"
 fi
 
+# ── Test AG: a working tree's .git registered on a branch (#59) ──
+echo -e "\n${CYAN}Test AG: a working tree's .git registered on master indexes master only${NC}"
+BS="$FIXTURE_DIR/branchsrc"
+mkdir -p "$BS"
+printf 'def bs_master_one():\n    return 1\n' > "$BS/one.py"
+(cd "$BS" && git init -q -b master && git add -A && $GIT commit -qm c1 && git switch -q -c feature)
+printf 'def bs_feature_committed():\n    return 2\n' > "$BS/feature.py"
+(cd "$BS" && git add -A && $GIT commit -qm c2)
+printf 'def bs_uncommitted():\n    return 3\n' > "$BS/wip.py"
+BS_ID=$(register_repo "$BS/.git" master)
+expect "$BS_ID" = branchsrc "the .git of branchsrc gets the id branchsrc"
+if wait_indexed branchsrc; then
+    expect "$(neo4j_entity_count branchsrc bs_master_one)|$(neo4j_entity_count branchsrc bs_feature_committed)|$(neo4j_entity_count branchsrc bs_uncommitted)" \
+        = "1|0|0" "the clone holds master's commit, not the checked-out branch or its edits"
+    (cd "$BS" && git stash -q -u && git switch -q master &&
+        printf 'def bs_master_two():\n    return 4\n' > two.py && git add -A && $GIT commit -qm c3 &&
+        git switch -q feature && git stash pop -q >/dev/null)
+    if sync_and_wait branchsrc; then
+        expect "$(neo4j_entity_count branchsrc bs_master_two)|$(neo4j_entity_count branchsrc bs_feature_committed)" \
+            = "1|0" "a sync follows master's new commit, still without the feature branch"
+    else
+        fail "a sync of branchsrc completed"
+    fi
+else
+    fail "a working tree's .git is cloned and indexed"
+fi
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -1725,6 +1755,7 @@ echo "  - A clean sync of a library keeps its consumers' calls into it"
 echo "  - Nested classes and member types bind through their own and imported classes"
 echo "  - A repository deleted while its sync runs leaves nothing behind"
 echo "  - A webhook push to the tag or branch the checkout does not track is ignored"
+echo "  - A working tree's .git registered on a branch indexes that branch only"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
