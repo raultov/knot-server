@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-15
+
 ### Changed
 - **knot 1.27.0**, from 1.26.0:
   - knot#140: a JavaScript call to an imported function (`import { helper } from "./a.js"`, or `require`) binds to the function of the module it is imported from, not to a same-named function of an unrelated file.
