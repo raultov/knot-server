@@ -152,14 +152,15 @@ Point the provider at `POST ${KNOT_SERVER_URL}/api/webhook/REPO_ID`, with the
 Only `/api/webhook/` should be reachable from the internet; the rest of the API has
 no authentication.
 
-Only a push to the tracked branch (`refs/heads/<branch>`, or a tag with that
-name) syncs:
+Only a push to the tracked ref syncs: `refs/heads/<branch>` when the checkout
+tracks a branch, `refs/tags/<branch>` when it tracks a tag. Before the first clone,
+for a local source's mirror, or when the checkout cannot be read, either one does:
 
 | Provider | Event header | Syncs on |
 |---|---|---|
 | GitHub | `X-GitHub-Event` | `push` |
 | GitLab | `X-Gitlab-Event` | `Push Hook`, `Tag Push Hook` |
-| Bitbucket | `X-Event-Key` | `repo:push` (a `push.changes[].new.name` equal to the branch) |
+| Bitbucket | `X-Event-Key` | `repo:push` (a `push.changes[].new.name` equal to the branch, of the tracked `new.type` when given) |
 
 Responses: `202` sync requested (same outcomes as a manual sync), `200` event
 ignored (e.g. `ping`, another branch) with the reason in `message`, `401` wrong or

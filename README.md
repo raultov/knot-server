@@ -1596,14 +1596,16 @@ still picked up by the scheduler, which re-indexes any repository older than
 [change check](#-indexing--webhooks) when `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` is set.
 
 After the signature is validated, only a push to the tracked ref
-(`refs/heads/<branch>`, or `refs/tags/<branch>` when the tracked ref is a tag)
-enqueues a sync:
+(`refs/heads/<branch>`, or `refs/tags/<branch>` when the checkout tracks a tag)
+enqueues a sync. Until the repository is first cloned, for a local source's
+mirror, which has no checkout to read, and when the checkout cannot be read,
+either one does:
 
 | Provider | Event header | Sync when |
 |----------|--------------|-----------|
 | GitHub | `X-GitHub-Event` | `push`, and the payload `ref` is the tracked ref |
 | GitLab | `X-Gitlab-Event` | `Push Hook` or `Tag Push Hook`, and the payload `ref` is the tracked ref |
-| Bitbucket | `X-Event-Key` | `repo:push`, and an entry in `push.changes[]` has `new.name` equal to the branch |
+| Bitbucket | `X-Event-Key` | `repo:push`, and an entry in `push.changes[]` has `new.name` equal to the branch and, when given, the tracked `new.type` (`branch` or `tag`) |
 
 Any other event (including GitHub's `ping`) answers `200` and enqueues nothing.
 A delivery without the event header still triggers a sync, as before, and so

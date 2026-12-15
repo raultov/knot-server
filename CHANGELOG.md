@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A webhook push to a tag named like the tracked branch synced the repository** ([#58](https://github.com/raultov/knot-server/issues/58)), and so did a push to a branch named like a tracked tag: both answered `202` and ran a sync that changed nothing. The webhook now reads what the checkout tracks, as a sync does: `refs/heads/<branch>` for a branch clone, `refs/tags/<branch>` for a tag clone. A push to the other ref answers `200` with an "ignored" message. Bitbucket changes are matched on their `new.type` too. Before the first clone, and for a local source's mirror, either ref still syncs.
+
+### Tests
+- Lifecycle Test AF: a signed push to `refs/tags/main` on a repository cloned on the branch `main`, and to `refs/heads/v1` on one cloned on the tag `v1`, answer `200` and enqueue nothing; a push to each tracked ref syncs it.
+
 ## [0.19.0] - 2026-12-14
 
 ### Added
