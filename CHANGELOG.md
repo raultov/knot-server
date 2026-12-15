@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **knot 1.27.0**, from 1.26.0:
+  - knot#140: a JavaScript call to an imported function (`import { helper } from "./a.js"`, or `require`) binds to the function of the module it is imported from, not to a same-named function of an unrelated file.
+  - knot#142: `<script src>` and `<link rel="stylesheet" href>` give a page `IMPORTS_SCRIPT` and `IMPORTS_STYLESHEET` edges to the imported files.
+  - knot#141: a sync with no indexed file changed relinks the repository's HTTP calls when its service names or context paths changed, e.g. after editing only `application.yml`.
+  - knot#139: a batch size or ingest concurrency above what knot's pipeline holds made every job fail. `KNOT_SERVER_BATCH_SIZE` (at most `576460752303423487`) and `KNOT_SERVER_INGEST_CONCURRENCY` (at most `2305843009213693951`) above it now stop the server at startup with code `2`, naming the variable.
+
+  The edges of knot#140 and knot#142 reach what is already indexed with a clean sync, or with the next sync that re-indexes the calling file or the page.
 - **A repository's `.git` registered by path gets the name of the directory holding it** ([#59](https://github.com/raultov/knot-server/issues/59)): `/home/dev/monorepo/.git` gets the id `monorepo`, where it got an empty id and `400`. It is cloned like a bare repository, so registering it with a `branch` indexes that branch's commits only, without the working tree's checked-out branch or uncommitted edits, and the change check syncs it when the branch moves. It shares the working tree's id, so the two registrations replace each other. A working tree registered by its own path is still mirrored as it is on disk, whatever branch it has checked out: there `branch` only filters webhook pushes. The README says so and drops the `branch` from its local-source example.
 
 ### Fixed
@@ -17,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Tests
 - Lifecycle Test AF: a signed push to `refs/tags/main` on a repository cloned on the branch `main`, and to `refs/heads/v1` on one cloned on the tag `v1`, answer `200` and enqueue nothing; a push to each tracked ref syncs it.
+- Lifecycle Test AG: a working tree's `.git`, registered on `master` while the tree is on a feature branch with an uncommitted file, gets the tree's id and indexes `master` only; a sync follows `master`'s new commit.
+- Lifecycle Test R: `KNOT_SERVER_BATCH_SIZE` and `KNOT_SERVER_INGEST_CONCURRENCY` one above knot's maximum stop the server at startup with code `2`, naming the variable and its maximum.
 
 ## [0.19.0] - 2026-12-14
 
