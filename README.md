@@ -91,6 +91,19 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - The entities of a file whose path holds `:` get new UUIDs as the file is
 >   re-indexed (knot#133); nothing else changes UUID.
 > - `/mcp`'s `tools/list` declares `repo_name` as a name, an array of names or `null`.
+>
+> ⚠️ **Upgrading to v0.20.0 (knot 1.27.0) — webhook refs, JavaScript and HTML edges, run limits.**
+> - A webhook push to `refs/tags/<branch>` on a branch clone, or to `refs/heads/<tag>`
+>   on a tag clone, answers `200` and syncs nothing (it answered `202`).
+> - JavaScript: a call to an imported function binds to the function of the module it
+>   is imported from, not to a same-named one elsewhere. HTML: `<script src>` and
+>   `<link rel="stylesheet">` link the page to the imported files. A clean sync adds
+>   these edges to what is already indexed, as does the next sync that re-indexes the
+>   calling file or the page.
+> - A sync with no file changed relinks a repository's HTTP calls when its service
+>   names or context paths changed, e.g. after editing only `application.yml`.
+> - `KNOT_SERVER_BATCH_SIZE` and `KNOT_SERVER_INGEST_CONCURRENCY` above knot's maximum
+>   stop the server at startup; they made every job fail.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -162,8 +175,8 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
-  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
+  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. An empty or whitespace-only value is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
 
@@ -181,6 +194,20 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > it would miss in-flight edits. See the `Indexing local repositories` section
   > below for the recommended Docker setup. A bare repository (path or `file://`)
   > has no working tree, so it is cloned and fetched like a remote one.
+  >
+  > The mirror holds whatever the working tree has checked out: `branch` plays no
+  > part in what is mirrored (it only filters webhook pushes), so switching the
+  > source to another branch and syncing indexes that branch. To index a branch of a local repository instead of its working tree,
+  > register the repository's `.git` (e.g. `/home/raul/workspace/my-app/.git`,
+  > which gets the id `my-app`) with that `branch`. It is cloned and fetched like a
+  > bare repository: the branch's commits are indexed, and branch switches, other
+  > branches and uncommitted edits are not; the [change check](#-indexing--webhooks)
+  > syncs it when the branch moves. It has the id of the working tree, so it
+  > replaces a registration of the working tree itself, and the other way round.
+  > git refuses to read a repository that another user owns (`detected dubious
+  > ownership`): the Docker image allows it, but a server run natively under a
+  > service account needs `git config --global --add safe.directory <path>` for
+  > that account.
   >
   > The mirror (or clone) lives at `<workspace>/<id>`, which a re-registration
   > wipes, so the source must lie outside it: a source that is that directory or
@@ -210,7 +237,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
-  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.26.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.27.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
@@ -947,16 +974,21 @@ Then register the repo with its local path:
 curl -X POST http://localhost:3000/api/repos \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "/home/raultov/workspace/github/ui",
-    "branch": "master"
+    "url": "/home/raultov/workspace/github/ui"
   }'
 ```
 
 > **Note:** `KNOT_LOCAL_REPOS_DIR` is mounted **read-only**. The server only
 > reads the repository at that path: instead of `git clone`, each sync mirrors
 > its working tree into the workspace (`<workspace>/ui`, the `local_path` that
-> `GET /api/repos/ui` shows) and indexes the mirror. See
-> [Local filesystem paths in `url`](#-repository-management).
+> `GET /api/repos/ui` shows) and indexes the mirror, whatever branch it has
+> checked out. See [Local filesystem paths in `url`](#-repository-management).
+
+To index one branch of that repository rather than its working tree, register
+its `.git` with the branch (`"url": "/home/raultov/workspace/github/ui/.git",
+"branch": "master"`, id `ui`). The server runs git on it as root while the
+files belong to your user; the image's entrypoint allows that
+(`safe.directory '*'`), so nothing more is needed.
 
 If you already have Neo4j and Qdrant running on your host machine (not in containers),
 use `--network host` so the container can reach them via `localhost`:
@@ -1200,8 +1232,8 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_EMBED_MODEL` | `AllMiniLML6V2` | Embedding model used for **both** indexing and query embedding, owned by `knot`. The supported set is closed to exactly two models: `AllMiniLML6V2` (384, default) and `BGEBaseENV15` (768). The vector **dimension** and the default collection are derived from the model; changing the model requires a full re-index. |
 | `KNOT_SERVER_EMBED_DIM` | *(deprecated)* | **Deprecated.** The dimension is derived from `KNOT_EMBED_MODEL`. An agreeing value still parses and warns; a contradicting one aborts. Removed in the next major. |
 | `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). |
-| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1`. |
-| `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1`. |
+| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1` and at most `576460752303423487` (knot's maximum). |
+| `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1` and at most `2305843009213693951` (knot's maximum). |
 | `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler runs. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed. A pass syncs a repository whose index reaches this age within half a poll interval, so each repository is synced on the pass nearest that age. |
 | `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` | `0` (off) | Seconds between the end of one change check and the start of the next: the source of each idle `indexed` repository is checked, a sync being enqueued only when it changed (see [Change check](#-indexing--webhooks)). `60` or more suits most setups. |
@@ -1596,14 +1628,16 @@ still picked up by the scheduler, which re-indexes any repository older than
 [change check](#-indexing--webhooks) when `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` is set.
 
 After the signature is validated, only a push to the tracked ref
-(`refs/heads/<branch>`, or `refs/tags/<branch>` when the tracked ref is a tag)
-enqueues a sync:
+(`refs/heads/<branch>`, or `refs/tags/<branch>` when the checkout tracks a tag)
+enqueues a sync. Until the repository is first cloned, for a local source's
+mirror, which has no checkout to read, and when the checkout cannot be read,
+either one does:
 
 | Provider | Event header | Sync when |
 |----------|--------------|-----------|
 | GitHub | `X-GitHub-Event` | `push`, and the payload `ref` is the tracked ref |
 | GitLab | `X-Gitlab-Event` | `Push Hook` or `Tag Push Hook`, and the payload `ref` is the tracked ref |
-| Bitbucket | `X-Event-Key` | `repo:push`, and an entry in `push.changes[]` has `new.name` equal to the branch |
+| Bitbucket | `X-Event-Key` | `repo:push`, and an entry in `push.changes[]` has `new.name` equal to the branch and, when given, the tracked `new.type` (`branch` or `tag`) |
 
 Any other event (including GitHub's `ping`) answers `200` and enqueues nothing.
 A delivery without the event header still triggers a sync, as before, and so

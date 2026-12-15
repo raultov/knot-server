@@ -159,17 +159,7 @@ pub async fn remote_revision(repo: &RepoEntry) -> anyhow::Result<String> {
     let tag = format!("refs/tags/{}", repo.branch);
     // The peeled line of an annotated tag is only listed when asked for.
     let peeled = format!("{tag}^{{}}");
-    let tracks_tag = tokio::task::spawn_blocking({
-        let clone = std::path::PathBuf::from(&repo.local_path);
-        let name = repo.branch.clone();
-        move || {
-            clone.join(".git").exists()
-                && TrackedRef::of(&clone, &name)
-                    .local_ref
-                    .starts_with("refs/tags/")
-        }
-    })
-    .await?;
+    let tracks_tag = tracked_kind_of(repo).await == Some(TrackedKind::Tag);
     let mut cmd = tokio::process::Command::new("git");
     cmd.args([
         "-c",
@@ -235,6 +225,46 @@ fn tracked_commit<'a>(
     }
 }
 
+/// Whether a clone tracks a branch or a tag of its remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackedKind {
+    Branch,
+    Tag,
+}
+
+/// What the clone at `clone` tracks: `git clone --branch <name>` checks out
+/// the branch `<name>` when the remote has one, otherwise the tag `<name>`.
+/// A branch clone has the remote-tracking ref `origin/<name>`; a tag clone
+/// has only the tag. `None` without a checkout (a local source's mirror, or a
+/// clone not made yet or being wiped), or when it has neither ref.
+pub fn tracked_kind(clone: &Path, name: &str) -> Option<TrackedKind> {
+    // Without its own `.git`, git would read a repository holding `clone`.
+    if !clone.join(".git").exists() {
+        return None;
+    }
+    if has_ref(clone, &format!("refs/remotes/origin/{name}")) {
+        return Some(TrackedKind::Branch);
+    }
+    if has_ref(clone, &format!("refs/tags/{name}")) {
+        return Some(TrackedKind::Tag);
+    }
+    tracing::debug!(
+        "the checkout {} has neither origin/{name} nor the tag {name}",
+        clone.display()
+    );
+    None
+}
+
+/// [`tracked_kind`] of `repo`'s checkout, off the async runtime.
+pub async fn tracked_kind_of(repo: &RepoEntry) -> Option<TrackedKind> {
+    let clone = std::path::PathBuf::from(&repo.local_path);
+    let name = repo.branch.clone();
+    tokio::task::spawn_blocking(move || tracked_kind(&clone, &name))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The remote ref a clone tracks, and the local ref a pull resets it to.
 struct TrackedRef {
     refspec: String,
@@ -242,15 +272,13 @@ struct TrackedRef {
 }
 
 impl TrackedRef {
-    /// `git clone --branch <name>` checks out the branch `<name>` when the
-    /// remote has one, otherwise the tag `<name>`. A branch clone has the
-    /// remote-tracking ref `origin/<name>`; a tag clone has only the tag.
-    /// Fetching a tag creates no remote-tracking ref, so a tag is fetched
-    /// onto itself, forced in case it was moved (issue #25).
+    /// The tag `<name>` for a tag clone ([`tracked_kind`]), otherwise the
+    /// branch. Fetching a tag creates no remote-tracking ref, so a tag is
+    /// fetched onto itself, forced in case it was moved (issue #25).
     fn of(clone: &Path, name: &str) -> Self {
         let remote_branch = format!("refs/remotes/origin/{name}");
         let tag = format!("refs/tags/{name}");
-        if !has_ref(clone, &remote_branch) && has_ref(clone, &tag) {
+        if tracked_kind(clone, name) == Some(TrackedKind::Tag) {
             return Self {
                 refspec: format!("+{tag}:{tag}"),
                 local_ref: tag,
@@ -457,6 +485,40 @@ mod tests {
             remote_revision(&repo).await.unwrap(),
             checkout_revision(&repo.local_path).await.unwrap()
         );
+    }
+
+    /// Issue #58: a branch clone tracks the branch, even once a same-named
+    /// tag appears, and a tag clone the tag. A directory with no checkout of
+    /// its own tracks nothing, even inside another repository.
+    #[tokio::test]
+    async fn test_tracked_kind_reads_what_the_clone_checked_out() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        git(&work, &["tag", "v1"]);
+        git(&work, &["push", "origin", "v1"]);
+        let branch_clone = dir.path().join("on-main");
+        let mut repo = create_test_repo_entry("on-main", bare_url.clone(), &branch_clone);
+        run_git_clone(&repo).await.unwrap();
+        let tag_clone = dir.path().join("on-v1");
+        let mut tagged = create_test_repo_entry("on-v1", bare_url, &tag_clone);
+        tagged.branch = "v1".into();
+        run_git_clone(&tagged).await.unwrap();
+        git(&work, &["tag", "main"]);
+        git(&work, &["push", "origin", "refs/tags/main"]);
+        run_git_pull(&repo).await.unwrap();
+
+        assert_eq!(tracked_kind_of(&repo).await, Some(TrackedKind::Branch));
+        assert_eq!(tracked_kind_of(&tagged).await, Some(TrackedKind::Tag));
+        let no_checkout = work.join("mirror");
+        fs::create_dir_all(&no_checkout).unwrap();
+        repo.local_path = no_checkout.to_string_lossy().into_owned();
+        assert_eq!(tracked_kind_of(&repo).await, None);
+        repo.branch = "gone".into();
+        repo.local_path = branch_clone.to_string_lossy().into_owned();
+        assert_eq!(tracked_kind_of(&repo).await, None, "neither ref");
+        repo.local_path = dir.path().join("missing").to_string_lossy().into_owned();
+        assert_eq!(tracked_kind_of(&repo).await, None);
     }
 
     /// Issue #57: the branch wins over a same-named tag, as with

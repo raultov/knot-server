@@ -1,6 +1,8 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use crate::git::TrackedKind;
+
 type HmacSha256 = Hmac<Sha256>;
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -75,15 +77,17 @@ pub enum WebhookAction {
     Ignore(String),
 }
 
-/// Sync only for a push to the tracked ref (`refs/heads/<branch>`, or
-/// `refs/tags/<branch>` when the tracked ref is a tag). A delivery without
-/// an event header syncs, as before event filtering existed, and so does a
-/// push whose payload cannot be read, so a push is never lost.
+/// Sync only for a push to the tracked ref: `refs/heads/<branch>` when the
+/// checkout `tracked` a branch, `refs/tags/<branch>` when it tracked a tag,
+/// either when that is unknown (no checkout yet). A delivery without an event
+/// header syncs, as before event filtering existed, and so does a push whose
+/// payload cannot be read, so a push is never lost.
 pub fn decide_webhook_action(
     provider: Provider,
     event: Option<&str>,
     body: &[u8],
     branch: &str,
+    tracked: Option<TrackedKind>,
 ) -> WebhookAction {
     let Some(event) = event else {
         return WebhookAction::Sync;
@@ -99,39 +103,56 @@ pub fn decide_webhook_action(
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) else {
         return WebhookAction::Sync;
     };
-    match provider {
+    let pushed = match provider {
         Provider::GitHub | Provider::GitLab => match payload.get("ref").and_then(|r| r.as_str()) {
-            Some(r)
-                if r == format!("refs/heads/{branch}") || r == format!("refs/tags/{branch}") =>
-            {
-                WebhookAction::Sync
-            }
-            Some(r) => WebhookAction::Ignore(format!(
-                "push to '{r}' ignored: the repository tracks '{branch}'"
-            )),
-            None => WebhookAction::Sync,
+            Some(r) => vec![r.to_string()],
+            None => return WebhookAction::Sync,
         },
-        Provider::Bitbucket => bitbucket_push_action(&payload, branch),
+        Provider::Bitbucket => match bitbucket_pushed_refs(&payload) {
+            Some(refs) => refs,
+            None => return WebhookAction::Sync,
+        },
+    };
+    let heads = format!("refs/heads/{branch}");
+    let tags = format!("refs/tags/{branch}");
+    let is_tracked = |r: &str| match tracked {
+        // A Bitbucket change of unknown type is reported by its name alone.
+        _ if provider == Provider::Bitbucket && r == branch => true,
+        Some(TrackedKind::Branch) => r == heads,
+        Some(TrackedKind::Tag) => r == tags,
+        None => r == heads || r == tags,
+    };
+    if pushed.iter().any(|r| is_tracked(r)) {
+        return WebhookAction::Sync;
     }
+    let tracked_ref = match tracked {
+        Some(TrackedKind::Branch) => heads.as_str(),
+        Some(TrackedKind::Tag) => tags.as_str(),
+        None => branch,
+    };
+    WebhookAction::Ignore(format!(
+        "push to '{}' ignored: the repository tracks '{tracked_ref}'",
+        pushed.join("', '")
+    ))
 }
 
-/// A Bitbucket push lists one change per updated ref in `push.changes[]`;
-/// `new` is null for a deleted ref.
-fn bitbucket_push_action(payload: &serde_json::Value, branch: &str) -> WebhookAction {
-    let Some(changes) = payload.pointer("/push/changes").and_then(|c| c.as_array()) else {
-        return WebhookAction::Sync;
-    };
-    let names: Vec<&str> = changes
+/// The refs a Bitbucket push updated, from `push.changes[].new`: its `name`,
+/// as `refs/heads/<name>` or `refs/tags/<name>` when its `type` is `branch`
+/// or `tag`. `new` is null for a deleted ref. `None` when there is no list.
+fn bitbucket_pushed_refs(payload: &serde_json::Value) -> Option<Vec<String>> {
+    let changes = payload.pointer("/push/changes")?.as_array()?;
+    let refs = changes
         .iter()
-        .filter_map(|c| c.pointer("/new/name").and_then(|n| n.as_str()))
+        .filter_map(|c| {
+            let name = c.pointer("/new/name")?.as_str()?;
+            Some(match c.pointer("/new/type").and_then(|t| t.as_str()) {
+                Some("branch") => format!("refs/heads/{name}"),
+                Some("tag") => format!("refs/tags/{name}"),
+                _ => name.to_string(),
+            })
+        })
         .collect();
-    if names.contains(&branch) {
-        return WebhookAction::Sync;
-    }
-    WebhookAction::Ignore(format!(
-        "push to '{}' ignored: the repository tracks '{branch}'",
-        names.join("', '")
-    ))
+    Some(refs)
 }
 
 #[cfg(test)]
@@ -214,7 +235,105 @@ mod tests {
     }
 
     fn decide(provider: Provider, event: Option<&str>, body: serde_json::Value) -> WebhookAction {
-        decide_webhook_action(provider, event, body.to_string().as_bytes(), "main")
+        decide_tracking(provider, event, body, None)
+    }
+
+    fn decide_tracking(
+        provider: Provider,
+        event: Option<&str>,
+        body: serde_json::Value,
+        tracked: Option<TrackedKind>,
+    ) -> WebhookAction {
+        decide_webhook_action(
+            provider,
+            event,
+            body.to_string().as_bytes(),
+            "main",
+            tracked,
+        )
+    }
+
+    /// Issue #58: once the checkout is known to track the branch `main`, a
+    /// push to the tag `main` is ignored, and the other way round.
+    #[test]
+    fn test_push_to_the_other_kind_of_ref_is_ignored() {
+        use TrackedKind::{Branch, Tag};
+        let heads = serde_json::json!({"ref": "refs/heads/main"});
+        let tags = serde_json::json!({"ref": "refs/tags/main"});
+        for (provider, event, body) in [
+            (Provider::GitHub, "push", &heads),
+            (Provider::GitHub, "push", &tags),
+            (Provider::GitLab, "Push Hook", &heads),
+            (Provider::GitLab, "Tag Push Hook", &tags),
+        ] {
+            let pushed = body["ref"].as_str().unwrap();
+            let (kind, other, other_ref) = if pushed == "refs/heads/main" {
+                (Branch, Tag, "refs/tags/main")
+            } else {
+                (Tag, Branch, "refs/heads/main")
+            };
+            assert_eq!(
+                decide_tracking(provider, Some(event), body.clone(), Some(kind)),
+                WebhookAction::Sync,
+                "{provider:?} {pushed}"
+            );
+            assert_eq!(
+                decide_tracking(provider, Some(event), body.clone(), Some(other)),
+                WebhookAction::Ignore(format!(
+                    "push to '{pushed}' ignored: the repository tracks '{other_ref}'"
+                )),
+                "{provider:?} {pushed}"
+            );
+        }
+    }
+
+    /// Issue #58: a Bitbucket change names its ref's type; one without a type
+    /// is matched by name alone.
+    #[test]
+    fn test_bitbucket_push_filters_on_the_ref_type() {
+        let change = |kind: Option<&str>| {
+            let mut new = serde_json::json!({"name": "main"});
+            if let Some(kind) = kind {
+                new["type"] = kind.into();
+            }
+            serde_json::json!({"push": {"changes": [{"new": new}]}})
+        };
+        let decide_bb =
+            |body, tracked| decide_tracking(Provider::Bitbucket, Some("repo:push"), body, tracked);
+        assert_eq!(
+            decide_bb(change(Some("tag")), Some(TrackedKind::Branch)),
+            WebhookAction::Ignore(
+                "push to 'refs/tags/main' ignored: the repository tracks 'refs/heads/main'".into()
+            )
+        );
+        assert_eq!(
+            decide_bb(change(Some("branch")), Some(TrackedKind::Tag)),
+            WebhookAction::Ignore(
+                "push to 'refs/heads/main' ignored: the repository tracks 'refs/tags/main'".into()
+            )
+        );
+        for (kind, tracked) in [
+            (Some("branch"), Some(TrackedKind::Branch)),
+            (Some("tag"), Some(TrackedKind::Tag)),
+            (Some("tag"), None),
+            (Some("branch"), None),
+            (None, Some(TrackedKind::Tag)),
+        ] {
+            assert_eq!(
+                decide_bb(change(kind), tracked),
+                WebhookAction::Sync,
+                "{kind:?} {tracked:?}"
+            );
+        }
+        let mixed = serde_json::json!({"push": {"changes": [
+            {"new": null},
+            {"new": {"name": "main", "type": "tag"}},
+            {"new": {"name": "main", "type": "branch"}}
+        ]}});
+        assert_eq!(
+            decide_bb(mixed, Some(TrackedKind::Branch)),
+            WebhookAction::Sync
+        );
     }
 
     #[test]
@@ -270,7 +389,13 @@ mod tests {
 
     #[test]
     fn test_unreadable_push_payload_syncs() {
-        let action = decide_webhook_action(Provider::GitHub, Some("push"), b"payload=%7B", "main");
+        let action = decide_webhook_action(
+            Provider::GitHub,
+            Some("push"),
+            b"payload=%7B",
+            "main",
+            Some(TrackedKind::Tag),
+        );
         assert_eq!(action, WebhookAction::Sync);
     }
 
@@ -318,7 +443,9 @@ mod tests {
         );
         assert_eq!(
             decide(Provider::Bitbucket, Some("repo:push"), dev),
-            WebhookAction::Ignore("push to 'dev' ignored: the repository tracks 'main'".into())
+            WebhookAction::Ignore(
+                "push to 'refs/heads/dev' ignored: the repository tracks 'main'".into()
+            )
         );
     }
 

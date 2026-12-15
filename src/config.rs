@@ -76,7 +76,7 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_BATCH_SIZE",
         default_value_t = 128,
-        value_parser = at_least_one::<usize>("KNOT_SERVER_BATCH_SIZE")
+        value_parser = one_to("KNOT_SERVER_BATCH_SIZE", knot::config::MAX_BATCH_SIZE)
     )]
     pub batch_size: usize,
 
@@ -84,7 +84,10 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_INGEST_CONCURRENCY",
         default_value_t = 4,
-        value_parser = at_least_one::<usize>("KNOT_SERVER_INGEST_CONCURRENCY")
+        value_parser = one_to(
+            "KNOT_SERVER_INGEST_CONCURRENCY",
+            knot::config::MAX_INGEST_CONCURRENCY
+        )
     )]
     pub ingest_concurrency: usize,
 
@@ -210,6 +213,22 @@ fn at_least_one<T: TryFrom<u64>>(
             return Err(format!("{env} must be 1 or more"));
         }
         T::try_from(n).map_err(|_| format!("{env} is too large"))
+    }
+}
+
+/// [`at_least_one`] up to `max`: knot refuses a batch size or an ingest
+/// concurrency its pipeline cannot hold, and every job would fail (knot#139).
+fn one_to(
+    env: &'static str,
+    max: usize,
+) -> impl Fn(&str) -> Result<usize, String> + Clone + Send + Sync + 'static {
+    let at_least_one = at_least_one::<usize>(env);
+    move |value| {
+        let n = at_least_one(value)?;
+        if n > max {
+            return Err(format!("{env} must be at most {max}"));
+        }
+        Ok(n)
     }
 }
 
@@ -599,6 +618,35 @@ mod tests {
             let err = parse("-1").unwrap_err().to_string();
             assert!(err.contains(&env), "{err}");
             assert!(parse("1").is_ok(), "--{flag} 1");
+        }
+    }
+
+    /// knot 1.27.0 (knot#139) refuses a batch size or an ingest concurrency
+    /// above what its pipeline holds: the server refuses it at startup.
+    #[test]
+    fn test_batch_size_and_ingest_concurrency_have_knots_maximum() {
+        for (flag, env, max) in [
+            (
+                "batch-size",
+                "KNOT_SERVER_BATCH_SIZE",
+                knot::config::MAX_BATCH_SIZE,
+            ),
+            (
+                "ingest-concurrency",
+                "KNOT_SERVER_INGEST_CONCURRENCY",
+                knot::config::MAX_INGEST_CONCURRENCY,
+            ),
+        ] {
+            let parse = |value: usize| {
+                let arg = format!("--{flag}={value}");
+                ServerConfig::try_parse_from(["knot-server", "--neo4j-password", "secret", &arg])
+            };
+            assert!(parse(max).is_ok(), "--{flag} {max}");
+            let err = parse(max + 1).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("{env} must be at most {max}")),
+                "{err}"
+            );
         }
     }
 
