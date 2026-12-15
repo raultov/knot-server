@@ -321,6 +321,12 @@ impl RegisterRepoRequest {
     pub fn generate_id(&self) -> String {
         // A directory typed with shell completion ends in a separator (issue #31).
         let url = self.url.trim_end_matches(['/', '\\']);
+        // A working tree's own repository (`/src/app/.git`) is named after the
+        // working tree (issue #59).
+        let url = url
+            .strip_suffix(".git")
+            .filter(|parent| parent.ends_with(['/', '\\']))
+            .map_or(url, |parent| parent.trim_end_matches(['/', '\\']));
         let raw_name: &str = if crate::local_sync::local_source_path(url).is_some() {
             // Windows paths too (`C:\src\app`): their drive colon is not scp-like.
             url.rsplit(['/', '\\']).next().unwrap_or(url)
@@ -549,6 +555,24 @@ mod tests {
             assert_eq!(generated_id(url), "qa-trr-wt", "{url}");
         }
         assert_eq!(generated_id("/"), "", "a bare root still has no id");
+    }
+
+    /// Issue #59: a working tree's own repository is named after the working
+    /// tree; a repository merely ending in `.git` keeps its own name.
+    #[test]
+    fn test_repo_id_generation_of_a_working_trees_git_dir() {
+        for url in [
+            "/home/dev/monorepo/.git",
+            "/home/dev/monorepo/.git/",
+            "file:///home/dev/monorepo/.git",
+            r"C:\src\monorepo\.git",
+            "ssh://host/srv/monorepo/.git",
+        ] {
+            assert_eq!(generated_id(url), "monorepo", "{url}");
+        }
+        assert_eq!(generated_id("/srv/monorepo.git"), "monorepo");
+        assert_eq!(generated_id("/srv/x.git/.git"), "x");
+        assert_eq!(generated_id("/.git"), "", "a root's .git still has no id");
     }
 
     #[test]
