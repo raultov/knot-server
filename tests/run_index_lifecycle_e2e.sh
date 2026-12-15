@@ -48,7 +48,8 @@
 #      repositories' checkouts and locks are left in place (#34).
 #   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
 #      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
-#      naming the variable (#35).
+#      naming the variable (#35), and so does BATCH_SIZE or INGEST_CONCURRENCY
+#      over knot's maximum (knot 1.27.0, knot#139).
 #   T. A local source at <workspace>/<id> (a working tree or a bare
 #      repository), or inside it, is rejected with 400 and left in place
 #      (#37).
@@ -975,8 +976,8 @@ expect_kept "${KEPT[@]}"
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
     = 0 "no repository registered under '.', '..' or '.locks'"
 
-# ── Test R: a count or period of 0 (#35) ──
-echo -e "\n${CYAN}Test R: a queue, batch, concurrency or poll interval of 0 stops the server at startup${NC}"
+# ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139) ──
+echo -e "\n${CYAN}Test R: a queue, batch, concurrency or poll interval of 0, or a batch or concurrency over knot's maximum, stops the server at startup${NC}"
 for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER_BATCH_SIZE \
     KNOT_SERVER_INGEST_CONCURRENCY; do
     ZERO_LOG="$SUITE_DIR/zero-$VAR.log"
@@ -995,6 +996,27 @@ for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER
         pass "$VAR=0: the error names the variable and its minimum"
     else
         fail "$VAR=0: the error names the variable and its minimum (got: $(head -c 300 "$ZERO_LOG"))"
+    fi
+done
+# knot 1.27.0 (knot#139): one above knot's maximum would fail every job.
+for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952; do
+    VAR=${OVER%%=*}
+    OVER_LOG="$SUITE_DIR/over-$VAR.log"
+    OVER_EXIT=0
+    env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
+        KNOT_SERVER_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
+        KNOT_SERVER_NEO4J_URI="$NEO4J_URI" \
+        KNOT_SERVER_NEO4J_USER="$NEO4J_USER" \
+        KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
+        KNOT_SERVER_PORT=$((SERVER_PORT + 1)) \
+        KNOT_WORKSPACE_DIR="$SUITE_DIR/zero-ws" \
+        "$OVER" \
+        timeout 20 "$KNOT_SERVER_BIN" > "$OVER_LOG" 2>&1 || OVER_EXIT=$?
+    expect "$OVER_EXIT" = 2 "$OVER: the server exits at startup with code 2"
+    if grep -q "$VAR must be at most $((${OVER#*=} - 1))" "$OVER_LOG"; then
+        pass "$OVER: the error names the variable and its maximum"
+    else
+        fail "$OVER: the error names the variable and its maximum (got: $(head -c 300 "$OVER_LOG"))"
     fi
 done
 
@@ -1741,7 +1763,7 @@ echo "  - Gitignored and symlinked files feed no route, client call or entity"
 echo "  - this.m() keeps its grandparent's method after a subclass-only sync"
 echo "  - A .csproj follows a push editing only Directory.Packages.props"
 echo "  - A URL ending in '/.' or '/..' is rejected and deletes nothing"
-echo "  - A queue, batch, concurrency or poll interval of 0 stops the server at startup"
+echo "  - A queue, batch, concurrency or poll interval of 0, or over knot's maximum, stops the server at startup"
 echo "  - A local source at or inside <workspace>/<id> is rejected and kept"
 echo "  - A blank webhook secret is rejected, and one stored earlier counts as none"
 echo "  - A signed 3 MiB push syncs; one over 25 MiB answers 413"
