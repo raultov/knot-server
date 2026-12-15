@@ -162,8 +162,8 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
-  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
+  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. An empty or whitespace-only value is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
 
@@ -181,6 +181,20 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > it would miss in-flight edits. See the `Indexing local repositories` section
   > below for the recommended Docker setup. A bare repository (path or `file://`)
   > has no working tree, so it is cloned and fetched like a remote one.
+  >
+  > The mirror holds whatever the working tree has checked out: `branch` plays no
+  > part in what is mirrored (it only filters webhook pushes), so switching the
+  > source to another branch and syncing indexes that branch. To index a branch of a local repository instead of its working tree,
+  > register the repository's `.git` (e.g. `/home/raul/workspace/my-app/.git`,
+  > which gets the id `my-app`) with that `branch`. It is cloned and fetched like a
+  > bare repository: the branch's commits are indexed, and branch switches, other
+  > branches and uncommitted edits are not; the [change check](#-indexing--webhooks)
+  > syncs it when the branch moves. It has the id of the working tree, so it
+  > replaces a registration of the working tree itself, and the other way round.
+  > git refuses to read a repository that another user owns (`detected dubious
+  > ownership`): the Docker image allows it, but a server run natively under a
+  > service account needs `git config --global --add safe.directory <path>` for
+  > that account.
   >
   > The mirror (or clone) lives at `<workspace>/<id>`, which a re-registration
   > wipes, so the source must lie outside it: a source that is that directory or
@@ -947,16 +961,21 @@ Then register the repo with its local path:
 curl -X POST http://localhost:3000/api/repos \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "/home/raultov/workspace/github/ui",
-    "branch": "master"
+    "url": "/home/raultov/workspace/github/ui"
   }'
 ```
 
 > **Note:** `KNOT_LOCAL_REPOS_DIR` is mounted **read-only**. The server only
 > reads the repository at that path: instead of `git clone`, each sync mirrors
 > its working tree into the workspace (`<workspace>/ui`, the `local_path` that
-> `GET /api/repos/ui` shows) and indexes the mirror. See
-> [Local filesystem paths in `url`](#-repository-management).
+> `GET /api/repos/ui` shows) and indexes the mirror, whatever branch it has
+> checked out. See [Local filesystem paths in `url`](#-repository-management).
+
+To index one branch of that repository rather than its working tree, register
+its `.git` with the branch (`"url": "/home/raultov/workspace/github/ui/.git",
+"branch": "master"`, id `ui`). The server runs git on it as root while the
+files belong to your user; the image's entrypoint allows that
+(`safe.directory '*'`), so nothing more is needed.
 
 If you already have Neo4j and Qdrant running on your host machine (not in containers),
 use `--network host` so the container can reach them via `localhost`:

@@ -45,8 +45,8 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
 
 | Field | Required | Notes |
 |---|---|---|
-| `url` | yes | SSH URL, `https://` URL, or an absolute local path. The id is derived from the last path segment (`repo` above). There is no `name` field. |
-| `branch` | no | Default `main`. Must exist on the remote. |
+| `url` | yes | SSH URL, `https://` URL, or an absolute local path. The id is derived from the last path segment (`repo` above); for a path ending in `/.git`, from the directory holding it. There is no `name` field. |
+| `branch` | no | Default `main`. Must exist on the remote. For a local working tree it only filters webhook pushes. |
 | `auth_type` | no | `ssh` or `https`. Inferred from the URL when omitted; a value that contradicts the URL returns `400`. Ignored for local paths. |
 | `webhook_secret` | no | Needed for `POST /api/webhook/{id}`. |
 
@@ -56,6 +56,13 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
 - **Local paths** are mirrored without git, so uncommitted changes are indexed. With
   Docker, the path must exist inside the container (see `KNOT_LOCAL_REPOS_DIR`). A
   path that does not exist returns `400`.
+- **The mirror follows whatever branch the working tree has checked out.** To index
+  one branch of a local repository instead, register its `.git` path with that
+  `branch`: it is cloned like a bare repository, so only that branch's commits are
+  indexed. It shares the working tree's id, so it replaces a registration of the
+  working tree. When git answers `detected dubious ownership` on a native server run
+  by a service account that does not own the files, the operator must add a
+  `safe.directory` exception for that account; the Docker image already allows it.
 - **Re-registering** an existing id re-clones from scratch, but only after the worker
   has checked the source is reachable (`git ls-remote`). If it is not, the job ends in
   `error` and the previous index is kept. A re-registration while a job is running
