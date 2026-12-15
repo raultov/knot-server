@@ -59,7 +59,7 @@ pub fn webhook_routes() -> OpenApiRouter<Arc<AppState>> {
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
         (status = 503, description = "Other deliveries held every turn to be read for 5 s", body = ErrorResponse),
     ),
-    description = "Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Validates payload signatures and triggers incremental re-indexing on a push to the tracked branch (`refs/heads/<branch>`, or `refs/tags/<branch>` for a tag): GitHub `X-GitHub-Event: push`, GitLab `X-Gitlab-Event: Push Hook` / `Tag Push Hook`, Bitbucket `X-Event-Key: repo:push` with a `push.changes[].new.name` equal to the branch. Any other signed event (including GitHub's `ping`) returns 200 and enqueues nothing. A delivery without an event header still triggers a sync. An invalid signature returns 401 before the event is inspected. A delivery for an unknown repository, one without a webhook secret, without a signature header or with a wrong GitLab token is refused before its body is read; bodies of up to 25 MiB are read 4 at a time: a delivery that waits 5 s for its turn answers 503, and one whose body has not arrived within 10 s answers 408.",
+    description = "Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Validates payload signatures and triggers incremental re-indexing on a push to the tracked ref: `refs/heads/<branch>` when the checkout tracks a branch, `refs/tags/<branch>` when it tracks a tag, either before the first clone, for a local source's mirror, or when the checkout cannot be read. GitHub `X-GitHub-Event: push`, GitLab `X-Gitlab-Event: Push Hook` / `Tag Push Hook`, Bitbucket `X-Event-Key: repo:push` with a `push.changes[].new` whose `name` is the branch and whose `type` (`branch` or `tag`), when given, is the tracked one. Any other signed event (including GitHub's `ping`) returns 200 and enqueues nothing. A delivery without an event header still triggers a sync. An invalid signature returns 401 before the event is inspected. A delivery for an unknown repository, one without a webhook secret, without a signature header or with a wrong GitLab token is refused before its body is read; bodies of up to 25 MiB are read 4 at a time: a delivery that waits 5 s for its turn answers 503, and one whose body has not arrived within 10 s answers 408.",
 )]
 #[tracing::instrument(
     name = "webhook",
@@ -73,12 +73,12 @@ pub async fn webhook_handler(
     request: Request,
 ) -> Response {
     // Check repo exists and get its webhook secret and tracked branch
-    let (webhook_secret, branch) = {
+    let (webhook_secret, repo) = {
         let mut registry = state.registry.lock().unwrap();
         match registry.get(&id) {
             Some(entry) => (
                 entry.configured_webhook_secret().map(str::to_owned),
-                entry.branch.clone(),
+                entry.clone(),
             ),
             None => {
                 return error_response(
@@ -113,7 +113,8 @@ pub async fn webhook_handler(
     let event = headers
         .get(provider.event_header())
         .and_then(|v| v.to_str().ok());
-    match decide_webhook_action(provider, event, &body, &branch) {
+    let tracked = crate::git::tracked_kind_of(&repo).await;
+    match decide_webhook_action(provider, event, &body, &repo.branch, tracked) {
         WebhookAction::Sync => enqueue_pull_job(&state, &id),
         WebhookAction::Ignore(message) => {
             tracing::info!("Webhook validated for '{}', {}", id, message);
@@ -374,6 +375,56 @@ mod tests {
             assert_eq!(status, StatusCode::ACCEPTED, "{provider:?} push to main");
             assert!(matches!(rx.try_recv(), Ok(IndexJob::Pull { .. })));
         }
+    }
+
+    /// Issue #58: once the repository is cloned on its branch, a push to a
+    /// tag of the same name is ignored; before, either one syncs.
+    #[tokio::test]
+    async fn test_push_to_a_tag_named_like_the_tracked_branch_is_ignored() {
+        let (dir, state, mut rx) = state_with_repo().await;
+        let tag_push = serde_json::json!({"ref": "refs/tags/main"})
+            .to_string()
+            .into_bytes();
+        let headers = || signed(Provider::GitHub, "push", &tag_push);
+        assert_eq!(
+            deliver(&state, headers(), &tag_push).await,
+            StatusCode::ACCEPTED,
+            "no checkout yet: the tracked ref is unknown"
+        );
+        assert!(matches!(rx.try_recv(), Ok(IndexJob::Pull { .. })));
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .update_status("hooked", RepoStatus::Indexed)
+            .unwrap();
+
+        let seed = dir.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["commit", "-q", "--allow-empty", "-m", "c1"],
+            &["clone", "-q", "-b", "main", ".", "../hooked"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&seed)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        assert_eq!(deliver(&state, headers(), &tag_push).await, StatusCode::OK);
+        assert!(rx.try_recv().is_err());
+        let branch_push = push_body(Provider::GitHub, "main");
+        let status = deliver(
+            &state,
+            signed(Provider::GitHub, "push", &branch_push),
+            &branch_push,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(matches!(rx.try_recv(), Ok(IndexJob::Pull { .. })));
     }
 
     #[tokio::test]
