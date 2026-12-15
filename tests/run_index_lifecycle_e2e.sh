@@ -92,6 +92,9 @@
 #      a push to a git remote are synced once. Restarted with a poll interval
 #      of a day and a maximum age of 1 s, its first scheduler pass runs at
 #      startup (#57).
+#  AF. A signed push to refs/tags/main on a repository cloned on the branch
+#      main, and to refs/heads/v1 on one cloned on the tag v1, answer 200 and
+#      enqueue nothing; a push to each one's tracked ref syncs it (#58).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1581,6 +1584,46 @@ else
 fi
 stop_side_server
 
+# ── Test AF: a push to a tag named like the tracked branch (#58) ──
+echo -e "\n${CYAN}Test AF: a push to the tag or branch the checkout does not track is ignored${NC}"
+mkdir -p "$FIXTURE_DIR/hookref-src"
+printf 'def hookref_fixture():\n    return 1\n' > "$FIXTURE_DIR/hookref-src/a.py"
+make_bare hookref
+(cd "$FIXTURE_DIR/hookref-src" && git tag v1 && git push -q origin v1)
+git clone -q --bare "$FIXTURE_DIR/hookref.git" "$FIXTURE_DIR/hooktag.git"
+HOOKREF_SECRET=lifecycle-ref-secret
+for PUSHED in heads/main tags/main heads/v1 tags/v1; do
+    printf '{"ref":"refs/%s"}' "$PUSHED" > "$FIXTURE_DIR/push-${PUSHED/\//-}.json"
+done
+# hook_registered <bare repo> <branch>
+hook_registered() {
+    register_json "$(jq -n --arg url "file://$FIXTURE_DIR/$1.git" --arg b "$2" --arg s "$HOOKREF_SECRET" \
+        '{url: $url, branch: $b, webhook_secret: $s}')"
+}
+expect "$(hook_registered hookref main)|$(hook_registered hooktag v1)" = "202 hookref|202 hooktag" \
+    "a repository on the branch main and one on the tag v1 are registered with a webhook secret"
+if wait_indexed hookref && wait_indexed hooktag; then
+    expect "$(deliver_push hookref "$HOOKREF_SECRET" "$FIXTURE_DIR/push-tags-main.json")" = 200 \
+        "a push to refs/tags/main on the branch main answers 200"
+    expect "$(deliver_push hooktag "$HOOKREF_SECRET" "$FIXTURE_DIR/push-heads-v1.json")" = 200 \
+        "a push to refs/heads/v1 on the tag v1 answers 200"
+    expect "$(repo_field hookref status)|$(repo_field hooktag status)" = "indexed|indexed" \
+        "neither ignored push enqueued a sync"
+    for HOOKED in "hookref heads-main" "hooktag tags-v1"; do
+        read -r HOOK_ID HOOK_PUSH <<<"$HOOKED"
+        BEFORE=$(repo_field "$HOOK_ID" last_indexed)
+        sleep 1 # last_indexed has a 1 s granularity
+        CODE=$(deliver_push "$HOOK_ID" "$HOOKREF_SECRET" "$FIXTURE_DIR/push-$HOOK_PUSH.json")
+        if [ "$CODE" = 202 ] && wait_indexed "$HOOK_ID" "$BEFORE"; then
+            pass "a push to the tracked ref of '$HOOK_ID' syncs it"
+        else
+            fail "a push to the tracked ref of '$HOOK_ID' syncs it (got $CODE)"
+        fi
+    done
+else
+    fail "the webhook repositories are indexed"
+fi
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -1681,6 +1724,7 @@ echo "  - A clean sync rebuilds the index on the checkout, and resumes after a r
 echo "  - A clean sync of a library keeps its consumers' calls into it"
 echo "  - Nested classes and member types bind through their own and imported classes"
 echo "  - A repository deleted while its sync runs leaves nothing behind"
+echo "  - A webhook push to the tag or branch the checkout does not track is ignored"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
