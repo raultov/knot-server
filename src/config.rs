@@ -69,7 +69,11 @@ pub struct ServerConfig {
     #[arg(long, env = "KNOT_SERVER_EMBED_DIM", hide = true)]
     pub embed_dim: Option<u64>,
 
-    #[arg(long, env = "KNOT_SERVER_RAYON_THREADS")]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_RAYON_THREADS",
+        value_parser = one_to("KNOT_SERVER_RAYON_THREADS", knot::config::max_rayon_threads())
+    )]
     pub rayon_threads: Option<usize>,
 
     #[arg(
@@ -216,8 +220,9 @@ fn at_least_one<T: TryFrom<u64>>(
     }
 }
 
-/// [`at_least_one`] up to `max`: knot refuses a batch size or an ingest
-/// concurrency its pipeline cannot hold, and every job would fail (knot#139).
+/// [`at_least_one`] up to `max`: knot refuses a batch size, an ingest
+/// concurrency or a number of Rayon threads its pipeline cannot hold, and
+/// every job would fail (knot#139, knot#145).
 fn one_to(
     env: &'static str,
     max: usize,
@@ -622,9 +627,11 @@ mod tests {
     }
 
     /// knot 1.27.0 (knot#139) refuses a batch size or an ingest concurrency
-    /// above what its pipeline holds: the server refuses it at startup.
+    /// above what its pipeline holds, and knot 1.28.0 (knot#145) a number of
+    /// Rayon threads of 0, which hung the run, or above what a pool runs: the
+    /// server refuses them at startup.
     #[test]
-    fn test_batch_size_and_ingest_concurrency_have_knots_maximum() {
+    fn test_run_limits_have_knots_bounds() {
         for (flag, env, max) in [
             (
                 "batch-size",
@@ -636,12 +643,19 @@ mod tests {
                 "KNOT_SERVER_INGEST_CONCURRENCY",
                 knot::config::MAX_INGEST_CONCURRENCY,
             ),
+            (
+                "rayon-threads",
+                "KNOT_SERVER_RAYON_THREADS",
+                knot::config::max_rayon_threads(),
+            ),
         ] {
             let parse = |value: usize| {
                 let arg = format!("--{flag}={value}");
                 ServerConfig::try_parse_from(["knot-server", "--neo4j-password", "secret", &arg])
             };
-            assert!(parse(max).is_ok(), "--{flag} {max}");
+            let err = parse(0).unwrap_err().to_string();
+            assert!(err.contains(&format!("{env} must be 1 or more")), "{err}");
+            assert!(parse(1).is_ok() && parse(max).is_ok(), "--{flag} 1, {max}");
             let err = parse(max + 1).unwrap_err().to_string();
             assert!(
                 err.contains(&format!("{env} must be at most {max}")),
