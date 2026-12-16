@@ -165,7 +165,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 **knot-server** provides a comprehensive REST API to manage the lifecycle of your codebases.
 
 ### 📦 Repository Management
-- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, an optional branch, authentication method and webhook secret. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration. A re-registration while a job is running for the repository does not interrupt it: the new clone runs once that job ends.
+- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, an optional branch, authentication method and webhook secret. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration. A re-registration while a job is running for the repository does not interrupt it: the new clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index (see the local paths note below).
   ```json
   {
     "url": "https://github.com/raultov/knot.git",
@@ -204,6 +204,14 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > branches and uncommitted edits are not; the [change check](#-indexing--webhooks)
   > syncs it when the branch moves. It has the id of the working tree, so it
   > replaces a registration of the working tree itself, and the other way round.
+  > That switch keeps the index: the new clone (or mirror) replaces the old
+  > checkout, and only the files whose content differs are indexed again, as in a
+  > sync, so the edges other repositories hold into it are kept too. It needs the
+  > repository indexed, no clean sync pending and its saved index state readable;
+  > otherwise the index is rebuilt from scratch, as on any other re-registration.
+  > Until the switch's job succeeds, registering the same URL again (to retry it
+  > with another `branch`, say) or a sync keeps the index too; to rebuild it
+  > meanwhile, delete the repository and register it again.
   > git refuses to read a repository that another user owns (`detected dubious
   > ownership`): the Docker image allows it, but a server run natively under a
   > service account needs `git config --global --add safe.directory <path>` for
@@ -286,8 +294,9 @@ The calls, references and other edges that other repositories hold into the
 repository are kept (knot 1.25.0): they are read before the delete and re-pointed
 once every file is indexed again, at the entity with the same FQN, kind and
 signature, even if it moved to another file. An edge into an entity the repository
-no longer declares is dropped. A re-registration, or a sync that has to clone again,
-does not keep them yet: they come back with a clean sync of each consumer.
+no longer declares is dropped. A re-registration (other than a switch between a local
+working tree and its own `.git`), or a sync that has to clone again, does not keep
+them yet: they come back with a clean sync of each consumer.
 
 The route is unauthenticated, so clean syncs are refused with `403` unless the
 server runs with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. Expose the route only to

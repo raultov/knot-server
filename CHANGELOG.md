@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Re-registering a local working tree as its own `.git`, or back, keeps the index** ([#60](https://github.com/raultov/knot-server/issues/60)). The switch #59 suggests, to index one branch of a local repository, cost a rebuild of the whole index: hours for a large repository. Its `Clone` now replaces the checkout (a fresh clone of the `.git`, or a fresh mirror of the tree) without deleting the index, carries the saved index state over, and indexes the new checkout incrementally: only the files whose content differs are indexed again, and those it lacks are removed. The edges other repositories hold into it and `last_full_rebuild_knot_version` are kept. It needs the repository indexed, no clean sync pending and a saved state that loads for the configured model; otherwise, and for any other re-registration, the index is rebuilt from scratch as before. Until the switch's job succeeds, registering the same URL again, e.g. to retry it with another `branch`, or a sync that clones the `.git` keeps the index too; once it has succeeded, the same URL again rebuilds the index, as before. Deleting the repository and registering it again always rebuilds it. When the clone or mirror fails, the saved state is put back in the directory for that retry; a server killed during it loses the state, and the next job rebuilds the index. The registry records the pending switch in a new `keep_index` field: a node older than 0.21.0 that runs the job, or rewrites the registry meanwhile, rebuilds the index.
+
+### Tests
+- Lifecycle Test AH: a working tree on a feature branch with an uncommitted file, re-registered as its `.git` on `master`, indexes `master` only and keeps the entities of its unchanged file and its `last_full_rebuild_knot_version`; re-registered back as the tree, it indexes the branch and the file again, still keeping them; the same tree registered again rebuilds the index.
+
 ## [0.20.0] - 2026-12-15
 
 ### Changed
