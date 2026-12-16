@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Tests
 - Lifecycle Test AH: a working tree on a feature branch with an uncommitted file, re-registered as its `.git` on `master`, indexes `master` only and keeps the entities of its unchanged file and its `last_full_rebuild_knot_version`; re-registered back as the tree, it indexes the branch and the file again, still keeping them; the same tree registered again rebuilds the index.
 
+### Chore
+- **Dependabot and CodeQL.** `.github/dependabot.yml` proposes weekly grouped Cargo and GitHub Actions updates and monthly Docker ones, never a major version; `knot`, `neo4rs` and the Rust toolchain are bumped by hand. A CodeQL workflow scans the Rust sources and the workflows. Both leave `tests/` out: what it holds are samples the E2E suites index. The E2E workflow's token is now read-only (`permissions: contents: read`).
+
 ## [0.20.0] - 2026-12-15
 
 ### Changed
