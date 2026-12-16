@@ -1692,9 +1692,9 @@ dependencies = [
 
 [[package]]
 name = "knot"
-version = "1.27.0"
+version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d4410c89e8383c6026c0c3568ce6409ad9536316c3ef8779b4114ebbb6b6923"
+checksum = "00d4af8690a3729a97c7e51fb52bdb0084b38b80ab29580e6060f5093deac4d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3135,9 +3135,9 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-sdk"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c7cd785069709c362e6c33346cfce022f114a85173a5e5dd27de035eafce3d"
+checksum = "2d157e3a57f5672f3ff5be9040cc50d55d0ab574ac9acb75f26551cc64a888be"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
