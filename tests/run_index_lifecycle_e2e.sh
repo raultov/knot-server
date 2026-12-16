@@ -978,10 +978,10 @@ expect_kept "${KEPT[@]}"
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
     = 0 "no repository registered under '.', '..' or '.locks'"
 
-# ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139) ──
-echo -e "\n${CYAN}Test R: a queue, batch, concurrency or poll interval of 0, or a batch or concurrency over knot's maximum, stops the server at startup${NC}"
+# ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139, knot#145) ──
+echo -e "\n${CYAN}Test R: a queue, batch, concurrency, Rayon pool or poll interval of 0, or a batch, concurrency or Rayon pool over knot's maximum, stops the server at startup${NC}"
 for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER_BATCH_SIZE \
-    KNOT_SERVER_INGEST_CONCURRENCY; do
+    KNOT_SERVER_INGEST_CONCURRENCY KNOT_SERVER_RAYON_THREADS; do
     ZERO_LOG="$SUITE_DIR/zero-$VAR.log"
     ZERO_EXIT=0
     env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
@@ -1000,8 +1000,10 @@ for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER
         fail "$VAR=0: the error names the variable and its minimum (got: $(head -c 300 "$ZERO_LOG"))"
     fi
 done
-# knot 1.27.0 (knot#139): one above knot's maximum would fail every job.
-for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952; do
+# knot 1.27.0 (knot#139) and 1.28.0 (knot#145): one above knot's maximum would
+# fail every job. A Rayon pool runs at most 65535 threads on 64-bit targets.
+for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952 \
+    KNOT_SERVER_RAYON_THREADS=65536; do
     VAR=${OVER%%=*}
     OVER_LOG="$SUITE_DIR/over-$VAR.log"
     OVER_EXIT=0
@@ -1824,7 +1826,7 @@ echo "  - Gitignored and symlinked files feed no route, client call or entity"
 echo "  - this.m() keeps its grandparent's method after a subclass-only sync"
 echo "  - A .csproj follows a push editing only Directory.Packages.props"
 echo "  - A URL ending in '/.' or '/..' is rejected and deletes nothing"
-echo "  - A queue, batch, concurrency or poll interval of 0, or over knot's maximum, stops the server at startup"
+echo "  - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup"
 echo "  - A local source at or inside <workspace>/<id> is rejected and kept"
 echo "  - A blank webhook secret is rejected, and one stored earlier counts as none"
 echo "  - A signed 3 MiB push syncs; one over 25 MiB answers 413"
