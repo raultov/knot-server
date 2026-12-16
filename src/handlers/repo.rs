@@ -65,7 +65,7 @@ pub async fn get_repo_handler(
         (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty or only whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
-    description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. The response message indicates whether the call was a fresh registration or a re-registration."
+    description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index: its Clone replaces the checkout and indexes only the files whose content differs, provided the repository was indexed, no clean sync is pending and its saved index state loads. Until that Clone succeeds, registering the same URL again keeps the index too. The response message indicates whether the call was a fresh registration or a re-registration."
 )]
 #[tracing::instrument(
     name = "register_repo",
@@ -103,6 +103,7 @@ pub async fn register_repo_handler(
         clean_generation: None,
         last_full_rebuild_knot_version: None,
         source_revision: None,
+        keep_index: false,
     };
 
     let registration = match registry.register(entry) {
@@ -366,6 +367,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -414,6 +416,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         }
     }
 
@@ -483,6 +486,47 @@ mod tests {
         let entry = state.registry.lock().unwrap().get("kept").unwrap().clone();
         assert_eq!(entry.status, crate::models::RepoStatus::Queued);
         assert_eq!(entry.last_indexed.as_deref(), Some("2026-07-06T00:00:00Z"));
+    }
+
+    /// Issue #60: a re-registration that swaps a working tree for its own
+    /// `.git`, or back, marks the repository's `Clone` to keep the index, and
+    /// so does the same URL again until a job succeeds; any other
+    /// registration does not.
+    #[tokio::test]
+    async fn test_reregister_as_the_own_git_keeps_the_index() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let tree = dir.path().join("src").join("app");
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(&workspace).await;
+        let tree_url = tree.to_string_lossy().into_owned();
+        let git_url = tree.join(".git").to_string_lossy().into_owned();
+
+        // (URL, whether its Clone keeps the index, whether that Clone succeeds)
+        for (url, kept, succeeds) in [
+            (&tree_url, false, true),
+            (&git_url, true, true),
+            (&git_url, false, true),
+            (&tree_url, true, false),
+            (&tree_url, true, true),
+            (&tree_url, false, true),
+        ] {
+            let response =
+                register_repo_handler(State(state.clone()), Json(request(url, None))).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let mut registry = state.registry.lock().unwrap();
+            assert_eq!(
+                registry.get("app").unwrap().keep_index,
+                kept,
+                "registered as {url}"
+            );
+            // Idle again, so that the next registration requests a Clone.
+            if succeeds {
+                registry.complete_job("app", None, None, None).unwrap();
+            } else {
+                registry.fail_job("app", "failed".into()).unwrap();
+            }
+        }
     }
 
     async fn json_body(response: Response) -> serde_json::Value {
@@ -773,6 +817,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -820,6 +865,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry

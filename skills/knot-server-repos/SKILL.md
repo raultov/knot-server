@@ -60,13 +60,18 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
   one branch of a local repository instead, register its `.git` path with that
   `branch`: it is cloned like a bare repository, so only that branch's commits are
   indexed. It shares the working tree's id, so it replaces a registration of the
-  working tree. When git answers `detected dubious ownership` on a native server run
-  by a service account that does not own the files, the operator must add a
-  `safe.directory` exception for that account; the Docker image already allows it.
-- **Re-registering** an existing id re-clones from scratch, but only after the worker
-  has checked the source is reachable (`git ls-remote`). If it is not, the job ends in
-  `error` and the previous index is kept. A re-registration while a job is running
-  does not interrupt it; the new clone runs afterwards.
+  working tree. Since knot-server 0.21.0 that switch, and the one back, keeps the
+  index: only the files whose content differs are indexed again. Until its job
+  succeeds, re-registering the same URL (e.g. with a corrected `branch`) or a sync
+  keeps it too; to force a rebuild meanwhile, delete and register again. When git
+  answers `detected dubious ownership` on a native server run by a service account
+  that does not own the files, the operator must add a `safe.directory` exception for
+  that account; the Docker image already allows it.
+- **Re-registering** an existing id re-clones from scratch (except the switch between a
+  working tree and its `.git` above), but only after the worker has checked the source
+  is reachable (`git ls-remote`). If it is not, the job ends in `error` and the
+  previous index is kept. A re-registration while a job is running does not interrupt
+  it; the new clone runs afterwards.
 - `429` means the indexing queue is full (`KNOT_SERVER_QUEUE_CAPACITY`): retry later.
 
 ## Wait for indexing
@@ -110,8 +115,9 @@ Fetches the existing checkout, then deletes the repository's index and re-indexe
 every file, keeping the registration and webhook secret. Use it after a knot upgrade
 whose fixes only reach re-indexed files, or to drop stale entities a sync leaves.
 Other repositories' calls into it are kept (knot-server 0.18.0); a re-registration
-drops them until each consumer is clean-synced. Search and callers are partial for
-the repository until it completes: confirm with the user first.
+(other than the switch between a working tree and its `.git`) drops them until each
+consumer is clean-synced. Search and callers are partial for the repository until it
+completes: confirm with the user first.
 
 - `403`: the server does not allow it; it needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.
 - `409`: no checkout to rebuild from (or not in the workspace): re-register instead.

@@ -347,6 +347,94 @@ async fn wipe_before_action(
     Ok(wiped)
 }
 
+/// The saved index state a job of `repo` keeps, with the index, when its
+/// plan wipes them before a fresh clone or mirror and the last registration
+/// only swapped a local working tree for its own `.git`, or back (issue
+/// #60): the switch's `Clone`, or the sync retrying it once it has failed.
+/// knot re-indexes the files whose content differs from that state,
+/// whichever checkout they come from, so the new checkout is indexed
+/// incrementally. `None`, and the index is rebuilt from scratch, when there
+/// is none to keep: the repository was never indexed, a clean sync is
+/// pending, or its saved state is missing or cannot be loaded for
+/// `embed_model`.
+fn kept_index_state(
+    repo: &RepoEntry,
+    job_plan: &plan::JobPlan,
+    embed_model: &str,
+) -> Option<knot::pipeline::state::IndexState> {
+    if !repo.keep_index || !job_plan.wipe_before {
+        return None;
+    }
+    let reason: std::borrow::Cow<str> = if repo.last_indexed.is_none() {
+        "it has no index".into()
+    } else if repo.clean_generation.is_some() {
+        "a clean sync is pending".into()
+    } else {
+        match knot::pipeline::state::IndexState::load_for_indexer(
+            &repo.local_path,
+            embed_model,
+            false,
+        ) {
+            Ok(kept) if !kept.file_hashes.is_empty() => {
+                tracing::info!(
+                    "Worker: '{}' was re-registered as its working tree or that tree's .git: \
+                     replacing the checkout, keeping the index and the saved state of {} file(s)",
+                    repo.id,
+                    kept.file_hashes.len()
+                );
+                return Some(kept);
+            }
+            Ok(_) => "it has no saved index state".into(),
+            Err(e) => format!("its saved index state cannot be used: {e:#}").into(),
+        }
+    };
+    tracing::info!(
+        "Worker: '{}' was re-registered as its working tree or that tree's .git, \
+         but its index is rebuilt from scratch: {reason}",
+        repo.id
+    );
+    None
+}
+
+/// Remove `repo`'s checkout, keeping its index, for a job that keeps it
+/// (issue #60): the clone or mirror starts from an empty directory, as after
+/// a wipe.
+async fn remove_checkout(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+) -> anyhow::Result<()> {
+    let removed = crate::cleanup::cleanup_repo_artifacts(
+        state,
+        &repo.id,
+        Some(&repo.url),
+        CleanupScope {
+            databases: false,
+            local_dir: true,
+            progress: false,
+        },
+    )
+    .await;
+    anyhow::ensure!(
+        removed,
+        "could not remove the checkout {} to replace it",
+        repo.local_path
+    );
+    Ok(())
+}
+
+/// Put the state a job keeps back into `repo`'s directory once a step
+/// replacing the checkout has failed, so that the job retrying it resumes
+/// the index (issue #60). Best effort: without it, that job rebuilds it.
+fn put_back_kept_state(repo: &RepoEntry, kept: &knot::pipeline::state::IndexState) {
+    if let Err(e) = kept.save(&repo.local_path) {
+        tracing::warn!(
+            "Worker: could not put the saved index state of '{}' back: {e:#}; \
+             its next job rebuilds the index",
+            repo.id
+        );
+    }
+}
+
 /// Forget which knot version last rebuilt `repo`'s index, as a job starts
 /// deleting it (issue #51). A job that cannot must not delete the index:
 /// the version would outlive it if the job then failed.
@@ -797,10 +885,29 @@ async fn run_locked_job(
         job_plan
     );
     verify_source_before_wipe(repo, &job_plan).await?;
-    let wiped = wipe_before_action(state, repo, &job_plan, job).await?;
+    let kept = kept_index_state(repo, &job_plan, &state.embed_model);
+    let wiped = match &kept {
+        Some(kept) => {
+            if let Err(e) = remove_checkout(state, repo).await {
+                put_back_kept_state(repo, kept);
+                return Err(e);
+            }
+            false
+        }
+        None => wipe_before_action(state, repo, &job_plan, job).await?,
+    };
 
     // 3. Execute the git phase (status was set to Cloning/Pulling by worker_loop)
-    let source_revision = run_git_phase(repo, &job_plan.action).await?;
+    let source_revision = run_git_phase(repo, &job_plan.action).await;
+    // Into the new checkout before indexing, so that a job failing from here
+    // on leaves the next one an incremental run, as a failed sync does.
+    if let Some(kept) = &kept {
+        match &source_revision {
+            Ok(_) => kept.save(&repo.local_path)?,
+            Err(_) => put_back_kept_state(repo, kept),
+        }
+    }
+    let source_revision = source_revision?;
 
     // 4. Mark Indexing
     mark_indexing(state, repo)?;
@@ -1337,6 +1444,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
 
         state
@@ -1465,6 +1573,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -1517,6 +1626,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -1568,6 +1678,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -1718,6 +1829,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         state
             .registry
@@ -2544,5 +2656,219 @@ mod tests {
         let mut registry = state.registry.lock().unwrap();
         let updated = registry.get("alpha").unwrap();
         assert_eq!(updated.status, RepoStatus::Indexing);
+    }
+
+    /// Issue #60: a repository indexed from `seed`, the working tree
+    /// `create_bare_repo` makes on `main`, whose checkout `local` holds
+    /// `files` and a saved state, re-registered as `url` and ready for its
+    /// `Clone`.
+    fn seed_switch(
+        state: &Arc<crate::models::AppState>,
+        url: &Path,
+        files: &[&str],
+    ) -> (RepoEntry, PathBuf) {
+        let local = PathBuf::from(crate::models::repo_local_path(&state.workspace_dir, "seed"));
+        std::fs::create_dir_all(&local).unwrap();
+        for file in files {
+            std::fs::write(local.join(file), b"old").unwrap();
+        }
+        let mut saved = knot::pipeline::state::IndexState {
+            embed_model: Some(state.embed_model.clone()),
+            ..Default::default()
+        };
+        saved.file_hashes.insert("README.md".into(), "h1".into());
+        saved.save(&local.to_string_lossy()).unwrap();
+        let mut repo = make_test_repo("seed", &local, RepoStatus::Cloning);
+        repo.url = url.to_string_lossy().into_owned();
+        repo.keep_index = true;
+        repo.last_indexed = Some("2026-12-01T00:00:00Z".into());
+        repo.last_full_rebuild_knot_version = Some("0.0.0-seeded".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        (repo, local)
+    }
+
+    fn clone_job(id: &str) -> IndexJob {
+        IndexJob::Clone { repo_id: id.into() }
+    }
+
+    /// The tracked files of the saved state in `local`.
+    fn saved_files(local: &Path) -> Vec<String> {
+        let saved =
+            knot::pipeline::state::IndexState::load_for_indexer(&local.to_string_lossy(), "", true)
+                .unwrap();
+        saved.file_hashes.into_keys().collect()
+    }
+
+    /// Issue #60: re-registered as its working tree's `.git`, a mirrored
+    /// repository is cloned afresh but keeps its index and saved state, so
+    /// that the clone is indexed incrementally.
+    #[tokio::test]
+    async fn test_clone_of_a_working_tree_switched_to_its_git_keeps_the_index() {
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let seed = dir.path().join("seed");
+        std::fs::write(seed.join("wip.py"), "def wip():\n    return 1\n").unwrap();
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &seed.join(".git"), &["README.md", "wip.py"]);
+
+        let _ = process_repository(&repo, &state, &clone_job("seed")).await;
+
+        assert!(local.join(".git").exists(), "the .git was cloned");
+        assert!(local.join("README.md").exists());
+        assert!(
+            !local.join("wip.py").exists(),
+            "the clone holds the commit, not the mirrored edits"
+        );
+        assert_eq!(
+            saved_files(&local),
+            ["README.md"],
+            "the saved state is kept"
+        );
+        let entry = registry_entry(&state, "seed");
+        assert!(entry.last_indexed.is_some(), "the index was not wiped");
+        assert_eq!(
+            entry.last_full_rebuild_knot_version.as_deref(),
+            Some("0.0.0-seeded"),
+            "the last rebuild is not forgotten"
+        );
+    }
+
+    /// Issue #60: the switch back, from the `.git` to its working tree,
+    /// mirrors the tree afresh and keeps the index too.
+    #[tokio::test]
+    async fn test_clone_of_a_git_dir_switched_to_its_working_tree_keeps_the_index() {
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let seed = dir.path().join("seed");
+        std::fs::write(seed.join("wip.py"), "def wip():\n    return 1\n").unwrap();
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &seed, &["README.md", "STALE.txt"]);
+        std::fs::create_dir_all(local.join(".git")).unwrap();
+
+        let _ = process_repository(&repo, &state, &clone_job("seed")).await;
+
+        assert!(!local.join(".git").exists(), "the clone's .git is gone");
+        assert!(
+            local.join("wip.py").exists(),
+            "the working tree is mirrored"
+        );
+        assert!(!local.join("STALE.txt").exists());
+        assert_eq!(
+            saved_files(&local),
+            ["README.md"],
+            "the saved state is kept"
+        );
+        assert!(registry_entry(&state, "seed").last_indexed.is_some());
+    }
+
+    /// Issue #60: without a saved state to keep, the `Clone` of a switch
+    /// rebuilds the index from scratch, as any other `Clone` does.
+    #[tokio::test]
+    async fn test_clone_of_a_switch_without_a_saved_state_rebuilds() {
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &dir.path().join("seed/.git"), &["README.md"]);
+        knot::pipeline::state::IndexState::discard(&local.to_string_lossy()).unwrap();
+
+        let _ = process_repository(&repo, &state, &clone_job("seed")).await;
+
+        assert!(local.join(".git").exists());
+        let entry = registry_entry(&state, "seed");
+        assert_eq!(entry.last_indexed, None, "the index was wiped");
+        assert_eq!(entry.last_full_rebuild_knot_version, None);
+    }
+
+    /// Issue #60: only a plan that wipes the index before a fresh clone or
+    /// mirror keeps it, after a switch, and only an index it can resume from.
+    #[tokio::test]
+    async fn test_kept_index_state_needs_an_index_to_resume() {
+        let dir = TempDir::new().unwrap();
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, _) = seed_switch(&state, &dir.path().join("seed/.git"), &[]);
+        let model = state.embed_model.as_str();
+        let clone = decide_job_plan(&clone_job("seed"), true, false);
+        let sync_cloning = decide_job_plan(&pull("seed"), false, false);
+        let sync = decide_job_plan(&pull("seed"), true, false);
+        assert!(kept_index_state(&repo, &clone, model).is_some());
+        assert!(kept_index_state(&repo, &sync_cloning, model).is_some());
+        assert!(kept_index_state(&repo, &sync, model).is_none());
+        let mut not_switched = repo.clone();
+        not_switched.keep_index = false;
+        let mut never_indexed = repo.clone();
+        never_indexed.last_indexed = None;
+        let mut clean_pending = repo.clone();
+        clean_pending.clean_generation = Some(1);
+        for variant in [not_switched, never_indexed, clean_pending] {
+            assert!(kept_index_state(&variant, &clone, model).is_none());
+        }
+        assert!(
+            kept_index_state(&repo, &clone, "AnotherModel").is_none(),
+            "a state saved for another model is not resumed"
+        );
+    }
+
+    /// Issue #60: when the mirror of a switch fails, the kept state goes back
+    /// into the directory, so that the sync retrying it resumes the index.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_switch_whose_mirror_fails_keeps_the_saved_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let seed = dir.path().join("seed");
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &seed, &["README.md"]);
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&seed).is_ok();
+
+        let result = process_repository(&repo, &state, &clone_job("seed")).await;
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            eprintln!("skipped: run as root, nothing is unreadable");
+            return;
+        }
+
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Cannot read source directory"),
+            "{error:#}"
+        );
+        assert_eq!(
+            saved_files(&local),
+            ["README.md"],
+            "the saved state is back"
+        );
+        assert!(registry_entry(&state, "seed").last_indexed.is_some());
+    }
+
+    /// Issue #60: after a switch to a `.git` whose clone failed, the sync
+    /// that clones it keeps the index, as the switch's `Clone` would have.
+    #[tokio::test]
+    async fn test_sync_retrying_a_failed_switch_keeps_the_index() {
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &dir.path().join("seed/.git"), &[]);
+
+        let _ = process_repository(&repo, &state, &pull("seed")).await;
+
+        assert!(local.join(".git").exists(), "the sync cloned the .git");
+        assert_eq!(
+            saved_files(&local),
+            ["README.md"],
+            "the saved state is kept"
+        );
+        let entry = registry_entry(&state, "seed");
+        assert!(entry.last_indexed.is_some(), "the index was not wiped");
+        assert_eq!(
+            entry.last_full_rebuild_knot_version.as_deref(),
+            Some("0.0.0-seeded")
+        );
     }
 }

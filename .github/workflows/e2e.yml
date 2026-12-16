@@ -7,6 +7,10 @@ on:
       - main
   pull_request:
 
+# Checks only: the token reads the repository and writes nothing.
+permissions:
+  contents: read
+
 jobs:
   test-unit:
     name: Unit Tests & Quality Gates

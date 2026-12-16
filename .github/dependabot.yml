@@ -1,0 +1,49 @@
+version: 2
+# Major versions are never proposed: an upgrade such as the MCP SDK's 2.x
+# changes what users get, and is studied and decided by the maintainer first,
+# then made by hand. Dependabot alerts still report any version.
+#
+# tests/ holds no dependency of knot-server: a manifest there is a sample the
+# E2E suites index, never built or installed, so it is left out.
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    exclude-paths:
+      - "tests/**"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Each knot release is bumped by hand, with its CHANGELOG entry, the
+      # README's upgrade note and the E2E suites.
+      - dependency-name: "knot"
+      # A release candidate that knot depends on too: bumped with knot.
+      - dependency-name: "neo4rs"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # The toolchain is pinned in rust-toolchain.toml, the workflows and the
+      # Dockerfile, and bumped in all three by hand.
+      - dependency-name: "dtolnay/rust-toolchain"
+  - package-ecosystem: docker
+    directory: /
+    exclude-paths:
+      - "tests/**"
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

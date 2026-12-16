@@ -112,6 +112,11 @@ pub struct RepoEntry {
     /// unknown. The change check compares it with the source's current one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_revision: Option<String>,
+    /// Whether the last registration only swapped a local working tree for
+    /// its own `.git`, or back (issue #60): a `Clone` then keeps the index
+    /// and its saved state, and indexes the new checkout incrementally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_index: bool,
 }
 
 /// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
@@ -674,6 +679,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -847,6 +853,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

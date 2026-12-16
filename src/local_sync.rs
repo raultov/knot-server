@@ -121,6 +121,26 @@ fn is_bare_git_repo(p: &Path) -> bool {
         && p.join("refs").is_dir()
 }
 
+/// Whether the URLs `old` and `new` name the same local repository, one as
+/// its working tree and the other as that tree's `.git` (issue #60).
+pub fn is_working_tree_switch(old: &str, new: &str) -> bool {
+    let (Some(old), Some(new)) = (local_source_path(old), local_source_path(new)) else {
+        return false;
+    };
+    is_own_git_dir(old, new) || is_own_git_dir(new, old)
+}
+
+/// Whether `git` is the `.git` of the working tree `tree`.
+fn is_own_git_dir(tree: &Path, git: &Path) -> bool {
+    git.file_name() == Some(".git".as_ref())
+        && tree.is_dir()
+        && !is_bare_git_repo(tree)
+        && fs::canonicalize(tree).is_ok_and(|tree| {
+            git.parent()
+                .is_some_and(|parent| is_same_dir(&tree, parent))
+        })
+}
+
 /// Checks that the local source `src` lies outside `dst`, the repository's
 /// directory in the workspace, and says why not otherwise. Jobs wipe `dst`
 /// and rewrite it, so a source that is `dst` or lies inside it would be
@@ -698,6 +718,48 @@ mod tests {
             !is_local_path(&path),
             "bare git repo must be cloned, not synced as a local working tree"
         );
+    }
+
+    /// Issue #60: a working tree and its own `.git`, a directory or a linked
+    /// worktree's file, in either order and however spelt, are the same
+    /// local repository; a homonym elsewhere, the same URL twice or a remote
+    /// URL is not.
+    #[test]
+    fn test_is_working_tree_switch() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("app");
+        fs::create_dir_all(tree.join(".git")).unwrap();
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let homonym = dir.path().join("other").join("app");
+        fs::create_dir_all(homonym.join(".git")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let tree_url = s(&tree);
+        let git_url = s(&tree.join(".git"));
+
+        for (old, new) in [
+            (tree_url.clone(), git_url.clone()),
+            (git_url.clone(), tree_url.clone()),
+            (format!("file://{tree_url}"), format!("{git_url}/")),
+            (format!("{tree_url}/"), format!("file://{git_url}")),
+            (s(&linked), s(&linked.join(".git"))),
+        ] {
+            assert!(is_working_tree_switch(&old, &new), "{old} -> {new}");
+        }
+        for (old, new) in [
+            (tree_url.clone(), tree_url.clone()),
+            (git_url.clone(), git_url.clone()),
+            (tree_url.clone(), s(&homonym.join(".git"))),
+            (s(&homonym), git_url.clone()),
+            (tree_url.clone(), "git@github.com:org/app.git".to_string()),
+            (
+                "https://github.com/org/app.git".to_string(),
+                git_url.clone(),
+            ),
+        ] {
+            assert!(!is_working_tree_switch(&old, &new), "{old} -> {new}");
+        }
     }
 
     #[test]

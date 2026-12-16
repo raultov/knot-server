@@ -413,13 +413,15 @@ knot_lib_version() {
     curl -sf "$BASE_URL/metrics" | sed -n 's/^knot_build_info{.*knot_version="\([^"]*\)".*/\1/p' | head -1
 }
 
-# set_rebuild_version <repo> <version>: record <version> as the last full
-# rebuild of <repo> in $CLEAN_WS's registry, under the registry's lock.
+# set_rebuild_version <repo> <version> [workspace]: record <version> as the
+# last full rebuild of <repo> in the registry of <workspace> ($CLEAN_WS by
+# default), under the registry's lock.
 set_rebuild_version() {
-    flock "$CLEAN_WS/repos.json.lock" sh -c 'jq --arg id "$1" --arg v "$2" \
+    local ws="${3:-$CLEAN_WS}"
+    flock "$ws/repos.json.lock" sh -c 'jq --arg id "$1" --arg v "$2" \
         "(.repositories[] | select(.id == \$id)).last_full_rebuild_knot_version = \$v" \
         "$3/repos.json" > "$3/repos.json.e2e" && mv "$3/repos.json.e2e" "$3/repos.json"' \
-        sh "$1" "$2" "$CLEAN_WS"
+        sh "$1" "$2" "$ws"
 }
 
 stop_side_server() {
@@ -976,10 +978,10 @@ expect_kept "${KEPT[@]}"
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
     = 0 "no repository registered under '.', '..' or '.locks'"
 
-# ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139) ──
-echo -e "\n${CYAN}Test R: a queue, batch, concurrency or poll interval of 0, or a batch or concurrency over knot's maximum, stops the server at startup${NC}"
+# ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139, knot#145) ──
+echo -e "\n${CYAN}Test R: a queue, batch, concurrency, Rayon pool or poll interval of 0, or a batch, concurrency or Rayon pool over knot's maximum, stops the server at startup${NC}"
 for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER_BATCH_SIZE \
-    KNOT_SERVER_INGEST_CONCURRENCY; do
+    KNOT_SERVER_INGEST_CONCURRENCY KNOT_SERVER_RAYON_THREADS; do
     ZERO_LOG="$SUITE_DIR/zero-$VAR.log"
     ZERO_EXIT=0
     env KNOT_SERVER_QDRANT_URL="$QDRANT_URL" \
@@ -998,8 +1000,10 @@ for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER
         fail "$VAR=0: the error names the variable and its minimum (got: $(head -c 300 "$ZERO_LOG"))"
     fi
 done
-# knot 1.27.0 (knot#139): one above knot's maximum would fail every job.
-for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952; do
+# knot 1.27.0 (knot#139) and 1.28.0 (knot#145): one above knot's maximum would
+# fail every job. A Rayon pool runs at most 65535 threads on 64-bit targets.
+for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952 \
+    KNOT_SERVER_RAYON_THREADS=65536; do
     VAR=${OVER%%=*}
     OVER_LOG="$SUITE_DIR/over-$VAR.log"
     OVER_EXIT=0
@@ -1676,6 +1680,65 @@ else
     fail "a working tree's .git is cloned and indexed"
 fi
 
+# ── Test AH: a working tree re-registered as its own .git keeps the index (#60) ──
+echo -e "\n${CYAN}Test AH: switching a working tree's registration to its .git, and back, keeps the index${NC}"
+SW="$FIXTURE_DIR/switchsrc"
+mkdir -p "$SW"
+printf 'def sw_kept():\n    return 1\n' > "$SW/kept.py"
+(cd "$SW" && git init -q -b master && git add -A && $GIT commit -qm c1 && git switch -q -c feature)
+printf 'def sw_feature():\n    return 2\n' > "$SW/feature.py"
+(cd "$SW" && git add -A && $GIT commit -qm c2)
+printf 'def sw_wip():\n    return 3\n' > "$SW/wip.py"
+# sw_names: how many entities sw_kept, sw_feature and sw_wip have.
+sw_names() {
+    echo "$(neo4j_entity_count switchsrc sw_kept)|$(neo4j_entity_count switchsrc sw_feature)|$(neo4j_entity_count switchsrc sw_wip)"
+}
+# sw_marked: how many entities still carry the mark set on sw_kept's.
+sw_marked() {
+    neo4j_query_value "MATCH (e:Entity {repo_name: 'switchsrc', e2e_kept: true}) RETURN count(e)"
+}
+# sw_register <path>: register <path> on master and wait for its clone.
+sw_register() {
+    local before
+    before=$(repo_field switchsrc last_indexed)
+    sleep 1 # last_indexed has a 1 s granularity
+    [ "$(register_repo "$1" master)" = switchsrc ] && wait_indexed switchsrc "$before"
+}
+expect "$(register_repo "$SW" master)" = switchsrc "the working tree switchsrc is registered"
+if wait_indexed switchsrc; then
+    expect "$(sw_names)" = "1|1|1" "the mirror holds the feature branch and the uncommitted file"
+    neo4j_query_value "MATCH (e:Entity {repo_name: 'switchsrc', name: 'sw_kept'}) SET e.e2e_kept = true
+        RETURN count(e)" >/dev/null
+    set_rebuild_version switchsrc 0.0.0-e2e "$WORKSPACE_DIR"
+    if sw_register "$SW/.git"; then
+        expect "$(sw_names)" = "1|0|0" "re-registered as its .git, it indexes master only"
+        expect "$(sw_marked)" = 1 "the entities of an unchanged file are kept: the index was not rebuilt"
+        expect "$(repo_field switchsrc last_full_rebuild_knot_version)" = 0.0.0-e2e \
+            "last_full_rebuild_knot_version is kept"
+        if grep -q "'switchsrc' was re-registered as its working tree or that tree's .git: replacing the checkout, keeping the index" "$SERVER_LOG"; then
+            pass "the server logged that the clone keeps the index"
+        else
+            fail "the server logged that the clone keeps the index"
+        fi
+    else
+        fail "switchsrc re-registered as its .git is indexed"
+    fi
+    if sw_register "$SW"; then
+        expect "$(sw_names)|$(sw_marked)" = "1|1|1|1" \
+            "re-registered back as the working tree, it mirrors the tree again and keeps the index"
+    else
+        fail "switchsrc re-registered back as the working tree is indexed"
+    fi
+    if sw_register "$SW"; then
+        expect "$(sw_names)|$(sw_marked)|$(repo_field switchsrc last_full_rebuild_knot_version)" \
+            = "1|1|1|0|$(knot_lib_version)" "the same working tree registered again rebuilds the index"
+    else
+        fail "switchsrc registered again is indexed"
+    fi
+else
+    fail "the working tree switchsrc is indexed"
+fi
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -1763,7 +1826,7 @@ echo "  - Gitignored and symlinked files feed no route, client call or entity"
 echo "  - this.m() keeps its grandparent's method after a subclass-only sync"
 echo "  - A .csproj follows a push editing only Directory.Packages.props"
 echo "  - A URL ending in '/.' or '/..' is rejected and deletes nothing"
-echo "  - A queue, batch, concurrency or poll interval of 0, or over knot's maximum, stops the server at startup"
+echo "  - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup"
 echo "  - A local source at or inside <workspace>/<id> is rejected and kept"
 echo "  - A blank webhook secret is rejected, and one stored earlier counts as none"
 echo "  - A signed 3 MiB push syncs; one over 25 MiB answers 413"
@@ -1778,6 +1841,7 @@ echo "  - Nested classes and member types bind through their own and imported cl
 echo "  - A repository deleted while its sync runs leaves nothing behind"
 echo "  - A webhook push to the tag or branch the checkout does not track is ignored"
 echo "  - A working tree's .git registered on a branch indexes that branch only"
+echo "  - A working tree re-registered as its own .git, and back, keeps the index"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then

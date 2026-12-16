@@ -104,6 +104,23 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   names or context paths changed, e.g. after editing only `application.yml`.
 > - `KNOT_SERVER_BATCH_SIZE` and `KNOT_SERVER_INGEST_CONCURRENCY` above knot's maximum
 >   stop the server at startup; they made every job fail.
+>
+> ⚠️ **Upgrading to v0.21.0 (knot 1.28.0) — re-registrations, Rust and JavaScript edges, Rayon threads.**
+> - Re-registering a local working tree as its own `.git`, or back, keeps the index
+>   and indexes only the files that differ. Until that switch's job succeeds,
+>   registering the same URL again keeps the index too; delete the repository and
+>   register it again to rebuild it.
+> - Rust: a type named through a `use` or a path references the type of that module,
+>   and a call through a module path (`coreb::util::helper()`) the function of that
+>   FQN, not a homonym. JavaScript: a call through a renamed import
+>   (`import { helper as h }`, `const { helper: hh } = require(...)`) binds to the
+>   imported function. A clean sync adds these edges to what is already indexed, as
+>   does the next sync that re-indexes the referencing file.
+> - Renaming a crate's `[package].name` moves its entities to the new FQNs on the next
+>   sync. A Rust file indexed by an earlier version records its crate the next time it
+>   is parsed: until then, or a clean sync, a rename is not followed for it.
+> - `KNOT_SERVER_RAYON_THREADS=0`, which hung every job, or above `65535`, stops the
+>   server at startup.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -165,7 +182,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
 **knot-server** provides a comprehensive REST API to manage the lifecycle of your codebases.
 
 ### 📦 Repository Management
-- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, an optional branch, authentication method and webhook secret. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration. A re-registration while a job is running for the repository does not interrupt it: the new clone runs once that job ends.
+- **`POST /api/repos`**: Register a new Git repository. Accepts a JSON body with a URL, an optional branch, authentication method and webhook secret. This endpoint is **idempotent**: if a repository with the same derived ID already exists, the server treats the call as a re-registration — the existing database entries and local files are cleaned up and the repository is cloned from scratch. The cleanup only runs once the source is known to be reachable: a local path that does not exist is rejected with `400`, and for a remote URL the worker runs `git ls-remote` (checking that the branch exists) before wiping anything. If that check fails, the job ends in `error` and a previously indexed repository keeps its index and local checkout (`last_indexed` is kept across the re-registration). The response message indicates whether the call was a fresh registration or a re-registration. A re-registration while a job is running for the repository does not interrupt it: the new clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index (see the local paths note below).
   ```json
   {
     "url": "https://github.com/raultov/knot.git",
@@ -204,6 +221,14 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   > branches and uncommitted edits are not; the [change check](#-indexing--webhooks)
   > syncs it when the branch moves. It has the id of the working tree, so it
   > replaces a registration of the working tree itself, and the other way round.
+  > That switch keeps the index: the new clone (or mirror) replaces the old
+  > checkout, and only the files whose content differs are indexed again, as in a
+  > sync, so the edges other repositories hold into it are kept too. It needs the
+  > repository indexed, no clean sync pending and its saved index state readable;
+  > otherwise the index is rebuilt from scratch, as on any other re-registration.
+  > Until the switch's job succeeds, registering the same URL again (to retry it
+  > with another `branch`, say) or a sync keeps the index too; to rebuild it
+  > meanwhile, delete the repository and register it again.
   > git refuses to read a repository that another user owns (`detected dubious
   > ownership`): the Docker image allows it, but a server run natively under a
   > service account needs `git config --global --add safe.directory <path>` for
@@ -237,7 +262,7 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
-  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.27.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
+  - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.28.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
@@ -286,8 +311,9 @@ The calls, references and other edges that other repositories hold into the
 repository are kept (knot 1.25.0): they are read before the delete and re-pointed
 once every file is indexed again, at the entity with the same FQN, kind and
 signature, even if it moved to another file. An edge into an entity the repository
-no longer declares is dropped. A re-registration, or a sync that has to clone again,
-does not keep them yet: they come back with a clean sync of each consumer.
+no longer declares is dropped. A re-registration (other than a switch between a local
+working tree and its own `.git`), or a sync that has to clone again, does not keep
+them yet: they come back with a clean sync of each consumer.
 
 The route is unauthenticated, so clean syncs are refused with `403` unless the
 server runs with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. Expose the route only to
@@ -1231,7 +1257,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_NEO4J_PASSWORD` | *(required)* | Neo4j password |
 | `KNOT_EMBED_MODEL` | `AllMiniLML6V2` | Embedding model used for **both** indexing and query embedding, owned by `knot`. The supported set is closed to exactly two models: `AllMiniLML6V2` (384, default) and `BGEBaseENV15` (768). The vector **dimension** and the default collection are derived from the model; changing the model requires a full re-index. |
 | `KNOT_SERVER_EMBED_DIM` | *(deprecated)* | **Deprecated.** The dimension is derived from `KNOT_EMBED_MODEL`. An agreeing value still parses and warns; a contradicting one aborts. Removed in the next major. |
-| `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). |
+| `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). Must be at least `1` and at most what a Rayon pool runs (`65535` on 64-bit targets). |
 | `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1` and at most `576460752303423487` (knot's maximum). |
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1` and at most `2305843009213693951` (knot's maximum). |
 | `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler runs. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
