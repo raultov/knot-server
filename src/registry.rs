@@ -39,6 +39,14 @@ fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
     JobRequest::Enqueue { previous }
 }
 
+/// Whether re-registering `old` as `url` keeps its index (issue #60): `url`
+/// swaps the local working tree `old` is registered as for that tree's
+/// `.git`, or back, or repeats such a switch whose job has not succeeded yet,
+/// as a retry after its failure does.
+fn keeps_index(old: &RepoEntry, url: &str) -> bool {
+    crate::local_sync::is_working_tree_switch(&old.url, url) || (old.keep_index && old.url == url)
+}
+
 /// How long a registry write waits for another node's. A write takes a few
 /// milliseconds; this only runs out when a holder is stuck.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -299,13 +307,15 @@ impl Registry {
     /// that fails before the wipe must not treat the repository as never
     /// indexed. It keeps `last_full_rebuild_knot_version` for the same reason.
     /// It also keeps the status of a queued or running job, which would
-    /// otherwise drop the new `Clone` as stale.
+    /// otherwise drop the new `Clone` as stale. It decides `keep_index`
+    /// ([`keeps_index`]); a new entry has no index to keep.
     pub fn register(&mut self, mut entry: RepoEntry) -> anyhow::Result<Registration> {
         self.mutate(|data| {
             let existing = data.repositories.iter().position(|r| r.id == entry.id);
             let request = match existing {
                 Some(idx) => {
                     let old = data.repositories.remove(idx);
+                    entry.keep_index = keeps_index(&old, &entry.url);
                     entry.last_indexed = old.last_indexed;
                     entry.status = old.status;
                     entry.pending_job = old.pending_job;
@@ -317,6 +327,7 @@ impl Registry {
                     entry.status = RepoStatus::Pending;
                     entry.pending_job = None;
                     entry.last_full_rebuild_knot_version = None;
+                    entry.keep_index = false;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
             };
@@ -384,6 +395,11 @@ impl Registry {
             }
             if let Some(version) = rebuilt_with {
                 entry.last_full_rebuild_knot_version = Some(version.to_string());
+            }
+            // The switch is done, unless a registration made while the job
+            // ran awaits its own `Clone`.
+            if entry.pending_job != Some(JobKind::Clone) {
+                entry.keep_index = false;
             }
             match entry.pending_job {
                 Some(kind) => {
@@ -462,6 +478,7 @@ mod tests {
             clean_generation: None,
             last_full_rebuild_knot_version: None,
             source_revision: None,
+            keep_index: false,
         }
     }
 
@@ -774,6 +791,49 @@ mod tests {
         assert_eq!(entry.last_full_rebuild_knot_version, None);
         let json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("last_full_rebuild_knot_version").is_none());
+        assert!(!entry.keep_index, "issue #60");
+        assert!(json.get("keep_index").is_none(), "issue #60");
+    }
+
+    /// Issue #60: a new entry never keeps an index; a replacement keeps it
+    /// for a switch between a working tree and its `.git`, and for the same
+    /// URL again until a job succeeds, unless a registration made meanwhile
+    /// awaits its own `Clone`.
+    #[test]
+    fn test_keep_index_lasts_until_a_job_succeeds() {
+        let (dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let tree = dir.path().join("app");
+        fs::create_dir_all(tree.join(".git")).unwrap();
+        let tree_url = tree.to_string_lossy().into_owned();
+        let git_url = tree.join(".git").to_string_lossy().into_owned();
+        let keeps = |registry: &mut Registry| registry.get("app").unwrap().keep_index;
+        let register = |registry: &mut Registry, url: &str, keep_index: bool| {
+            let mut entry = make_entry("app", url, "/tmp/app");
+            entry.keep_index = keep_index;
+            registry.register(entry).unwrap();
+        };
+
+        register(&mut registry, &tree_url, true);
+        assert!(!keeps(&mut registry), "a new entry has no index to keep");
+        registry.complete_job("app", None, None, None).unwrap();
+        register(&mut registry, &git_url, false);
+        assert!(keeps(&mut registry), "the switch to the .git");
+        registry.fail_job("app", "failed".into()).unwrap();
+        register(&mut registry, &git_url, false);
+        assert!(keeps(&mut registry), "a retry of the failed switch");
+        registry.claim_job("app", JobKind::Clone).unwrap();
+        register(&mut registry, &tree_url, false);
+        registry.complete_job("app", None, None, None).unwrap();
+        assert!(keeps(&mut registry), "the switch back awaits its Clone");
+        registry.claim_job("app", JobKind::Clone).unwrap();
+        registry.request_job("app", JobKind::Pull).unwrap();
+        registry.complete_job("app", None, None, None).unwrap();
+        assert!(
+            !keeps(&mut registry),
+            "the switch back succeeded, a sync pending after it"
+        );
+        register(&mut registry, &tree_url, true);
+        assert!(!keeps(&mut registry), "the same URL again rebuilds");
     }
 
     /// Issue #57: each successful job records the source it indexed, an
