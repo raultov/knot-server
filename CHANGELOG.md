@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-16
+
 ### Changed
 - **knot 1.28.0**, from 1.27.0:
   - knot#146: a Rust type named through a `use` (flat, nested or renamed) or written as a path (`crate::beta::Config`) references the type of that module, not a homonym of another module nor the `impl` block sharing its FQN.
