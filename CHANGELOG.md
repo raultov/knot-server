@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **knot 1.29.0**, from 1.28.0:
+  - knot#155: a C# call through the null-conditional operator (`_repo?.Find()`) binds to the implementation method, as `_repo.Find()` on the same field does; it got no `CALLS` edge.
+  - knot#156: a C++ call with explicit template arguments (`make<int>()`, `ns::f<int>()`, `r.get<int>()`) gets its `CALLS` edge.
+  - knot#157: C++ destructors, declared in their class (`~Pump();`) or defined out of it (`Pump::~Pump() {}`), are indexed as `cpp_method` entities named `~Pump`. A definition qualified by four scopes or more is indexed too.
+  - knot#158: a C# explicit interface implementation (`void IStore.Save(int x)`) overrides the interface it names only, so `find_callers` no longer lists calls dispatched through another interface declaring the same method. Its signature now carries that interface (`IStore.Save(int x)`).
+  - knot#159: deleting or renaming the `Cargo.toml` of a crate whose directory name holds a `=` (`crates/a=b`) moves its files off the old crate FQNs on an incremental sync.
+  - knot#160: fastembed 8.0 and tokenizers 1.0. Token IDs, vectors and top-10 retrieval are identical to 1.28.0's for both models, so existing indexes need no re-index; indexing and search speed are unchanged. ONNX Runtime stays the same (`ort` 2.0.0-rc.15).
+
+  The entities and edges of knot#155 to knot#158 reach what is already indexed with a clean sync, or with the next sync that re-indexes the file; until then a C# explicit implementation keeps its extra `OVERRIDES` edges.
+
 ## [0.21.0] - 2026-12-16
 
 ### Changed
