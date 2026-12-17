@@ -121,6 +121,16 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   is parsed: until then, or a clean sync, a rename is not followed for it.
 > - `KNOT_SERVER_RAYON_THREADS=0`, which hung every job, or above `65535`, stops the
 >   server at startup.
+>
+> ⚠️ **Upgrading to v0.22.0 (knot 1.29.0) — C#, C++ and Rust fixes, fastembed 8.**
+> - C#: a call through `?.` (`_repo?.Find()`) gets its `CALLS` edge, and an explicit
+>   interface implementation (`void IStore.Save(int x)`) overrides only the interface
+>   it names. C++: calls with explicit template arguments (`make<int>()`) get their
+>   `CALLS` edge, and destructors (`~Pump`) are indexed. A clean sync adds these to
+>   what is already indexed, as does the next sync that re-indexes the file; until
+>   then a C# explicit implementation keeps its extra `OVERRIDES` edges.
+> - fastembed 8.0 produces the same vectors as before: existing indexes need no
+>   re-index.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
