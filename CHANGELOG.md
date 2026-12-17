@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-17
+
 ### Changed
 - **knot 1.29.0**, from 1.28.0:
   - knot#155: a C# call through the null-conditional operator (`_repo?.Find()`) binds to the implementation method, as `_repo.Find()` on the same field does; it got no `CALLS` edge.
