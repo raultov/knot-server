@@ -131,6 +131,17 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   then a C# explicit implementation keeps its extra `OVERRIDES` edges.
 > - fastembed 8.0 produces the same vectors as before: existing indexes need no
 >   re-index.
+>
+> ⚠️ **Upgrading to v0.23.0 (knot 1.30.0) — annotation callers, C# homonym interfaces, `.markdown`.**
+> - `callers` of `@CacheEvict` or of a TypeScript decorator lists the methods it is
+>   written on, a Java `@interface` is indexed as an interface, a C# class implementing
+>   two same-named interfaces gets `IMPLEMENTS`/`OVERRIDES` edges for both, and
+>   `*.markdown` files are indexed. A clean sync adds these to what is already indexed,
+>   as does the next sync that re-indexes the file; until then callers of an annotation
+>   stay empty for unchanged files.
+> - Per-repo `search` and `callers` of an id that is not registered answer `404`.
+> - A `repos.json` that reads empty or does not parse is no longer written over: the
+>   registry's changes fail until it is restored, or deleted.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -264,8 +275,15 @@ Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (c
    > This keeps the workspace small and keeps sync time bounded (a Rust project's
    > `target/` is routinely 10s of GB and would otherwise be mirrored on every
    > sync). The `.knot/` indexer-state directory and `.knot.lock` are never
-   > copied from the source — the mirror's own incremental state is always
-   > preserved.
+   > copied from the source — the mirror's own incremental state, at the
+   > mirror's root, is always preserved. Any other entry, `.knotes/` or
+   > `.knot-env.py` included, is mirrored and pruned like the rest.
+   >
+   > `.gitignore` files apply as git reads them: a pattern with a slash in a
+   > nested `.gitignore` (`/generated/`, `config/local.py`) is anchored to that
+   > file's directory. An entry whose type changes in the source (a directory
+   > replaced by a file, or the reverse) takes its new type in the mirror, and
+   > a file replaced by a symlink leaves it, since symlinks are not mirrored.
 - **`GET /api/repos`**: List all registered repositories, along with their current status (`pending`, `queued`, `cloning`, `pulling`, `indexing`, `indexed`, `error`) and last indexed timestamp.
 - **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository. Both endpoints return, for each repository:
   - `has_webhook_secret`: whether a webhook secret is configured (the secret itself is never returned);
@@ -357,9 +375,12 @@ syncs complete before rolling back.
 
 ### 🔍 Code Intelligence Search
 - **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
-- **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused.
+- **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. A query starting with `@` (`@CacheEvict`) resolves the name after it, and the methods an annotation or a TypeScript/JavaScript decorator is written on are listed in `references` (knot 1.30.0). Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused.
 - **`GET /api/repos/:id/explore?path=...`**: File anatomy inspection. Quickly see all classes, interfaces, methods, and functions in a specific file.
 - **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [...], "diagnostics": {...} | null, "depth": {...}}`. When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with the `list_repo_dependencies` MCP tool. Depth clamping is surfaced explicitly in `depth`.
+
+These per-repo routes, `deps` aside, answer `404` for an id that is not registered, even
+when entities of it are still in the databases (a job that ran on after a `DELETE`).
 
 The per-repo routes above remain **single-repo by design**. For queries spanning several
 (or all) registered repositories, use the cross-repo routes below.
@@ -1417,7 +1438,9 @@ knot-server 0.9.8 with `AllMiniLML6V2` on a 4-core Intel Celeron J3455 with
   for 405 files at batch size 32), so size the container limit for the batch.
 - Indexing runs one repository at a time, so registering many repositories at
   once queues them instead of multiplying the load. The queue survives a
-  restart: unfinished repositories are re-enqueued on startup.
+  restart: unfinished repositories are re-enqueued on startup, as an
+  incremental sync when their checkout (a `.git`, or a local source's mirror)
+  is there, and from scratch otherwise.
 - Cap Neo4j explicitly; by default it sizes its heap from the host's RAM. With
   the settings below it stayed under 700 MiB.
 - Give the stack less CPU than its neighbours. With `cpus: 3`, embedding
@@ -1879,7 +1902,9 @@ spec:
 Any Pod can receive webhook events or sync requests; the shared workspace
 (`repos.json`, `.locks/<repo_id>.lock` files) ensures exactly-once processing per repository.
 Pods take turns writing `repos.json`: a write waits up to 10 s for another Pod's, which takes
-milliseconds.
+milliseconds. A `repos.json` that reads empty or does not parse is never written over: every
+change to the registry (a registration, a delete, a job's status) fails with an error naming
+the file until it is restored, or deleted, and no job deletes an index on its account.
 
 ---
 
