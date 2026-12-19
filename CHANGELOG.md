@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-19
+
 ### Changed
 - **knot 1.30.0**, from 1.29.0 ([#70](https://github.com/raultov/knot-server/issues/70)):
   - knot#161: `callers "@Transactional"` and `callers "CacheEvict"` found nothing. A query starting with `@` now resolves the name after it, a Java `@interface` is indexed as an interface, and the method an annotation or a TypeScript/JavaScript decorator is written on references it, so `GET /api/repos/:id/callers?entity=%40CacheEvict`, `/api/callers` and MCP `find_callers` list the annotated methods.
