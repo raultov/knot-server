@@ -497,7 +497,10 @@ fn recover_stuck_repos(
         }
         let job = scheduler::recovery_job(&repo);
         let plan = match job {
-            models::IndexJob::Pull { .. } => ".git exists, enqueuing Pull",
+            models::IndexJob::Pull { .. } if Path::new(&repo.local_path).join(".git").exists() => {
+                ".git exists, enqueuing Pull"
+            }
+            models::IndexJob::Pull { .. } => "local mirror exists, enqueuing Pull",
             models::IndexJob::Clone { .. } => {
                 ".git missing, enqueuing Clone (worker will wipe + fresh-clone)"
             }

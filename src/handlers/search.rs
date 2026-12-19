@@ -81,6 +81,19 @@ fn empty_callers_response(entity_name: &str) -> Response {
         .into_response()
 }
 
+/// `404` when `id` is not registered. Its entities may still be in the
+/// stores, e.g. written by a job that ran on after a DELETE; per-repo queries
+/// skip them, as the cross-repo routes do (issue #68).
+fn unregistered_repo_error(state: &AppState, id: &str) -> Option<Response> {
+    let mut registry = state.registry.lock().unwrap();
+    registry.get(id).is_none().then(|| {
+        error_response(
+            StatusCode::NOT_FOUND,
+            format!("Repository '{}' not found", id),
+        )
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/api/repos/{id}/search",
@@ -92,6 +105,7 @@ fn empty_callers_response(entity_name: &str) -> Response {
     responses(
         (status = 200, description = "Search results", body = serde_json::Value),
         (status = 400, description = "Missing or invalid query parameter", body = ErrorResponse),
+        (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
     description = "Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. \
@@ -129,6 +143,10 @@ pub async fn search_handler(
     let span = tracing::Span::current();
     span.record("query_len", query.len());
     span.record("max_results", max_results);
+
+    if let Some(response) = unregistered_repo_error(&state, &id) {
+        return response;
+    }
 
     let embedder = match &state.embedder {
         Some(e) => e,
@@ -183,6 +201,7 @@ pub async fn search_handler(
     responses(
         (status = 200, description = "Caller analysis results", body = serde_json::Value),
         (status = 400, description = "Missing or invalid query parameter", body = ErrorResponse),
+        (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
     description = "Find all callers referencing a specific entity. Returns the reverse dependency graph. \
@@ -221,6 +240,10 @@ pub async fn callers_handler(
     let span = tracing::Span::current();
     span.record("entity", entity_name);
     span.record("max_targets", max_targets);
+
+    if let Some(response) = unregistered_repo_error(&state, &id) {
+        return response;
+    }
 
     match knot::cli_tools::run_find_callers(
         entity_name,
@@ -469,16 +492,10 @@ pub async fn explore_handler(
     // straight through — `run_explore_file` normalizes it (POSIX separators,
     // strips a leading "./"). We still look up the repo so unknown ids return
     // 404 instead of an empty result.
-    let relative_path = {
-        let mut registry = state.registry.lock().unwrap();
-        if registry.get(&id).is_none() {
-            return error_response(
-                StatusCode::NOT_FOUND,
-                format!("Repository '{}' not found", id),
-            );
-        }
-        relative.trim_start_matches('/').to_string()
-    };
+    if let Some(response) = unregistered_repo_error(&state, &id) {
+        return response;
+    }
+    let relative_path = relative.trim_start_matches('/').to_string();
 
     match knot::cli_tools::run_explore_file(
         &relative_path,

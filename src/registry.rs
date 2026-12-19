@@ -107,17 +107,25 @@ impl Registry {
         // node's write is waited for: failing at once dropped jobs.
         let _lock = acquire_file_lock_waiting(&self.lock_path, LOCK_TIMEOUT)?;
 
+        // A file that reads empty or does not parse is refused, not read as
+        // an empty registry: saving the mutation over it dropped every other
+        // registration, and their running jobs then deleted their index as if
+        // the repositories had been deleted (issue #67).
         if self.json_path.exists() {
             let content = fs::read_to_string(&self.json_path)?;
-            if content.trim().is_empty() {
-                self.data = RegistryData {
-                    repositories: Vec::new(),
-                };
-            } else {
-                self.data = serde_json::from_str(&content).unwrap_or(RegistryData {
-                    repositories: Vec::new(),
-                });
-            }
+            anyhow::ensure!(
+                !content.trim().is_empty(),
+                "the registry {} is empty; refusing to write it until it is \
+                 restored or deleted",
+                self.json_path.display()
+            );
+            self.data = serde_json::from_str(&content).map_err(|e| {
+                anyhow::anyhow!(
+                    "the registry {} cannot be parsed ({e}); refusing to write it \
+                     until it is restored or deleted",
+                    self.json_path.display()
+                )
+            })?;
             self.last_load = SystemTime::now();
         }
 
@@ -1056,6 +1064,37 @@ mod tests {
         let mut registry = Registry::load_or_create(dir.path()).unwrap();
         let result = registry.remove("ghost");
         assert!(result.is_err());
+    }
+
+    /// Issue #67: a registration over a registry file that reads empty or
+    /// does not parse is refused, and leaves the file as it found it,
+    /// rather than saving a registry holding only the new repository.
+    #[test]
+    fn test_mutation_over_an_unreadable_registry_is_refused() {
+        for content in ["", "  \n", "{\"repositories\": [", "not json"] {
+            let dir = TempDir::new().unwrap();
+            let mut registry = Registry::load_or_create(dir.path()).unwrap();
+            registry
+                .add_or_replace(make_entry("keep", "/src/keep", "/tmp/keep"))
+                .unwrap();
+            registry
+                .add_or_replace(make_entry("big", "/src/big", "/tmp/big"))
+                .unwrap();
+            let path = dir.path().join(REGISTRY_FILE);
+            fs::write(&path, content).unwrap();
+
+            let new = make_entry("new", "/src/new", "/tmp/new");
+            assert!(registry.register(new).is_err(), "{content:?}");
+            assert!(
+                registry.update_status("big", RepoStatus::Indexed).is_err(),
+                "{content:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            assert!(registry.is_registered("big").is_err(), "{content:?}");
+            // The last good registry is still served to readers.
+            let ids: Vec<_> = registry.list().iter().map(|r| r.id.clone()).collect();
+            assert_eq!(ids, ["keep", "big"], "{content:?}");
+        }
     }
 
     #[test]

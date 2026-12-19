@@ -199,25 +199,14 @@ pub(crate) async fn handle_job_failure(
                 return;
             }
         };
-        let _ = registry.fail_job(&repo.id, error);
-        registry.get(&repo.id).cloned()
+        let recorded = registry.fail_job(&repo.id, error);
+        if let Err(e) = &recorded {
+            tracing::warn!("Cannot record the failure of '{}': {e:#}", repo.id);
+        }
+        recorded.ok().and_then(|()| registry.get(&repo.id).cloned())
     };
 
-    // Decide from the registry, not the job's snapshot: a re-registration
-    // keeps `last_indexed` and the pre-action wipe clears it, so a job that
-    // failed before the wipe keeps the index it did not touch.
-    let wipe = should_wipe_on_failure(current.as_ref().unwrap_or(repo));
-    if wipe {
-        tracing::warn!(
-            "Job for '{}' failed and it was never indexed: wiping databases + local dir",
-            repo.id
-        );
-    } else {
-        tracing::info!(
-            "Job for '{}' failed but it was previously indexed: keeping index + local dir",
-            repo.id
-        );
-    }
+    let wipe = wipe_after_failure(&repo.id, current.as_ref());
     crate::cleanup::cleanup_repo_artifacts(
         state,
         &repo.id,
@@ -238,6 +227,33 @@ pub(crate) async fn handle_job_failure(
     if let Some(kind) = pending {
         crate::jobs::enqueue_followup(state, &repo.id, kind);
     }
+}
+
+/// Whether the failed job of `repo_id` wipes its databases and local
+/// directory, decided from its registry entry as `current`, the failure
+/// recorded. Decided from the registry, not the job's snapshot: a
+/// re-registration keeps `last_indexed` and the pre-action wipe clears it, so
+/// a job that failed before the wipe keeps the index it did not touch. A
+/// registry that could not record the failure (`None`) is no proof that the
+/// repository was never indexed: nothing is wiped then (issue #67).
+fn wipe_after_failure(repo_id: &str, current: Option<&RepoEntry>) -> bool {
+    let Some(current) = current else {
+        tracing::warn!(
+            "Job for '{repo_id}' failed and the registry cannot record it: keeping index + local dir"
+        );
+        return false;
+    };
+    let wipe = should_wipe_on_failure(current);
+    if wipe {
+        tracing::warn!(
+            "Job for '{repo_id}' failed and it was never indexed: wiping databases + local dir"
+        );
+    } else {
+        tracing::info!(
+            "Job for '{repo_id}' failed but it was previously indexed: keeping index + local dir"
+        );
+    }
+    wipe
 }
 
 /// Attempt to acquire the file lock for a repository. If the lock is held by
@@ -1657,6 +1673,33 @@ mod tests {
         );
     }
 
+    /// Issue #67: a job that fails while the registry file is empty cannot
+    /// read whether its repository was ever indexed, so it wipes nothing,
+    /// even for a repository that never was.
+    #[tokio::test]
+    async fn test_failure_over_an_unreadable_registry_keeps_the_dir() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = create_test_state(&workspace).await;
+        let local =
+            Path::new(&crate::models::repo_local_path(&state.workspace_dir, "big")).to_path_buf();
+        let repo = make_test_repo("big", &local, RepoStatus::Indexing);
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("partial"), b"x").unwrap();
+        std::fs::write(workspace.join(crate::registry::REGISTRY_FILE), "").unwrap();
+
+        handle_job_failure(&state, &repo, "test failure".into()).await;
+
+        assert!(local.join("partial").exists(), "the local dir must be kept");
+    }
+
     #[tokio::test]
     async fn test_worker_failure_on_never_indexed_repo_cleans_dir_and_snapshot_but_keeps_entry() {
         let dir = TempDir::new().unwrap();
@@ -2492,6 +2535,38 @@ mod tests {
         assert!(clean_pass_plan(&repo, &clone).is_none());
         repo.clean_generation = None;
         assert!(clean_pass_plan(&repo, &job).is_none());
+    }
+
+    /// Issue #69: an interrupted job of a local source resumes as a `Pull`
+    /// (a sync without wipe) when its mirror exists, although the mirror has
+    /// no `.git`; without a mirror it starts from scratch.
+    #[test]
+    fn test_recovery_job_resumes_a_local_mirror_without_wipe() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mirror = dir.path().join("ws").join("lib");
+        let mut repo = make_test_repo("lib", &mirror, RepoStatus::Queued);
+        repo.url = src.to_string_lossy().into_owned();
+
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Clone { .. }), "{job:?}");
+
+        std::fs::create_dir_all(&mirror).unwrap();
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Pull { .. }), "{job:?}");
+        assert_eq!(
+            decide_job_plan(&job, false, true),
+            plan::JobPlan {
+                wipe_before: false,
+                action: GitAction::LocalSync
+            }
+        );
+
+        // A remote repository's directory without `.git` is no checkout.
+        repo.url = "https://invalid.example/lib.git".into();
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Clone { .. }), "{job:?}");
     }
 
     /// Issue #44: a successful job clears the clean sync it claimed; one

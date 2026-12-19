@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **knot 1.30.0**, from 1.29.0 ([#70](https://github.com/raultov/knot-server/issues/70)):
+  - knot#161: `callers "@Transactional"` and `callers "CacheEvict"` found nothing. A query starting with `@` now resolves the name after it, a Java `@interface` is indexed as an interface, and the method an annotation or a TypeScript/JavaScript decorator is written on references it, so `GET /api/repos/:id/callers?entity=%40CacheEvict`, `/api/callers` and MCP `find_callers` list the annotated methods.
+  - knot#162: a C# class implementing two same-named interfaces of different namespaces (`: Qa.A.IStore, Qa.B.IStore`) gets `IMPLEMENTS` and `OVERRIDES` edges for both. It does not fix #63 (a wrong `CALLS` binding).
+  - knot#163: `.markdown` files are discovered and indexed.
+  - knot#165, knot#166: Varnish VCC `$Event` and `$Restrict` reach the index, and a parameter list spanning several lines is kept whole.
+  - knot#167: YAML integer, float, boolean and null mapping keys keep their text (`codes.200.description`) instead of `?`, and a `.properties` key ends at its first unescaped `=`, `:` or whitespace. knot-server does not index configuration files as entities (`include_config_files` is off), so this only changes the values knot reads from them, such as service names and context paths.
+  - `rust-mcp-sdk` stays on 1.1.1: `/mcp` still negotiates protocol `2025-11-25`, now pinned by a test.
+
+  The new entities and edges reach what is already indexed with a clean sync (`POST /api/repos/:id/sync?clean=true`, refused with `403` unless `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`), or with the next sync that re-indexes the file; until then callers of an annotation stay empty for unchanged files. In a cluster, upgrade every worker before requesting clean syncs. `last_full_rebuild_knot_version` records the knot version of the last full rebuild, not whether each file has been re-parsed since.
+
+### Fixed
+- **A registration over an emptied `repos.json` dropped every registration, and another repository's running job then deleted its index** ([#67](https://github.com/raultov/knot-server/issues/67)). A registry file that read empty or did not parse was taken for an empty registry and saved with the new entry only; the running job of another repository then found it gone and removed its graph nodes, vectors and workspace directory. Every change to the registry now fails with an error naming the file instead (a registration answers `500`), and the file is left as it is until it is restored, or deleted. A job that fails meanwhile does not wipe a never-indexed repository, since the registry cannot tell.
+- **Per-repo search and callers answered for a repository no longer registered** ([#68](https://github.com/raultov/knot-server/issues/68)). `GET /api/repos/:id/search` and `/callers` returned the entities a job left behind after a `DELETE`; like `explore`, they now answer `404` for an id that is not registered.
+- **A restart wiped a local repository whose sync was queued or running** ([#69](https://github.com/raultov/knot-server/issues/69)). A local source's mirror has no `.git`, so the sync was recovered as a `Clone`, whose wipe dropped the `CALLS` edges other repositories held into it. It is now resumed as an incremental sync when the mirror exists.
+- **A local mirror kept deleted entries named `.knot*`** ([#64](https://github.com/raultov/knot-server/issues/64)), such as `.knotes/`, and they stayed indexed. Only `.knot/` and `.knot.lock` at the mirror's root, the indexer's state, are kept.
+- **A local mirror copied files a nested `.gitignore` ignores through an anchored pattern** ([#65](https://github.com/raultov/knot-server/issues/65)), such as `/generated/` in `services/api/.gitignore`, and counted them in the change check. Each `.gitignore` is now matched relative to its own directory, as git reads it.
+- **A local source entry that changed type stayed outdated in the mirror and the index** ([#66](https://github.com/raultov/knot-server/issues/66)): a directory replaced by a file or the reverse, or a file replaced by a symlink. The mirror now follows the new type, and a file replaced by a symlink leaves it.
+
+### Tests
+- Lifecycle Test AI: a local mirror drops a deleted `.knotes/`, leaves out what a nested `.gitignore` ignores through an anchored pattern, and follows a directory replaced by a file, a file replaced by a directory and a file replaced by a symlink, in the index too.
+- Lifecycle Test AL: callers of `@CacheEvict` list the annotated method and not an unannotated one, and `last_full_rebuild_knot_version` is `1.30.0`.
+- Lifecycle Test AJ: a local library's sync left queued at a restart is resumed as a `Pull`, and its consumer's `CALLS` into it are kept.
+- Lifecycle Test AK: on a server ingesting one entity per batch, a registration over an emptied `repos.json` answers `500` and leaves it as it is, and the running job of another repository keeps its entities and directory.
+- Cross-repo Test G5d: per-repo search and callers of a repository removed from the registry, its rows left in the databases, answer `404`.
+
 ## [0.22.0] - 2026-12-17
 
 ### Changed
