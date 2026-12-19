@@ -678,6 +678,9 @@ mod tests {
             body["result"]["protocolVersion"],
             ProtocolVersion::latest().to_string()
         );
+        // Pinned to the literal revision: comparing with `latest()` alone
+        // would pass if a dependency bump changed the advertised one.
+        assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
     }
 
     #[tokio::test]

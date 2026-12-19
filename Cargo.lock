@@ -1852,9 +1852,9 @@ dependencies = [
 
 [[package]]
 name = "knot"
-version = "1.29.0"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a90227f63171014767a3d1812eee610febe13422e5176f928f316e5c4be8ff1"
+checksum = "dadba47da28e0dac9823d2cd604beb4b866ece8b6655a1126f9f5acb7809921d"
 dependencies = [
  "anyhow",
  "async-trait",
