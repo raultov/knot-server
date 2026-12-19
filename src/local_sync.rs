@@ -1,7 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use same_file::Handle;
 
@@ -38,23 +40,53 @@ fn should_skip_dir(name: &str) -> bool {
     SKIP_DIRS.contains(&name)
 }
 
-fn build_gitignore(src_root: &Path, current_dir: &Path) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(src_root);
-    let mut dir = src_root.to_path_buf();
-    let gitignore_path = dir.join(".gitignore");
-    if gitignore_path.is_file() {
-        let _ = builder.add(&gitignore_path);
+/// The `.gitignore` files that apply in a directory of the source: those of
+/// the directories from the source root down to it, each matched relative to
+/// its own directory, as git reads them. A pattern with a slash in a nested
+/// `.gitignore` (`/generated/`, `config/local.py`) is anchored to that file's
+/// directory, not to the source root (issue #65).
+#[derive(Clone, Default)]
+struct Ignores {
+    /// One matcher per `.gitignore`, the source root's first.
+    layers: Vec<Arc<Gitignore>>,
+}
+
+impl Ignores {
+    /// The `.gitignore` of the source root `root`.
+    fn root(root: &Path) -> Self {
+        Self::default().child(root)
     }
-    if let Ok(relative) = current_dir.strip_prefix(src_root) {
-        for component in relative.components() {
-            dir.push(component);
-            let gitignore_path = dir.join(".gitignore");
-            if gitignore_path.is_file() {
-                let _ = builder.add(&gitignore_path);
+
+    /// These, plus the `.gitignore` of `dir`, a directory they apply in.
+    fn child(&self, dir: &Path) -> Self {
+        let mut layers = self.layers.clone();
+        let path = dir.join(".gitignore");
+        if path.is_file() {
+            let mut builder = GitignoreBuilder::new(dir);
+            let _ = builder.add(&path);
+            if let Ok(gitignore) = builder.build()
+                && !gitignore.is_empty()
+            {
+                layers.push(Arc::new(gitignore));
             }
         }
+        Self { layers }
     }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
+
+    /// Whether `path` is ignored: the nearest `.gitignore` with a pattern
+    /// matching it, or one of its parents below that file, decides.
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        for gitignore in self.layers.iter().rev() {
+            let Ok(relative) = path.strip_prefix(gitignore.path()) else {
+                continue;
+            };
+            match gitignore.matched_path_or_any_parents(relative, is_dir) {
+                Match::None => continue,
+                matched => return matched.is_ignore(),
+            }
+        }
+        false
+    }
 }
 
 /// The filesystem path a repository URL names when it is a local source (a
@@ -231,9 +263,9 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
     })?;
 
     fs::create_dir_all(&dst_path)?;
-    let gitignore = build_gitignore(&src_path, &src_path);
-    copy_tree(&src_path, &dst_path, &tree, &gitignore)?;
-    prune_tree(&src_path, &dst_path, &tree, &gitignore)?;
+    let ignores = Ignores::root(&src_path);
+    copy_tree(&src_path, &dst_path, &tree, &ignores)?;
+    prune_tree(&src_path, &dst_path, &tree, &ignores)?;
 
     Ok(())
 }
@@ -318,20 +350,20 @@ fn should_skip_entry(
     src_child: &Path,
     file_type: &fs::FileType,
     tree: &SourceTree,
-    gitignore: &Gitignore,
+    ignores: &Ignores,
 ) -> bool {
     if file_type.is_dir() && tree.is_workspace(src_child) {
         return true;
     }
-    if let Ok(relative) = src_child.strip_prefix(tree.root) {
-        let m = gitignore.matched_path_or_any_parents(relative, file_type.is_dir());
-        if m.is_ignore() {
-            tracing::debug!(
-                "skipping gitignored entry during local sync: {}",
-                relative.to_string_lossy()
-            );
-            return true;
-        }
+    if ignores.is_ignored(src_child, file_type.is_dir()) {
+        tracing::debug!(
+            "skipping gitignored entry during local sync: {}",
+            src_child
+                .strip_prefix(tree.root)
+                .unwrap_or(src_child)
+                .to_string_lossy()
+        );
+        return true;
     }
     // Symlinks are not followed: the target might be outside the source tree,
     // a broken link, or on a different filesystem.
@@ -347,7 +379,7 @@ fn should_skip_entry(
 
 /// Mirror a source directory into `dst_child`. Probes the source before
 /// creating the destination so no empty directory is left behind on EACCES.
-fn sync_dir_child(src_child: &Path, dst_child: &Path, tree: &SourceTree) {
+fn sync_dir_child(src_child: &Path, dst_child: &Path, tree: &SourceTree, ignores: &Ignores) {
     // `{e}` already carries the errno, so a single message covers both
     // PermissionDenied and other errors without redundancy.
     if let Err(e) = fs::read_dir(src_child) {
@@ -357,6 +389,7 @@ fn sync_dir_child(src_child: &Path, dst_child: &Path, tree: &SourceTree) {
         );
         return;
     }
+    clear_other_type(dst_child, true);
     if let Err(e) = fs::create_dir_all(dst_child) {
         tracing::warn!(
             "skipping directory: cannot create mirror {}: {e}",
@@ -371,13 +404,36 @@ fn sync_dir_child(src_child: &Path, dst_child: &Path, tree: &SourceTree) {
         );
         return;
     }
-    if let Err(e) = copy_tree(
-        src_child,
-        dst_child,
-        tree,
-        &build_gitignore(tree.root, src_child),
-    ) {
+    if let Err(e) = copy_tree(src_child, dst_child, tree, &ignores.child(src_child)) {
         tracing::warn!("error syncing subtree {}: {e:#}", src_child.display());
+    }
+}
+
+/// Remove the mirror entry `dst_child` when it is not of the type the source
+/// now has there: a directory where a file is mirrored, or the reverse
+/// (issue #66). Otherwise the copy failed on it, and the mirror kept the old
+/// entry.
+fn clear_other_type(dst_child: &Path, is_dir: bool) {
+    let Ok(metadata) = fs::symlink_metadata(dst_child) else {
+        return;
+    };
+    if metadata.is_dir() == is_dir {
+        return;
+    }
+    if let Err(e) = remove_entry(dst_child, &metadata.file_type()) {
+        tracing::warn!(
+            "cannot remove mirror {}, whose type changed in the source: {e}",
+            dst_child.display()
+        );
+    }
+}
+
+/// Remove the mirror entry `path`, a directory or not as `file_type` says.
+fn remove_entry(path: &Path, file_type: &fs::FileType) -> io::Result<()> {
+    if file_type.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -387,6 +443,7 @@ fn copy_file_child(src_child: &Path, dst_child: &Path) {
     if let Some(parent) = dst_child.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    clear_other_type(dst_child, false);
     if dst_child.exists() {
         if let Err(e) = make_writable(dst_child) {
             tracing::warn!("cannot make mirror writable {}: {e}", dst_child.display());
@@ -404,12 +461,7 @@ fn copy_file_child(src_child: &Path, dst_child: &Path) {
     }
 }
 
-fn copy_tree(
-    src: &Path,
-    dst: &Path,
-    tree: &SourceTree,
-    gitignore: &Gitignore,
-) -> anyhow::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, tree: &SourceTree, ignores: &Ignores) -> anyhow::Result<()> {
     let Some(entries) = read_dir_or_skip(src)? else {
         return Ok(());
     };
@@ -420,8 +472,8 @@ fn copy_tree(
         };
         let src_child = entry.path();
         let dst_child = dst.join(entry.file_name());
-        match mirrored_as(&entry, &file_type, tree, gitignore) {
-            Some(Mirrored::Dir) => sync_dir_child(&src_child, &dst_child, tree),
+        match mirrored_as(&src_child, &file_type, tree, ignores) {
+            Some(Mirrored::Dir) => sync_dir_child(&src_child, &dst_child, tree, ignores),
             Some(Mirrored::File) => copy_file_child(&src_child, &dst_child),
             None => {}
         }
@@ -435,26 +487,25 @@ enum Mirrored {
     File,
 }
 
-/// How the source entry `entry` is mirrored, or `None` when it is not: the
-/// `.git` and `.knot` entries, generated directories ([`SKIP_DIRS`]), the
-/// workspace, gitignored paths, symlinks and special files. The mirror and
-/// [`source_fingerprint`] both select entries through it.
+/// How the source entry `src_child`, of type `file_type` (not followed
+/// through a symlink), is mirrored, or `None` when it is not: the `.git` and
+/// `.knot` entries, generated directories ([`SKIP_DIRS`]), the workspace,
+/// gitignored paths, symlinks and special files. The copy, the prune and
+/// [`source_fingerprint`] all select entries through it.
 fn mirrored_as(
-    entry: &fs::DirEntry,
+    src_child: &Path,
     file_type: &fs::FileType,
     tree: &SourceTree,
-    gitignore: &Gitignore,
+    ignores: &Ignores,
 ) -> Option<Mirrored> {
-    let name = entry.file_name();
-    let name_str = name.to_string_lossy();
+    let name_str = src_child.file_name()?.to_string_lossy();
     if name_str == ".git" || name_str == ".knot" || name_str == ".knot.lock" {
         return None;
     }
     if file_type.is_dir() && should_skip_dir(&name_str) {
         return None;
     }
-    let src_child = entry.path();
-    if should_skip_entry(&src_child, file_type, tree, gitignore) {
+    if should_skip_entry(src_child, file_type, tree, ignores) {
         return None;
     }
     if file_type.is_dir() {
@@ -489,12 +540,7 @@ pub fn source_fingerprint(src: &str, dst: &str) -> anyhow::Result<String> {
         workspace: workspace_within(&src_path, &dst_path),
     };
     let mut files = Vec::new();
-    collect_mirrored_files(
-        &src_path,
-        &tree,
-        &build_gitignore(&src_path, &src_path),
-        &mut files,
-    );
+    collect_mirrored_files(&src_path, &tree, &Ignores::root(&src_path), &mut files);
     files.sort_unstable();
     let mut hasher = Sha256::new();
     for (path, len, modified) in &files {
@@ -512,7 +558,7 @@ pub fn source_fingerprint(src: &str, dst: &str) -> anyhow::Result<String> {
 fn collect_mirrored_files(
     dir: &Path,
     tree: &SourceTree,
-    gitignore: &Gitignore,
+    ignores: &Ignores,
     files: &mut Vec<(String, u64, i128)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -522,10 +568,10 @@ fn collect_mirrored_files(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        match mirrored_as(&entry, &file_type, tree, gitignore) {
+        let path = entry.path();
+        match mirrored_as(&path, &file_type, tree, ignores) {
             Some(Mirrored::Dir) => {
-                let path = entry.path();
-                collect_mirrored_files(&path, tree, &build_gitignore(tree.root, &path), files);
+                collect_mirrored_files(&path, tree, &ignores.child(&path), files);
             }
             Some(Mirrored::File) => {
                 let Ok(metadata) = entry.metadata() else {
@@ -537,7 +583,6 @@ fn collect_mirrored_files(
                         Err(before) => -(before.duration().as_nanos() as i128),
                     }
                 });
-                let path = entry.path();
                 let relative = path.strip_prefix(tree.root).unwrap_or(&path);
                 files.push((
                     relative.to_string_lossy().into_owned(),
@@ -596,57 +641,36 @@ fn ensure_writable(perms: &mut fs::Permissions) {
     perms.set_readonly(false);
 }
 
-fn prune_tree(
-    src: &Path,
-    dst: &Path,
-    tree: &SourceTree,
-    gitignore: &Gitignore,
-) -> anyhow::Result<()> {
+/// Remove from the mirror `dst` of the source directory `src` every entry
+/// the copy would not write there: one whose source is gone, is no longer
+/// mirrored (ignored, skipped, a symlink, a special file) or changed type
+/// (issue #66). The indexer's state, `.knot/` and `.knot.lock` at the mirror
+/// root, is kept; any other name is pruned like the rest (issue #64).
+fn prune_tree(src: &Path, dst: &Path, tree: &SourceTree, ignores: &Ignores) -> anyhow::Result<()> {
     if !dst.is_dir() {
         return Ok(());
     }
+    let at_root = src == tree.root;
 
     for entry in fs::read_dir(dst)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-
-        if name_str.starts_with(".knot") {
-            continue;
-        }
-        if file_type.is_dir() && should_skip_dir(&name_str) {
-            fs::remove_dir_all(entry.path())?;
+        if at_root && (name == ".knot" || name == ".knot.lock") {
             continue;
         }
 
         let dst_child = entry.path();
         let src_child = src.join(&name);
-
-        if let Ok(relative) = src_child.strip_prefix(tree.root) {
-            let m = gitignore.matched_path_or_any_parents(relative, file_type.is_dir());
-            if m.is_ignore() {
-                if file_type.is_dir() {
-                    fs::remove_dir_all(&dst_child)?;
-                } else {
-                    fs::remove_file(&dst_child)?;
-                }
-                continue;
+        let mirrored = fs::symlink_metadata(&src_child)
+            .ok()
+            .and_then(|source| mirrored_as(&src_child, &source.file_type(), tree, ignores));
+        match mirrored {
+            Some(Mirrored::Dir) if file_type.is_dir() => {
+                prune_tree(&src_child, &dst_child, tree, &ignores.child(&src_child))?;
             }
-        }
-
-        if (file_type.is_dir() && tree.is_workspace(&src_child)) || !src_child.exists() {
-            if file_type.is_dir() {
-                fs::remove_dir_all(&dst_child)?;
-            } else {
-                fs::remove_file(&dst_child)?;
-            }
-            continue;
-        }
-
-        if file_type.is_dir() && src_child.is_dir() {
-            let child_gitignore = build_gitignore(tree.root, &src_child);
-            prune_tree(&src_child, &dst_child, tree, &child_gitignore)?;
+            Some(Mirrored::File) if file_type.is_file() => {}
+            _ => remove_entry(&dst_child, &file_type)?,
         }
     }
     Ok(())
@@ -1060,13 +1084,73 @@ mod tests {
         sync_local_working_tree(src.path().to_str().unwrap(), &dst_path).unwrap();
 
         fs::write(dst.path().join(".knot.lock"), "lock-content").unwrap();
-        fs::write(dst.path().join(".knot_state.json"), "{}").unwrap();
+        fs::create_dir_all(dst.path().join(".knot")).unwrap();
+        fs::write(dst.path().join(".knot/index_state.json"), "{}").unwrap();
 
         fs::remove_file(src.path().join("file.java")).unwrap();
         sync_local_working_tree(src.path().to_str().unwrap(), &dst_path).unwrap();
 
         assert!(dst.path().join(".knot.lock").exists());
-        assert!(dst.path().join(".knot_state.json").exists());
+        assert!(dst.path().join(".knot/index_state.json").exists());
+    }
+
+    /// Issue #64: a source entry whose name only starts with `.knot`, at the
+    /// root or deeper, is mirrored and pruned like any other; a `.knot`
+    /// below the root is no indexer state and is pruned too.
+    #[test]
+    fn test_sync_prunes_deleted_knot_prefixed_entries() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+        fs::create_dir_all(src.path().join(".knotes")).unwrap();
+        fs::create_dir_all(src.path().join("src/.knotty")).unwrap();
+        fs::write(src.path().join(".knotes/notes.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join(".knot-env.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join("src/.knotty/k.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join("src/app.py"), "x = 1\n").unwrap();
+        sync_local_working_tree(src_path, dst_path).unwrap();
+        for mirrored in [".knotes/notes.py", ".knot-env.py", "src/.knotty/k.py"] {
+            assert!(dst.path().join(mirrored).exists(), "{mirrored}");
+        }
+
+        fs::remove_dir_all(src.path().join(".knotes")).unwrap();
+        fs::remove_file(src.path().join(".knot-env.py")).unwrap();
+        fs::remove_dir_all(src.path().join("src/.knotty")).unwrap();
+        fs::create_dir_all(dst.path().join("src/.knot")).unwrap();
+        fs::create_dir_all(dst.path().join(".knot")).unwrap();
+        sync_local_working_tree(src_path, dst_path).unwrap();
+
+        for pruned in [".knotes", ".knot-env.py", "src/.knotty", "src/.knot"] {
+            assert!(!dst.path().join(pruned).exists(), "{pruned}");
+        }
+        assert!(dst.path().join(".knot").is_dir(), "the indexer state");
+        assert!(dst.path().join("src/app.py").exists());
+    }
+
+    /// Issue #66: an entry that changes type in the source between two syncs
+    /// takes its new type in the mirror.
+    #[test]
+    fn test_sync_replaces_entries_that_change_type() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+        fs::create_dir_all(src.path().join("legacy")).unwrap();
+        fs::write(src.path().join("legacy/old_mod.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join("helpers"), "notes\n").unwrap();
+        sync_local_working_tree(src_path, dst_path).unwrap();
+
+        fs::remove_dir_all(src.path().join("legacy")).unwrap();
+        fs::write(src.path().join("legacy"), "notes\n").unwrap();
+        fs::remove_file(src.path().join("helpers")).unwrap();
+        fs::create_dir_all(src.path().join("helpers")).unwrap();
+        fs::write(src.path().join("helpers/util.py"), "x = 1\n").unwrap();
+        sync_local_working_tree(src_path, dst_path).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst.path().join("legacy")).unwrap(),
+            "notes\n"
+        );
+        assert!(dst.path().join("helpers/util.py").is_file());
     }
 
     #[test]
@@ -1400,6 +1484,29 @@ mod tests {
             assert!(!dst.path().join("broken").exists());
             assert!(!dst.path().join("escape").exists());
         }
+
+        /// Issue #66: a file the source replaces by a symlink leaves the
+        /// mirror, since symlinks are not mirrored.
+        #[test]
+        fn test_sync_prunes_a_file_replaced_by_a_symlink() {
+            let src = TempDir::new().unwrap();
+            let dst = TempDir::new().unwrap();
+            let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+            fs::create_dir_all(src.path().join("src")).unwrap();
+            fs::create_dir_all(src.path().join("shared")).unwrap();
+            fs::write(src.path().join("src/config.py"), "x = 1\n").unwrap();
+            fs::write(src.path().join("shared/real.py"), "x = 2\n").unwrap();
+            sync_local_working_tree(src_path, dst_path).unwrap();
+            assert!(dst.path().join("src/config.py").exists());
+
+            fs::remove_file(src.path().join("src/config.py")).unwrap();
+            std::os::unix::fs::symlink("../shared/real.py", src.path().join("src/config.py"))
+                .unwrap();
+            sync_local_working_tree(src_path, dst_path).unwrap();
+
+            assert!(fs::symlink_metadata(dst.path().join("src/config.py")).is_err());
+            assert!(dst.path().join("shared/real.py").exists());
+        }
     }
 
     /// Top-level src must still fail clearly when it cannot be read.
@@ -1648,6 +1755,70 @@ mod tests {
         assert!(dst.path().join("src/main.rs").exists());
     }
 
+    /// Issue #65: a pattern with a slash in a nested `.gitignore` is
+    /// anchored to that file's directory, as git reads it; the copy, the
+    /// prune and the fingerprint agree on it.
+    #[test]
+    fn test_sync_gitignore_nested_anchored_patterns() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let api = src.path().join("services/api");
+        fs::create_dir_all(api.join("generated")).unwrap();
+        fs::create_dir_all(api.join("config")).unwrap();
+        fs::create_dir_all(src.path().join("generated")).unwrap();
+        fs::write(
+            api.join(".gitignore"),
+            "/generated/\nconfig/local_settings.py\n",
+        )
+        .unwrap();
+        fs::write(api.join("generated/client.py"), "x = 1\n").unwrap();
+        fs::write(api.join("config/local_settings.py"), "x = 1\n").unwrap();
+        fs::write(api.join("config/settings.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join("generated/root.py"), "x = 1\n").unwrap();
+        let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+
+        sync_local_working_tree(src_path, dst_path).unwrap();
+        let mirrored = |p: &str| dst.path().join(p).exists();
+        assert!(!mirrored("services/api/generated/client.py"));
+        assert!(!mirrored("services/api/config/local_settings.py"));
+        assert!(mirrored("services/api/config/settings.py"));
+        assert!(
+            mirrored("generated/root.py"),
+            "anchored to services/api only"
+        );
+
+        // A mirror holding them from before is pruned.
+        fs::create_dir_all(dst.path().join("services/api/generated")).unwrap();
+        fs::write(dst.path().join("services/api/generated/client.py"), "").unwrap();
+        fs::write(dst.path().join("services/api/config/local_settings.py"), "").unwrap();
+        let before = source_fingerprint(src_path, dst_path).unwrap();
+        sync_local_working_tree(src_path, dst_path).unwrap();
+        assert!(!mirrored("services/api/generated"));
+        assert!(!mirrored("services/api/config/local_settings.py"));
+
+        // An edit of an ignored file does not change the fingerprint.
+        fs::write(api.join("config/local_settings.py"), "x = 22\n").unwrap();
+        assert_eq!(source_fingerprint(src_path, dst_path).unwrap(), before);
+    }
+
+    /// A nested `.gitignore` overrides its parents for the paths below it.
+    #[test]
+    fn test_sync_gitignore_nested_negation_overrides_the_root() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        fs::write(src.path().join(".gitignore"), "*.gen.py\n").unwrap();
+        fs::create_dir_all(src.path().join("keep")).unwrap();
+        fs::write(src.path().join("keep/.gitignore"), "!*.gen.py\n").unwrap();
+        fs::write(src.path().join("a.gen.py"), "x = 1\n").unwrap();
+        fs::write(src.path().join("keep/b.gen.py"), "x = 1\n").unwrap();
+
+        sync_local_working_tree(src.path().to_str().unwrap(), dst.path().to_str().unwrap())
+            .unwrap();
+
+        assert!(!dst.path().join("a.gen.py").exists());
+        assert!(dst.path().join("keep/b.gen.py").exists());
+    }
+
     #[test]
     fn test_sync_gitignore_wildcard_pattern() {
         let src = TempDir::new().unwrap();
@@ -1775,7 +1946,7 @@ mod tests {
         collect_mirrored_files(
             &src_path,
             &tree,
-            &build_gitignore(&src_path, &src_path),
+            &Ignores::root(&src_path),
             &mut fingerprinted,
         );
         let mut fingerprinted: Vec<String> = fingerprinted.into_iter().map(|f| f.0).collect();
