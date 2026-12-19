@@ -764,6 +764,16 @@ else
     fail "G5c — status=$G5C_CODE, non-repo-A entities=$G5C_OTHERS"
 fi
 
+# Issue #68: the per-repo routes of a repository no longer registered answer
+# 404, although its rows are still in the databases.
+G5D_SEARCH=$(curl -s -w "%{http_code}" -o /tmp/g5d.json "$BASE_URL/api/repos/$REPO_C_ID/search?q=GhostEntity")
+G5D_CALLERS=$(curl -s -w "%{http_code}" -o /tmp/g5d.json "$BASE_URL/api/repos/$REPO_C_ID/callers?entity=GhostEntity")
+if [ "$G5D_SEARCH" = "404" ] && [ "$G5D_CALLERS" = "404" ]; then
+    pass "G5d — per-repo search and callers of the unregistered '$REPO_C_ID' answer 404"
+else
+    fail "G5d — search=$G5D_SEARCH, callers=$G5D_CALLERS (expected 404, 404)"
+fi
+
 # ── G6: empty-body drift guard for /api/callers ──
 echo -e "\n${CYAN}G6: callers empty-body key sets pinned${NC}"
 G6_CODE=$(curl -s -w "%{http_code}" -o /tmp/g6.json "$BASE_URL/api/callers?entity=NoSuchEntityXyz123")

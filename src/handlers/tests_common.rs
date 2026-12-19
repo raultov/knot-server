@@ -1157,16 +1157,29 @@ mod tests {
         );
     }
 
+    /// Issue #68: an id that is not registered answers 404 before any
+    /// query, even when entities of it remain in the stores.
     #[tokio::test]
-    async fn per_repo_search_route_unchanged() {
+    async fn per_repo_search_unknown_repo_returns_404() {
         let dir = TempDir::new().unwrap();
         let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
         let app = build_test_app(state);
 
-        // The per-repo route has no registry validation: unknown id still
-        // reaches the embedder step (500), never a new 404.
-        let (status, _body) = get_error(app, "/api/repos/ghost/search?q=x").await;
+        let (status, body) = get_error(app, "/api/repos/ghost/search?q=x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("ghost"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn per_repo_search_known_repo_reaches_the_embedder() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
+        add_registry_entry(&state, "real-repo").await;
+        let app = build_test_app(state);
+
+        let (status, body) = get_error(app, "/api/repos/real-repo/search?q=x").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("Embedding model not initialized"), "{body}");
     }
 
     #[tokio::test]
@@ -1263,14 +1276,16 @@ mod tests {
         );
     }
 
+    /// Issue #68: as for search.
     #[tokio::test]
-    async fn per_repo_callers_route_unchanged() {
+    async fn per_repo_callers_unknown_repo_returns_404() {
         let dir = TempDir::new().unwrap();
         let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
         let app = build_test_app(state);
 
-        let (status, _body) = get_error(app, "/api/repos/ghost/callers?entity=x").await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, body) = get_error(app, "/api/repos/ghost/callers?entity=x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("ghost"), "{body}");
     }
 
     // ── Callers `max_targets` (full-list) parameter ──────────────────
@@ -1309,11 +1324,13 @@ mod tests {
     async fn per_repo_callers_accepts_max_targets() {
         let dir = TempDir::new().unwrap();
         let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
+        add_registry_entry(&state, "real-repo").await;
         let app = build_test_app(state);
 
-        let (status, _body) =
-            get_error(app, "/api/repos/ghost/callers?entity=x&max_targets=500").await;
+        let (status, body) =
+            get_error(app, "/api/repos/real-repo/callers?entity=x&max_targets=500").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("Find callers failed"), "{body}");
     }
 
     #[tokio::test]
