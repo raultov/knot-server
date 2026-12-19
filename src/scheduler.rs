@@ -88,14 +88,22 @@ pub async fn scheduler_loop(
 
 /// The job that resumes an interrupted repository: an incremental `Pull`
 /// when a checkout exists, otherwise a `Clone` (the worker wipes and starts
-/// from scratch).
+/// from scratch). A local source's mirror has no `.git`: the mirror itself
+/// is its checkout (issue #69).
 pub(crate) fn recovery_job(repo: &RepoEntry) -> IndexJob {
     let repo_id = repo.id.clone();
-    if Path::new(&repo.local_path).join(".git").exists() {
+    if has_checkout(repo) {
         IndexJob::Pull { repo_id }
     } else {
         IndexJob::Clone { repo_id }
     }
+}
+
+/// Whether `repo` has a checkout to resume from: a `.git`, or the mirror
+/// directory of a local source.
+pub(crate) fn has_checkout(repo: &RepoEntry) -> bool {
+    let local = Path::new(&repo.local_path);
+    local.join(".git").exists() || (crate::local_sync::is_local_path(&repo.url) && local.is_dir())
 }
 
 /// Periodically re-enqueue repositories left in an in-progress status by a

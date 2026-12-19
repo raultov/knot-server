@@ -2537,6 +2537,38 @@ mod tests {
         assert!(clean_pass_plan(&repo, &job).is_none());
     }
 
+    /// Issue #69: an interrupted job of a local source resumes as a `Pull`
+    /// (a sync without wipe) when its mirror exists, although the mirror has
+    /// no `.git`; without a mirror it starts from scratch.
+    #[test]
+    fn test_recovery_job_resumes_a_local_mirror_without_wipe() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mirror = dir.path().join("ws").join("lib");
+        let mut repo = make_test_repo("lib", &mirror, RepoStatus::Queued);
+        repo.url = src.to_string_lossy().into_owned();
+
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Clone { .. }), "{job:?}");
+
+        std::fs::create_dir_all(&mirror).unwrap();
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Pull { .. }), "{job:?}");
+        assert_eq!(
+            decide_job_plan(&job, false, true),
+            plan::JobPlan {
+                wipe_before: false,
+                action: GitAction::LocalSync
+            }
+        );
+
+        // A remote repository's directory without `.git` is no checkout.
+        repo.url = "https://invalid.example/lib.git".into();
+        let job = crate::scheduler::recovery_job(&repo);
+        assert!(matches!(job, IndexJob::Clone { .. }), "{job:?}");
+    }
+
     /// Issue #44: a successful job clears the clean sync it claimed; one
     /// requested while it ran stays, and runs as a clean pass after it.
     #[tokio::test]
