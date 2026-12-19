@@ -99,6 +99,19 @@
 #  AG. A working tree's .git, registered on master while the tree is on a
 #      feature branch with an uncommitted file, gets the tree's id and indexes
 #      master's commits only; a sync follows a new commit on master (#59).
+#  AI. A local source's mirror drops a deleted .knotes/ directory, leaves out
+#      what a nested .gitignore ignores through an anchored pattern, and
+#      follows a directory replaced by a file, a file replaced by a directory
+#      and a file replaced by a symlink; the index follows it (#64-#66).
+#  AL. Callers of a Java annotation (@CacheEvict) list the method it is
+#      written on, not an unannotated one, and the index is built by knot
+#      1.30.0 (knot#161, #70).
+#  AJ. On an eighth server, a local library's sync left queued when the
+#      server stopped is resumed as a Pull: the consumer's CALLS into it are
+#      kept (#69).
+#  AK. On a ninth server ingesting one entity per batch, a registration over
+#      an emptied repos.json answers 500 and leaves it as it is; the running
+#      job of another repository keeps its entities and local dir (#67).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1739,6 +1752,173 @@ else
     fail "the working tree switchsrc is indexed"
 fi
 
+# ── Test AI: a local mirror follows the source (#64, #65, #66) ──
+echo -e "\n${CYAN}Test AI: a local mirror drops deleted .knot* entries, honours a nested .gitignore and follows type changes${NC}"
+MI="$FIXTURE_DIR/mirrorsync"
+MI_WS="$WORKSPACE_DIR/mirrorsync"
+mkdir -p "$MI/.knotes" "$MI/legacy" "$MI/src" "$MI/shared" "$MI/services/api/generated" "$MI/services/api/config"
+printf 'def mi_notes_fn():\n    return 1\n' > "$MI/.knotes/notes.py"
+printf 'def mi_legacy_fn():\n    return 1\n' > "$MI/legacy/old_mod.py"
+printf 'notes\n' > "$MI/helpers"
+printf 'def mi_config_fn():\n    return 1\n' > "$MI/src/config_values.py"
+printf 'def mi_shared_fn():\n    return 1\n' > "$MI/shared/real_config.py"
+printf '/generated/\nconfig/local_settings.py\n' > "$MI/services/api/.gitignore"
+printf 'def mi_generated_fn():\n    return 1\n' > "$MI/services/api/generated/client.py"
+printf 'def mi_local_fn():\n    return 1\n' > "$MI/services/api/config/local_settings.py"
+printf 'def mi_settings_fn():\n    return 1\n' > "$MI/services/api/config/settings.py"
+# mi_counts: entities of mi_notes_fn, mi_legacy_fn, mi_config_fn and mi_helpers_fn.
+mi_counts() {
+    local name out=""
+    for name in mi_notes_fn mi_legacy_fn mi_config_fn mi_helpers_fn; do
+        out="$out$(neo4j_entity_count mirrorsync "$name")"
+    done
+    echo "$out"
+}
+if [ "$(register_repo "$MI")" = mirrorsync ] && wait_indexed mirrorsync; then
+    expect "$(mi_counts)" = 1110 "the .knotes/ directory, legacy/ and src/config_values.py are indexed"
+    if [ -e "$MI_WS/services/api/generated/client.py" ] || [ -e "$MI_WS/services/api/config/local_settings.py" ]; then
+        fail "the files a nested .gitignore ignores through an anchored pattern are not mirrored"
+    else
+        pass "the files a nested .gitignore ignores through an anchored pattern are not mirrored"
+    fi
+    expect_kept "$MI_WS/services/api/config/settings.py"
+    rm -r "$MI/.knotes"
+    rm -r "$MI/legacy" && printf 'notes\n' > "$MI/legacy"
+    rm "$MI/helpers" && mkdir "$MI/helpers" && printf 'def mi_helpers_fn():\n    return 1\n' > "$MI/helpers/util.py"
+    rm "$MI/src/config_values.py" && ln -s ../shared/real_config.py "$MI/src/config_values.py"
+    if sync_and_wait mirrorsync; then
+        expect "$(mi_counts)" = 0001 \
+            "after a sync, the deleted .knotes/, the replaced legacy/ and the symlinked config are gone, and helpers/util.py is indexed"
+        if [ -f "$MI_WS/legacy" ] && [ -f "$MI_WS/helpers/util.py" ] && [ ! -e "$MI_WS/src/config_values.py" ] \
+            && [ ! -e "$MI_WS/.knotes" ] && [ -d "$MI_WS/.knot" ]; then
+            pass "the mirror follows the type changes and keeps only the indexer's .knot/"
+        else
+            fail "the mirror follows the type changes and keeps only the indexer's .knot/ ($(ls -A "$MI_WS" | tr '\n' ' '))"
+        fi
+    else
+        fail "the sync of mirrorsync completes"
+    fi
+else
+    fail "the local repository mirrorsync is indexed"
+fi
+
+# ── Test AL: callers of a Java annotation (knot 1.30.0, knot#161, #70) ──
+echo -e "\n${CYAN}Test AL: callers of an annotation list the methods it is written on${NC}"
+AN="$FIXTURE_DIR/annotcallers"
+mkdir -p "$AN/src/main/java/qa/ann"
+printf 'package qa.ann;\n\npublic @interface CacheEvict {\n    String value() default "";\n}\n' \
+    > "$AN/src/main/java/qa/ann/CacheEvict.java"
+printf 'package qa.ann;\n\npublic class Store {\n    @CacheEvict("users")\n    public void annotatedEvict() { }\n\n    public void plainControl() { }\n}\n' \
+    > "$AN/src/main/java/qa/ann/Store.java"
+if [ "$(register_repo "$AN")" = annotcallers ] && wait_indexed annotcallers; then
+    AN_METHODS=$(curl -sf --max-time 60 "$BASE_URL/api/repos/annotcallers/callers?entity=%40CacheEvict" |
+        jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')
+    expect "$AN_METHODS" = annotatedEvict "callers of @CacheEvict list the annotated method, not the control"
+    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.30.0 "knot 1.30.0 built the index"
+else
+    fail "the repository with an annotation is indexed"
+fi
+
+# ── Test AJ: a local library's sync left queued at a restart (#69) ──
+echo -e "\n${CYAN}Test AJ: a local library's sync left queued at a restart keeps the calls other repositories make into it${NC}"
+RQ_WS="$FIXTURE_DIR/ws-restart"
+mkdir -p "$RQ_WS"
+ln -s /tmp/fastembed_cache_shared "$RQ_WS/fastembed_cache"
+RQ_LIB="$FIXTURE_DIR/rqlib"
+RQ_APP="$FIXTURE_DIR/rqapp"
+mkdir -p "$RQ_LIB/src/main/java/com/rq/lib" "$RQ_APP/src/main/java/com/rq/app"
+printf '<project><modelVersion>4.0.0</modelVersion><groupId>com.rq</groupId><artifactId>rq-lib</artifactId><version>1.0.0</version></project>\n' \
+    > "$RQ_LIB/pom.xml"
+printf '<project><modelVersion>4.0.0</modelVersion><groupId>com.rq</groupId><artifactId>rq-app</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.rq</groupId><artifactId>rq-lib</artifactId><version>1.0.0</version></dependency></dependencies></project>\n' \
+    > "$RQ_APP/pom.xml"
+printf 'package com.rq.lib;\n\npublic class Util {\n    public static int run() { return 1; }\n}\n' \
+    > "$RQ_LIB/src/main/java/com/rq/lib/Util.java"
+printf 'package com.rq.app;\n\nimport com.rq.lib.Util;\n\npublic class App {\n    public int go() { return Util.run(); }\n}\n' \
+    > "$RQ_APP/src/main/java/com/rq/app/App.java"
+# rq_calls: the app's CALLS into the library.
+rq_calls() {
+    neo4j_query_value "MATCH (:Entity {repo_name: 'rqapp', name: 'go'})-[:CALLS]->(:Entity {repo_name: 'rqlib', name: 'run'}) RETURN count(*)"
+}
+if start_side_server $((SERVER_PORT + 8)) "$FIXTURE_DIR" "$RQ_WS" "$SUITE_DIR/side-restart.log"; then
+    if [ "$(register_repo "$RQ_LIB")" = rqlib ] && wait_indexed rqlib \
+        && [ "$(register_repo "$RQ_APP")" = rqapp ] && wait_indexed rqapp; then
+        expect "$(rq_calls)" = 1 "the app calls the library"
+        BEFORE=$(repo_field rqlib last_indexed)
+        sleep 1 # last_indexed has a 1 s granularity
+        stop_side_server
+        # The registry as a server stopped with the library's sync queued leaves it.
+        flock "$RQ_WS/repos.json.lock" sh -c 'jq "(.repositories[] | select(.id == \"rqlib\")) |= (.status = \"queued\" | .pending_job = \"pull\")" \
+            "$1/repos.json" > "$1/repos.json.e2e" && mv "$1/repos.json.e2e" "$1/repos.json"' sh "$RQ_WS"
+        if start_side_server $((SERVER_PORT + 8)) "$FIXTURE_DIR" "$RQ_WS" "$SUITE_DIR/side-restart-2.log" \
+            && wait_indexed rqlib "$BEFORE"; then
+            if grep -q "Recovering stuck repo 'rqlib' (was queued): local mirror exists, enqueuing Pull" "$SERVER_LOG"; then
+                pass "the queued sync of the local library is resumed as a Pull"
+            else
+                fail "the queued sync of the local library is resumed as a Pull"
+            fi
+            expect "$(rq_calls)" = 1 "the app's call into the library survives the resumed sync"
+        else
+            fail "the library's queued sync completes after the restart"
+        fi
+    else
+        fail "the local library and its consumer are indexed"
+    fi
+else
+    fail "the server for the restart starts"
+fi
+stop_side_server
+
+# ── Test AK: a registration over an emptied registry (#67) ──
+echo -e "\n${CYAN}Test AK: a registration over an emptied registry is refused and another repository's running job keeps its index${NC}"
+ER_WS="$FIXTURE_DIR/ws-emptied"
+mkdir -p "$ER_WS"
+ln -s /tmp/fastembed_cache_shared "$ER_WS/fastembed_cache"
+ER_BIG="$FIXTURE_DIR/erbig"
+ER_NEW="$FIXTURE_DIR/ernew"
+mkdir -p "$ER_BIG" "$ER_NEW"
+for i in $(seq 1 200); do
+    printf 'def er_probe_%s():\n    return er_helper_%s()\n\n\ndef er_helper_%s():\n    return %s\n' "$i" "$i" "$i" "$i" > "$ER_BIG/m$i.py"
+done
+printf 'def er_new_fn():\n    return 1\n' > "$ER_NEW/n.py"
+# Batches of one entity, so that the job still runs when the registry is emptied.
+if start_side_server $((SERVER_PORT + 9)) "$FIXTURE_DIR" "$ER_WS" "$SUITE_DIR/side-emptied.log" \
+    KNOT_SERVER_BATCH_SIZE=1 KNOT_SERVER_INGEST_CONCURRENCY=1; then
+    expect "$(register_repo "$ER_BIG")" = erbig "erbig is registered"
+    INGESTING=no
+    for _ in $(seq 1 600); do
+        if curl -sf "$BASE_URL/api/repos/erbig/progress" | jq -e '.stage == "ingesting"' >/dev/null 2>&1; then
+            INGESTING=yes
+            break
+        fi
+        sleep 0.1
+    done
+    expect "$INGESTING" = yes "erbig's job is ingesting"
+    cp "$ER_WS/repos.json" "$ER_WS/repos.json.e2e-backup"
+    : > "$ER_WS/repos.json"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' \
+        -d "$(jq -n --arg url "file://$ER_NEW" '{url: $url}')")" = 500 "a registration over the emptied registry answers 500"
+    expect "$(wc -c < "$ER_WS/repos.json" | tr -d ' ')" = 0 "the emptied registry is left as it is"
+    # The job holds the repository lock until it ends.
+    for _ in $(seq 1 300); do
+        flock -n "$ER_WS/.locks/erbig.lock" true 2>/dev/null && break
+        sleep 1
+    done
+    expect "$(grep -c "'erbig' was deleted while its job ran" "$SERVER_LOG" || true)" = 0 \
+        "the running job does not take erbig for deleted"
+    expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: 'erbig'}) RETURN count(e)")" -gt 0 "erbig keeps its entities"
+    if [ -d "$ER_WS/erbig" ]; then
+        pass "erbig keeps its local dir"
+    else
+        fail "erbig keeps its local dir"
+    fi
+    mv "$ER_WS/repos.json.e2e-backup" "$ER_WS/repos.json"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE_URL/api/repos/erbig")" = 200 \
+        "with the registry restored, erbig can be deleted"
+else
+    fail "the server with batches of one entity starts"
+fi
+stop_side_server
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -1842,6 +2022,10 @@ echo "  - A repository deleted while its sync runs leaves nothing behind"
 echo "  - A webhook push to the tag or branch the checkout does not track is ignored"
 echo "  - A working tree's .git registered on a branch indexes that branch only"
 echo "  - A working tree re-registered as its own .git, and back, keeps the index"
+echo "  - A local mirror follows .knot* deletions, nested .gitignore files and type changes"
+echo "  - Callers of a Java annotation list the methods it is written on"
+echo "  - A local library's sync left queued at a restart keeps its consumers' calls"
+echo "  - A registration over an emptied registry is refused and deletes nothing"
 echo "  - SIGTERM stops the server while a log stream client is connected"
 
 if [ "$FAILED" -gt 0 ]; then
