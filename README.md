@@ -129,7 +129,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - A `repos.json` that reads empty or does not parse is no longer written over: the
 >   registry's changes fail until it is restored, or deleted.
 >
-> ⚠️ **Upgrading to knot 1.32.0 — C# interface calls, `deps` `depth`/`via`, repository language.**
+> ⚠️ **Upgrading to v0.24.0 (knot 1.32.0) — C# interface calls, `deps` `depth`/`via`, repository language.**
 > - C#: a call through an interface-typed parameter or local (`void UseArchive(IArchive a) { a.Save(2); }`)
 >   binds to that interface, and a `var` local takes the type of its `new T(...)`. TypeScript/JavaScript:
 >   a lowercase decorator (`@logged`) is referenced by what it decorates. A [clean sync](#-clean-sync) adds these edges
@@ -926,9 +926,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.23.0`):
+For a specific version, use the release tag in the URL (e.g. `v0.24.0`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.23.0/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.24.0/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)

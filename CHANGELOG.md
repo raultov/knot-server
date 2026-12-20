@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.24.0] - 2026-12-20
+
+### Changed
+- **knot 1.32.0**, from 1.30.0 ([#71](https://github.com/raultov/knot-server/issues/71)):
+  - knot#172 (C#): a call through an interface-typed parameter or local (`void UseArchive(IArchive a) { a.Save(2); }`) now binds to the declared interface instead of by name alone, and a `var` local takes the type its `new T(...)` creates (shadowing any same-named field).
+  - knot#173 (`deps`): `GET /api/repos/:id/deps` keeps its flat `dependencies` array, with every row now carrying `depth` (hops from the queried repository, starting at `1`) and `via` (`null` when direct, or the parent repository on the shortest path for transitive dependencies), listed once per repository. In MCP `list_repo_dependencies`, transitive dependencies nest under the repository they come through.
+  - knot#174 (`list_repositories`): `LANGUAGE` is now the most common source-code language within the build-system family when present (`cargo` → Rust, `maven`/`gradle` → Java, Kotlin, Groovy, `npm` → TypeScript, JavaScript, `nuget` → C#; documentation, markup and stylesheets only count in repositories without code), with ties broken alphabetically instead of randomly. A repository's reported language can change on upgrade or next sync without edits.
+  - knot#175 (`list_files`) and knot 1.31.1 (`list_endpoints`): single-repository Markdown answers of MCP `list_files` name the repository once above a `| File | Entities |` table (and `list_endpoints` names a single repository once above the table and omits package prefixes from handlers); multi-repository scopes keep the `Repository` column, and JSON output is unchanged.
+  - knot 1.31.0 (knot#168–#171): TypeScript/JavaScript lowercase decorators (`@logged`) are referenced by the methods/classes they decorate, `.properties` escaped trailing backslashes no longer swallow the next key, Varnish VCC parentheses inside quoted default values are handled properly, and CLI output handles broken pipes cleanly.
+
+  For existing C# repositories to pick up the fixed interface-parameter/local call edges of knot#172 (and TypeScript/JavaScript lowercase decorator edges of knot#169), run a clean sync (`POST /api/repos/:id/sync?clean=true`, which requires `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`) after every node in the cluster has been upgraded, or wait for the next sync that re-parses the file. Do not re-register repositories to rebuild them: re-registration drops incoming cross-repository edges. The `deps`, `list_repositories`, and `list_files`/`list_endpoints` changes require no re-index, though a repository's reported language can change on next sync without edits.
+
+### Fixed
+- **`GET /api/repos/:id/deps` rejects unrecognized payload shapes with `500` instead of returning an empty `200`** ([#71](https://github.com/raultov/knot-server/issues/71)). Previously, a non-array payload from knot was silently coerced into an empty `dependencies` array while skipping diagnostics. Dependency rows (`repo_name`, `depth`, `via`) are now validated before the emptiness and diagnostics check.
+
+### Docs
+- README: the token-efficiency table follows knot's 2026-12-20 measurement (14 tasks over six of the seven MCP tools, 91.3% fewer tokens). The upgrade notes for v0.2.9 and v0.2.19 (knot 1.5.x) are dropped (they remain in this changelog); the `callers` route documents its `http_calls` bucket; the SSH key mounts of the `docker run` and multi-instance examples use `/tmp/ssh_keys`, which the entrypoint copies with the right permissions; the versioned installer URL, the quality-gate commands (`--all-features`, as in the Makefile), the `curl` walkthrough heading and the roadmap are brought up to date.
+
+### Tests
+- Unit tests in `deps_response` cover dependency row validation, unrecognized shape rejection, forward and reverse transitive chain parity (`app` → `mid` → `lib` at `max_depth=2`) between REST rows and knot's MCP tree formatter, and OpenAPI schema documentation of `depth` and `via`.
+- The unit tests (573) and the ten e2e suites (`tests/run_all_e2e.sh`, including `run_e2e.sh`, `run_mcp_e2e.sh` and `run_index_lifecycle_e2e.sh` gated in `.github/workflows/e2e.yml`) pass against knot 1.32.0.
+- E2E coverage added for C# explicit interface implementation callers (`tests/fixtures/csharp/Store.cs`, Test G25 in `tests/run_e2e.sh`), transitive forward/reverse deps parity and empty diagnostics (Test AM in `tests/run_index_lifecycle_e2e.sh`), `list_repositories` language and single-repo `list_files` table (`tests/run_mcp_e2e.sh`), and `last_full_rebuild_knot_version` `1.32.0` (Lifecycle Test AL).
 
 ## [0.23.0] - 2026-12-19
 
