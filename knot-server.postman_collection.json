@@ -646,9 +646,48 @@
               "disabled": true
             }
           ]
-        }
+        },
+        "description": "Cross-repository dependencies (knot 1.32.0). Returns a flat `dependencies` array where each row carries `repo_name`, `depth` (hops from the queried repo), and `via` (`null` when direct, or the parent repo on the shortest path), e.g. `{\"dependencies\": [{\"repo_name\": \"mid\", \"depth\": 1, \"via\": null}, {\"repo_name\": \"lib\", \"depth\": 2, \"via\": \"mid\"}], \"diagnostics\": null, \"depth\": {\"requested\": 3, \"effective\": 3, \"clamped\": false, \"ceiling\": 10}}`."
       },
-      "response": []
+      "response": [
+        {
+          "name": "Direct and transitive dependencies",
+          "originalRequest": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "http://localhost:3000/api/repos/app/deps?max_depth=2",
+              "protocol": "http",
+              "host": [
+                "localhost"
+              ],
+              "port": "3000",
+              "path": [
+                "api",
+                "repos",
+                "app",
+                "deps"
+              ],
+              "query": [
+                {
+                  "key": "max_depth",
+                  "value": "2"
+                }
+              ]
+            }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [
+            {
+              "key": "Content-Type",
+              "value": "application/json"
+            }
+          ],
+          "body": "{\n  \"dependencies\": [\n    {\n      \"repo_name\": \"lib\",\n      \"depth\": 2,\n      \"via\": \"mid\"\n    },\n    {\n      \"repo_name\": \"mid\",\n      \"depth\": 1,\n      \"via\": null\n    }\n  ],\n  \"diagnostics\": null,\n  \"depth\": {\n    \"requested\": 2,\n    \"effective\": 2,\n    \"clamped\": false,\n    \"ceiling\": 10\n  }\n}"
+        }
+      ]
     },
     {
       "name": "Repo Graph",
