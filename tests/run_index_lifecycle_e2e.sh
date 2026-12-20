@@ -105,7 +105,12 @@
 #      and a file replaced by a symlink; the index follows it (#64-#66).
 #  AL. Callers of a Java annotation (@CacheEvict) list the method it is
 #      written on, not an unannotated one, and the index is built by knot
-#      1.30.0 (knot#161, #70).
+#      1.32.0 (knot#161, #70, #71).
+#  AM. Transitive Cargo chain app -> mid -> lib at max_depth=2: REST /deps
+#      returns flat rows carrying depth and via, MCP list_repo_dependencies
+#      nests transitive deps under their parent, reverse traversal matches on
+#      both surfaces, and truly empty results still carry diagnostics
+#      (knot#173, #71).
 #  AJ. On an eighth server, a local library's sync left queued when the
 #      server stopped is resumed as a Pull: the consumer's CALLS into it are
 #      kept (#69).
@@ -1814,9 +1819,102 @@ if [ "$(register_repo "$AN")" = annotcallers ] && wait_indexed annotcallers; the
     AN_METHODS=$(curl -sf --max-time 60 "$BASE_URL/api/repos/annotcallers/callers?entity=%40CacheEvict" |
         jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')
     expect "$AN_METHODS" = annotatedEvict "callers of @CacheEvict list the annotated method, not the control"
-    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.30.0 "knot 1.30.0 built the index"
+    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.32.0 "knot 1.32.0 built the index"
 else
     fail "the repository with an annotation is indexed"
+fi
+
+# ── Test AM: transitive deps chain app -> mid -> lib (REST & /mcp parity, knot 1.32.0, knot#173, #71) ──
+echo -e "\n${CYAN}Test AM: transitive deps chain app -> mid -> lib (REST depth/via & MCP tree parity, reverse, empty diagnostics)${NC}"
+make_local_cargo() {
+    local dir="$FIXTURE_DIR/$1"
+    mkdir -p "$dir/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$1" > "$dir/Cargo.toml"
+    if [ -n "${2:-}" ]; then
+        printf '\n[dependencies]\n%s = "0.1.0"\n' "$2" >> "$dir/Cargo.toml"
+    fi
+    printf 'pub fn marker() -> u32 {\n    1\n}\n' > "$dir/src/lib.rs"
+}
+mcp_list_deps_text() {
+    local repo="$1"
+    local depth="$2"
+    local rev="$3"
+    local body
+    body=$(jq -n --arg repo "$repo" --argjson depth "$depth" --argjson rev "$rev" \
+        '{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"list_repo_dependencies","arguments":{"repo_name":$repo,"max_depth":$depth,"reverse":$rev}}}')
+    curl -s --max-time 60 -X POST "$BASE_URL/mcp" \
+        -H 'Content-Type: application/json' -H 'Accept: application/json' \
+        -d "$body" | jq -r '.result.content[0].text // empty' 2>/dev/null || true
+}
+
+make_local_cargo depschain-lib
+make_local_cargo depschain-mid depschain-lib
+make_local_cargo depschain-app depschain-mid
+
+if [ "$(register_repo "$FIXTURE_DIR/depschain-lib")" = depschain-lib ] && wait_indexed depschain-lib \
+    && [ "$(register_repo "$FIXTURE_DIR/depschain-mid")" = depschain-mid ] && wait_indexed depschain-mid \
+    && [ "$(register_repo "$FIXTURE_DIR/depschain-app")" = depschain-app ] && wait_indexed depschain-app; then
+
+    # Forward chain at max_depth=2: app -> mid -> lib
+    AM_FWD_REST=$(curl -sf --max-time 60 "$BASE_URL/api/repos/depschain-app/deps?max_depth=2")
+    AM_FWD_SUMMARY=$(jq -c '[.dependencies[] | {repo_name, depth, via}] | sort_by(.depth, .repo_name)' <<< "$AM_FWD_REST")
+    expect "$AM_FWD_SUMMARY" = '[{"repo_name":"depschain-mid","depth":1,"via":null},{"repo_name":"depschain-lib","depth":2,"via":"depschain-mid"}]' \
+        "REST forward deps lists mid (depth 1, via null) and lib (depth 2, via mid)"
+    expect "$(jq -r '.diagnostics == null' <<< "$AM_FWD_REST")" = true \
+        "REST forward non-empty deps has null diagnostics"
+
+    AM_FWD_MCP=$(mcp_list_deps_text depschain-app 2 false)
+    case "$AM_FWD_MCP" in
+        *$'+-- depschain-mid\n    +-- depschain-lib'*)
+            pass "MCP forward deps nests depschain-lib under depschain-mid"
+            ;;
+        *)
+            fail "MCP forward deps nests depschain-lib under depschain-mid (got: $AM_FWD_MCP)"
+            ;;
+    esac
+
+    # Reverse chain at max_depth=2: lib <- mid <- app
+    AM_REV_REST=$(curl -sf --max-time 60 "$BASE_URL/api/repos/depschain-lib/deps?max_depth=2&reverse=true")
+    AM_REV_SUMMARY=$(jq -c '[.dependencies[] | {repo_name, depth, via}] | sort_by(.depth, .repo_name)' <<< "$AM_REV_REST")
+    expect "$AM_REV_SUMMARY" = '[{"repo_name":"depschain-mid","depth":1,"via":null},{"repo_name":"depschain-app","depth":2,"via":"depschain-mid"}]' \
+        "REST reverse deps lists mid (depth 1, via null) and app (depth 2, via mid)"
+    expect "$(jq -r '.diagnostics == null' <<< "$AM_REV_REST")" = true \
+        "REST reverse non-empty deps has null diagnostics"
+
+    AM_REV_MCP=$(mcp_list_deps_text depschain-lib 2 true)
+    case "$AM_REV_MCP" in
+        *$'+-- depschain-mid\n    +-- depschain-app'*)
+            pass "MCP reverse deps nests depschain-app under depschain-mid"
+            ;;
+        *)
+            fail "MCP reverse deps nests depschain-app under depschain-mid (got: $AM_REV_MCP)"
+            ;;
+    esac
+
+    # Truly empty results still carry diagnostics on both REST and MCP
+    AM_EMPTY_FWD=$(curl -sf --max-time 60 "$BASE_URL/api/repos/depschain-lib/deps?max_depth=2")
+    expect "$(jq -r '[(.dependencies | length), .diagnostics.direction, .diagnostics.reason] | join("|")' <<< "$AM_EMPTY_FWD")" \
+        = "0|forward|no_declared_dependencies" \
+        "REST forward empty deps carries no_declared_dependencies diagnostics"
+    AM_EMPTY_FWD_MCP=$(mcp_list_deps_text depschain-lib 2 false)
+    if grep -qF "declares no build dependencies" <<< "$AM_EMPTY_FWD_MCP"; then
+        pass "MCP forward empty deps explains no declared dependencies"
+    else
+        fail "MCP forward empty deps explains no declared dependencies (got: $AM_EMPTY_FWD_MCP)"
+    fi
+
+    AM_EMPTY_REV=$(curl -sf --max-time 60 "$BASE_URL/api/repos/depschain-app/deps?max_depth=2&reverse=true")
+    expect "$(jq -r '[(.dependencies | length), .diagnostics.direction, .diagnostics.reason] | join("|")' <<< "$AM_EMPTY_REV")" \
+        = "0|reverse|no_declaring_consumers" \
+        "REST reverse empty deps carries no_declaring_consumers diagnostics"
+    AM_EMPTY_REV_MCP=$(mcp_list_deps_text depschain-app 2 true)
+    if grep -qF "no indexed repository declares it" <<< "$AM_EMPTY_REV_MCP"; then
+        pass "MCP reverse empty deps explains no declaring consumers"
+    else
+        fail "MCP reverse empty deps explains no declaring consumers (got: $AM_EMPTY_REV_MCP)"
+    fi
+else
+    fail "the depschain-lib/mid/app repositories are indexed"
 fi
 
 # ── Test AJ: a local library's sync left queued at a restart (#69) ──
@@ -2024,6 +2122,7 @@ echo "  - A working tree's .git registered on a branch indexes that branch only"
 echo "  - A working tree re-registered as its own .git, and back, keeps the index"
 echo "  - A local mirror follows .knot* deletions, nested .gitignore files and type changes"
 echo "  - Callers of a Java annotation list the methods it is written on"
+echo "  - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics"
 echo "  - A local library's sync left queued at a restart keeps its consumers' calls"
 echo "  - A registration over an emptied registry is refused and deletes nothing"
 echo "  - SIGTERM stops the server while a log stream client is connected"

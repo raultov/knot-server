@@ -124,6 +124,8 @@ create_fixture_repo() {
     # (G20–G24). Kept in a subdirectory so the suites copying fixtures/*.java
     # do not pick them up.
     cp "$FIXTURE_DIR"/http_endpoints/*.java "$work_path/"
+    # C# explicit interface implementation callers test (G25, knot 1.32.0, knot#172).
+    cp "$FIXTURE_DIR"/csharp/*.cs "$work_path/"
 
     # Create a minimal README
     echo "# E2E Test Repository" > "$work_path/README.md"
@@ -740,6 +742,31 @@ if [ "$INDEXED_OK" = "true" ]; then
       echo -e "${GREEN}PASS${NC}: client call GET /items/{id} -HTTP_CALLS-> GET /items/{id}; read lists it under http_calls"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, call_id=\"$G24_CALL_ID\", get_id=\"$G24_GET_ID\", http_calls_edges=$G24_EDGE, http_calls=\"$G24_HTTP_CALLERS\""
+      exit 1
+    fi
+
+    # ── Test G25: C# interface-typed parameter calls bind to the declared interface ──
+    # Fixture: tests/fixtures/csharp/Store.cs (knot 1.32.0, knot#172, #71).
+    echo -e "\n${CYAN}Test G25: C# interface-typed parameter calls bind to their declared interface${NC}"
+    G25_ARCHIVE_CODE=$(curl -s -w "%{http_code}" -o /tmp/g25_archive.json \
+      "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=IArchive.Save")
+    G25_ARCHIVE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' /tmp/g25_archive.json)
+    G25_ARCHIVE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' /tmp/g25_archive.json)
+    G25_ARCHIVE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' /tmp/g25_archive.json)
+
+    G25_STORE_CODE=$(curl -s -w "%{http_code}" -o /tmp/g25_store.json \
+      "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=IStore.Save")
+    G25_STORE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' /tmp/g25_store.json)
+    G25_STORE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' /tmp/g25_store.json)
+    G25_STORE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' /tmp/g25_store.json)
+
+    if [ "$G25_ARCHIVE_CODE" = "200" ] && [ "$G25_ARCHIVE_ALL" = "UseArchive" ] \
+       && [ "$G25_STORE_CODE" = "200" ] && [ "$G25_STORE_ALL" = "UseStore" ]; then
+      echo -e "${GREEN}PASS${NC}: IArchive.Save -> UseArchive only; IStore.Save -> UseStore only (checked calls and dispatched_calls)"
+    else
+      echo -e "${RED}FAIL${NC}: IArchive.Save (status=$G25_ARCHIVE_CODE, calls=\"$G25_ARCHIVE_CALLS\", dispatched=\"$G25_ARCHIVE_DISPATCHED\"); IStore.Save (status=$G25_STORE_CODE, calls=\"$G25_STORE_CALLS\", dispatched=\"$G25_STORE_DISPATCHED\")"
+      cat /tmp/g25_archive.json
+      cat /tmp/g25_store.json
       exit 1
     fi
 
