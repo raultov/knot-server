@@ -556,6 +556,28 @@ assert_not_contains "$(cat "$TMP/rebound-resp.json")" "mcp-fixture" "M8: the ref
 M8_STATUS=$(mcp_post "$BASE_A" "$TMP/list-repos.json" "local-origin" -H "Origin: http://localhost:6274")
 assert_eq "$M8_STATUS" "200" "M8: a loopback Origin is served"
 
+# knot 1.32.0: list_repositories reports the most common source language
+# (java, not markdown from README.md — knot#174), and single-repo list_files
+# names the repository once above a `| File | Entities |` table (knot#175).
+M8_REPOS_TEXT=$(jq -r '[.result.content[]? | select(.type=="text") | .text] | join("\n")' "$TMP/local-origin-resp.json" 2>/dev/null || echo "")
+assert_contains "$M8_REPOS_TEXT" "| mcp-fixture | .* | java |" \
+    "M8: list_repositories reports java as LANGUAGE for mcp-fixture (knot#174)"
+
+cat > "$TMP/list-files.json" <<'JSON'
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_files","arguments":{"repo_name":"mcp-fixture"}}}
+JSON
+M8_FILES_STATUS=$(mcp_post "$BASE_B" "$TMP/list-files.json" "list-files")
+assert_eq "$M8_FILES_STATUS" "200" "M8: list_files on node B returns 200"
+assert_no_session_header "$TMP/list-files-headers.txt" \
+    "M8: no Mcp-Session-Id on list_files (node B)"
+M8_FILES_TEXT=$(jq -r '[.result.content[]? | select(.type=="text") | .text] | join("\n")' "$TMP/list-files-resp.json" 2>/dev/null || echo "")
+assert_contains "$M8_FILES_TEXT" "Files (repo: mcp-fixture):" \
+    "M8: single-repo list_files names the repository once above the table (knot#175)"
+assert_contains "$M8_FILES_TEXT" "| File | Entities |" \
+    "M8: single-repo list_files uses the two-column File/Entities table (knot#175)"
+assert_not_contains "$M8_FILES_TEXT" "| Repository | File | Entities |" \
+    "M8: single-repo list_files omits the per-row Repository column (knot#175)"
+
 for VERSION in 1999-01-01 not-a-version; do
     M8_STATUS=$(mcp_post "$BASE_A" "$TMP/tools-list.json" "version-$VERSION" -H "MCP-Protocol-Version: $VERSION")
     assert_eq "$M8_STATUS" "400" "M8: MCP-Protocol-Version $VERSION is 400"

@@ -6,7 +6,15 @@ use utoipa::ToSchema;
 /// Dependency lookup response object for `/api/repos/{id}/deps`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DepsResponse {
-    /// Array of dependency objects, e.g. `[{"repo_name": "..."}]`.
+    /// Flat array of dependency objects ordered by repository name. Each row carries
+    /// `repo_name`, `depth` (hops from the queried repository, starting at 1), and
+    /// `via` (`null` for direct dependencies, or the parent repository on the shortest
+    /// path for transitive ones), e.g.
+    /// `[{"repo_name": "mid", "depth": 1, "via": null}, {"repo_name": "lib", "depth": 2, "via": "mid"}]`.
+    #[schema(example = json!([
+        {"repo_name": "mid", "depth": 1, "via": null},
+        {"repo_name": "lib", "depth": 2, "via": "mid"}
+    ]))]
     pub dependencies: Vec<serde_json::Value>,
     /// Diagnostic details explaining why an empty result set occurred, or `null` when dependencies were found.
     pub diagnostics: Option<DepsDiagnosticsDto>,
@@ -270,23 +278,87 @@ fn project_forward_diagnostics(
     }
 }
 
-/// Construct a full REST response object.
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate and extract the flat dependency rows returned by `knot::cli_tools::run_deps`.
+///
+/// knot 1.32.0 returns a flat JSON array where every row carries `repo_name` (non-empty string),
+/// `depth` (positive integer hops from the queried repo), and `via` (`null` when direct, or the
+/// parent repository name on the shortest path). Any other shape returns an error instead of
+/// silently coercing to an empty list and skipping diagnostics.
+pub fn extract_dependency_rows(value: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+    let serde_json::Value::Array(rows) = value else {
+        return Err(format!(
+            "expected JSON array, got {}",
+            json_type_name(&value)
+        ));
+    };
+
+    for (idx, row) in rows.iter().enumerate() {
+        let Some(obj) = row.as_object() else {
+            return Err(format!(
+                "expected object at dependencies[{idx}], got {}",
+                json_type_name(row)
+            ));
+        };
+        if obj.contains_key("children") {
+            return Err(format!(
+                "unexpected nested 'children' field at dependencies[{idx}]"
+            ));
+        }
+        if !obj
+            .get("repo_name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(format!(
+                "missing or invalid string 'repo_name' at dependencies[{idx}]"
+            ));
+        }
+        if !obj
+            .get("depth")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|d| d >= 1)
+        {
+            return Err(format!(
+                "missing or invalid positive integer 'depth' at dependencies[{idx}]"
+            ));
+        }
+        match obj.get("via") {
+            Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(via)) if !via.is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "missing or invalid 'via' (expected null or non-empty string) at dependencies[{idx}]"
+                ));
+            }
+        }
+    }
+
+    Ok(rows)
+}
+
+/// Construct a full REST response object from validated dependency rows.
 pub fn build_deps_response(
-    dependencies: serde_json::Value,
+    dependencies: Vec<serde_json::Value>,
     diagnostics: Option<&knot::cli_tools::DepsDiagnostics>,
     reverse: bool,
     requested_depth: u32,
 ) -> DepsResponse {
-    let deps_array = match dependencies {
-        serde_json::Value::Array(arr) => arr,
-        _ => Vec::new(),
-    };
-
     let diagnostics_dto = diagnostics.map(|d| project_diagnostics(d, reverse));
     let depth_report = build_depth_report(requested_depth);
 
     DepsResponse {
-        dependencies: deps_array,
+        dependencies,
         diagnostics: diagnostics_dto,
         depth: depth_report,
     }
@@ -297,6 +369,7 @@ mod tests {
     use super::*;
     use knot::cli_tools::{
         DEFAULT_MAX_DEPTH, DeclaredDependency, DepsDiagnostics, DepsDirection, MAX_DEPTH_CEILING,
+        format_deps_output,
     };
     use knot::db::graph::RepoIdentity;
     use serde_json::json;
@@ -312,15 +385,92 @@ mod tests {
 
     #[test]
     fn test_non_empty_deps_returns_null_diagnostics() {
-        let deps = json!([{"repo_name": "auth-lib"}]);
-        let resp = build_deps_response(deps, None, false, 3);
+        let rows = extract_dependency_rows(json!([
+            {"repo_name": "auth-lib", "depth": 1, "via": null}
+        ]))
+        .expect("valid dependency row");
+        let resp = build_deps_response(rows, None, false, 3);
         assert_eq!(resp.dependencies.len(), 1);
+        assert_eq!(resp.dependencies[0]["repo_name"], "auth-lib");
+        assert_eq!(resp.dependencies[0]["depth"], 1);
+        assert!(resp.dependencies[0]["via"].is_null());
         assert!(resp.diagnostics.is_none());
         assert_eq!(resp.depth.effective, 3);
         assert!(!resp.depth.clamped);
 
         let json_val = serde_json::to_value(&resp).unwrap();
         assert!(json_val["diagnostics"].is_null());
+    }
+
+    #[test]
+    fn test_transitive_chain_rest_and_mcp_tree_parity() {
+        // Forward chain: app -> mid -> lib at max_depth=2
+        let forward_payload = json!([
+            {"repo_name": "lib", "depth": 2, "via": "mid"},
+            {"repo_name": "mid", "depth": 1, "via": null}
+        ]);
+        let rows = extract_dependency_rows(forward_payload.clone()).expect("valid forward chain");
+        let resp = build_deps_response(rows, None, false, 2);
+        assert_eq!(resp.dependencies.len(), 2);
+        assert!(resp.diagnostics.is_none());
+        assert_eq!(resp.depth.requested, 2);
+        assert_eq!(resp.depth.effective, 2);
+        assert!(!resp.depth.clamped);
+
+        let mid = resp
+            .dependencies
+            .iter()
+            .find(|r| r["repo_name"] == "mid")
+            .expect("mid row");
+        assert_eq!(mid["depth"], 1);
+        assert!(mid["via"].is_null());
+
+        let lib = resp
+            .dependencies
+            .iter()
+            .find(|r| r["repo_name"] == "lib")
+            .expect("lib row");
+        assert_eq!(lib["depth"], 2);
+        assert_eq!(lib["via"], "mid");
+
+        let mcp_tree = format_deps_output("app", false, &forward_payload);
+        assert!(
+            mcp_tree.contains("+-- mid\n    +-- lib\n"),
+            "MCP forward tree should nest lib under mid, got:\n{mcp_tree}"
+        );
+
+        // Reverse chain: lib <- mid <- app at max_depth=2
+        let reverse_payload = json!([
+            {"repo_name": "app", "depth": 2, "via": "mid"},
+            {"repo_name": "mid", "depth": 1, "via": null}
+        ]);
+        let rev_rows =
+            extract_dependency_rows(reverse_payload.clone()).expect("valid reverse chain");
+        let rev_resp = build_deps_response(rev_rows, None, true, 2);
+        assert_eq!(rev_resp.dependencies.len(), 2);
+        assert!(rev_resp.diagnostics.is_none());
+
+        let rev_mid = rev_resp
+            .dependencies
+            .iter()
+            .find(|r| r["repo_name"] == "mid")
+            .expect("mid row");
+        assert_eq!(rev_mid["depth"], 1);
+        assert!(rev_mid["via"].is_null());
+
+        let rev_app = rev_resp
+            .dependencies
+            .iter()
+            .find(|r| r["repo_name"] == "app")
+            .expect("app row");
+        assert_eq!(rev_app["depth"], 2);
+        assert_eq!(rev_app["via"], "mid");
+
+        let mcp_rev_tree = format_deps_output("lib", true, &reverse_payload);
+        assert!(
+            mcp_rev_tree.contains("+-- mid\n    +-- app\n"),
+            "MCP reverse tree should nest app under mid, got:\n{mcp_rev_tree}"
+        );
     }
 
     #[test]
@@ -339,7 +489,7 @@ mod tests {
             ]),
         };
 
-        let resp = build_deps_response(json!([]), Some(&diag), false, 3);
+        let resp = build_deps_response(vec![], Some(&diag), false, 3);
         assert!(resp.dependencies.is_empty());
         let diag_dto = resp.diagnostics.unwrap();
         assert_eq!(diag_dto.reason, "declared_but_unresolved");
@@ -369,7 +519,7 @@ mod tests {
             }),
             direction: DepsDirection::Reverse(None),
         };
-        let resp_unanswerable = build_deps_response(json!([]), Some(&diag_unanswerable), true, 3);
+        let resp_unanswerable = build_deps_response(vec![], Some(&diag_unanswerable), true, 3);
         let dto1 = resp_unanswerable.diagnostics.unwrap();
         assert!(!dto1.answerable);
         assert_eq!(dto1.reason, "no_matchable_build_identity");
@@ -380,7 +530,7 @@ mod tests {
             identity: Some(sample_identity()),
             direction: DepsDirection::Reverse(Some(vec![])),
         };
-        let resp_zero = build_deps_response(json!([]), Some(&diag_zero), true, 3);
+        let resp_zero = build_deps_response(vec![], Some(&diag_zero), true, 3);
         let dto2 = resp_zero.diagnostics.unwrap();
         assert!(dto2.answerable);
         assert_eq!(dto2.reason, "no_declaring_consumers");
@@ -416,7 +566,7 @@ mod tests {
 
     #[test]
     fn test_empty_with_diagnostics_failure_degrades_gracefully() {
-        let resp = build_deps_response(json!([]), None, false, 3);
+        let resp = build_deps_response(vec![], None, false, 3);
         assert!(resp.dependencies.is_empty());
         assert!(resp.diagnostics.is_none());
         assert_eq!(resp.depth.effective, 3);
@@ -436,7 +586,7 @@ mod tests {
                 resolved_repo: Some("auth-lib-repo".to_string()),
             }]),
         };
-        let resp_stale = build_deps_response(json!([]), Some(&diag_stale), false, 3);
+        let resp_stale = build_deps_response(vec![], Some(&diag_stale), false, 3);
         let dto_stale = resp_stale.diagnostics.unwrap();
         assert_eq!(dto_stale.reason, "resolved_but_no_edge");
         assert_eq!(dto_stale.resolved_count, Some(1));
@@ -446,7 +596,7 @@ mod tests {
             identity: None,
             direction: DepsDirection::Forward(vec![]),
         };
-        let resp_not_indexed = build_deps_response(json!([]), Some(&diag_not_indexed), false, 3);
+        let resp_not_indexed = build_deps_response(vec![], Some(&diag_not_indexed), false, 3);
         let dto_not_indexed = resp_not_indexed.diagnostics.unwrap();
         assert_eq!(dto_not_indexed.reason, "repository_not_indexed");
         assert!(!dto_not_indexed.repo_indexed);
@@ -454,8 +604,51 @@ mod tests {
     }
 
     #[test]
-    fn test_coercion_of_non_array_dependency_input() {
-        let resp = build_deps_response(json!({"error": "bad"}), None, false, 3);
-        assert!(resp.dependencies.is_empty());
+    fn test_extract_dependency_rows_accepts_empty_array() {
+        let rows = extract_dependency_rows(json!([])).expect("empty array is valid");
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn test_extract_dependency_rows_rejects_unrecognized_shapes() {
+        let bad_inputs = [
+            json!({"error": "bad"}),
+            json!(null),
+            json!("mid"),
+            json!(42),
+            json!(["mid"]),
+            json!([{"depth": 1, "via": null}]),
+            json!([{"repo_name": "", "depth": 1, "via": null}]),
+            json!([{"repo_name": 123, "depth": 1, "via": null}]),
+            json!([{"repo_name": "mid", "via": null}]),
+            json!([{"repo_name": "mid", "depth": 0, "via": null}]),
+            json!([{"repo_name": "mid", "depth": "1", "via": null}]),
+            json!([{"repo_name": "mid", "depth": 1}]),
+            json!([{"repo_name": "mid", "depth": 1, "via": ""}]),
+            json!([{"repo_name": "mid", "depth": 1, "via": 123}]),
+            json!([{"repo_name": "mid", "depth": 1, "via": null, "children": []}]),
+        ];
+
+        for bad in bad_inputs {
+            let err = extract_dependency_rows(bad.clone())
+                .expect_err(&format!("expected shape error for {bad}"));
+            assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_deps_response_schema_documents_depth_and_via() {
+        use utoipa::PartialSchema;
+        let schema = serde_json::to_value(DepsResponse::schema()).unwrap();
+        let deps_prop = &schema["properties"]["dependencies"];
+        let description = deps_prop["description"].as_str().unwrap_or_default();
+        assert!(description.contains("depth"), "description: {description}");
+        assert!(description.contains("via"), "description: {description}");
+        let example = deps_prop["example"].as_array().expect("example array");
+        assert_eq!(example.len(), 2);
+        assert_eq!(example[0]["depth"], 1);
+        assert!(example[0]["via"].is_null());
+        assert_eq!(example[1]["depth"], 2);
+        assert_eq!(example[1]["via"], "mid");
     }
 }

@@ -9,20 +9,6 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
 **knot-server** and the [knot](https://github.com/raultov/knot) indexing engine are in **beta**. Expect rough edges, occasional breaking changes, and indexing quirks as we approach a stable 1.0 release.
 
-> ⚠️ **Upgrading to v0.2.9 (knot 1.5.1) — automatic full re-index.** knot 1.5.1
-> bumps the on-disk index-state format (v3 → v4) and switches stored `file_path`
-> values to repo-relative form. The older state is incompatible, so the **first
-> sync of each repository after upgrading is a full re-index** (expect it to take
-> as long as the initial index). No manual action is required — knot-server
-> detects the stale state, discards it, and rebuilds the Neo4j/Qdrant entries
-> automatically. See the [CHANGELOG](CHANGELOG.md) for details.
-> 
-> ⚠️ **Upgrading to v0.2.19 (knot 1.5.6) — re-index Groovy repos.** knot 1.5.6
-> adds Groovy property accessor synthesis, bare property declarations, and
-> parser/Javadoc fixes. **Existing Groovy repositories must be re-indexed**
-> (`POST /api/repos/{id}/sync`) for the new entities and `OVERRIDES` edges
-> to materialize. See the [CHANGELOG](CHANGELOG.md) for details.
->
 > ⚠️ **Upgrading to knot 1.22.0 — rebuild the affected repos.** A sync
 > re-indexes only the files that changed, so until their files change, Rust
 > repositories keep the old FQNs of methods in `impl` blocks of child modules,
@@ -142,6 +128,20 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - Per-repo `search` and `callers` of an id that is not registered answer `404`.
 > - A `repos.json` that reads empty or does not parse is no longer written over: the
 >   registry's changes fail until it is restored, or deleted.
+>
+> ⚠️ **Upgrading to knot 1.32.0 — C# interface calls, `deps` `depth`/`via`, repository language.**
+> - C#: a call through an interface-typed parameter or local (`void UseArchive(IArchive a) { a.Save(2); }`)
+>   binds to that interface, and a `var` local takes the type of its `new T(...)`. TypeScript/JavaScript:
+>   a lowercase decorator (`@logged`) is referenced by what it decorates. A [clean sync](#-clean-sync) adds these edges
+>   to what is already indexed, once every node is upgraded, as does the next sync that re-indexes the
+>   file. Do not re-register instead: it drops the edges other repositories hold into the repository.
+> - `GET /api/repos/:id/deps` keeps its flat `dependencies` array; each row gains `depth` and `via`
+>   (`null` when direct). MCP `list_repo_dependencies` nests a transitive dependency under the
+>   repository it comes through.
+> - MCP `list_repositories` reports the most common source-code language of the build system's family,
+>   so a repository's language can change on the next sync without any edit. A single-repository
+>   `list_files` or `list_endpoints` answer names the repository once above its table. These need no
+>   re-index.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -154,22 +154,27 @@ With `knot-server`, you can register Git repositories via a REST API, trigger au
 
 ## 🧮 Token Efficiency — Measured, Not Claimed
 
-An LLM agent exploring an unfamiliar codebase pays for every byte it reads. Without an index it greps and then reads whole files; with `knot-server`'s MCP endpoint (`POST /mcp`), it receives the same targeted answers as the core `knot` engine, in multi-node enterprise environments. The difference was measured on **three real indexed repositories** across nine realistic exploration tasks:
+An LLM agent exploring an unfamiliar codebase pays for every byte it reads. Without an index it greps and then reads whole files; with `knot-server`'s MCP endpoint (`POST /mcp`), it receives the same targeted answers as the core `knot` engine, in multi-node enterprise environments. The difference was measured on **real indexed repositories** across fourteen realistic tasks, covering six of the seven tools (`list_files` is left out; see the caveats below):
 
 | Repo | Lang | Task | knot-server/knot tokens | Read-the-code tokens | Reduction |
 |------|------|------|------------:|---------------------:|----------:|
-| spring-ai | Java | discovery — *how does the chat client run the advisor chain?* | 677 | 12 262 | **94.5%** |
-| spring-ai | Java | callers — *who uses `ToolCallingManager`?* | 3 352 | 43 707 | **92.3%** |
-| spring-ai | Java | explore — *structure of `DefaultChatClient.java`* | 4 033 | 9 675 | **58.3%** |
-| puppeteer | TypeScript | discovery — *how is a CDP session created?* | 389 | 4 706 | **91.7%** |
-| puppeteer | TypeScript | callers — *who calls `createCDPSession`?* | 690 | 42 857 | **98.4%** |
-| puppeteer | TypeScript | explore — *structure of the `Page` API* | 5 447 | 27 522 | **80.2%** |
-| knot | Rust | discovery — *how are call intents resolved?* | 765 | 37 110 | **97.9%** |
-| knot | Rust | callers — *who calls `format_references_result`?* | 152 | 18 929 | **99.2%** |
-| knot | Rust | explore — *structure of the graph query module* | 4 761 | 28 281 | **83.2%** |
-| **TOTAL** | — | **9 tasks** | **20 266** | **225 049** | **91.0%** |
+| spring-ai | Java | discovery — *how does the chat client run the advisor chain?* | 675 | 12 582 | **94.6%** |
+| spring-ai | Java | callers — *who uses `ToolCallingManager`?* | 3 877 | 46 324 | **91.6%** |
+| spring-ai | Java | explore — *structure of `DefaultChatClient.java`* | 4 226 | 10 206 | **58.6%** |
+| puppeteer | TypeScript | discovery — *how is a CDP session created?* | 352 | 4 462 | **92.1%** |
+| puppeteer | TypeScript | callers — *who calls `createCDPSession`?* | 704 | 46 060 | **98.5%** |
+| puppeteer | TypeScript | explore — *structure of the `Page` API* | 5 558 | 28 856 | **80.7%** |
+| knot | Rust | discovery — *how are call intents resolved?* | 747 | 52 577 | **98.6%** |
+| knot | Rust | callers — *who calls `format_references_result`?* | 111 | 18 929 | **99.4%** |
+| knot | Rust | explore — *structure of the graph query module* | 4 911 | 28 855 | **83.0%** |
+| spring-petclinic | Java | endpoints — *every endpoint and its handler* | 725 | 1 277 | **43.2%** |
+| spring-petclinic | Java | endpoints — *who serves `GET /owners/42/pets/7/edit`?* | 78 | 1 277 | **93.9%** |
+| knot | Rust | deps — *which repositories depend on knot?* | 20 | 2 021 | **99.0%** |
+| browser-control-mcp | Rust | deps — *what does it depend on, transitively?* | 33 | 3 065 | **98.9%** |
+| (all) | — | repos — *which repositories are indexed, and what is each?* | 303 | 835 | **63.7%** |
+| **TOTAL** | — | **14 tasks** | **22 320** | **257 326** | **91.3%** |
 
-**≈ 11× fewer tokens** for the same nine questions — 205 000 tokens saved, enough to keep a long refactoring session inside a single context window. Measured with knot 1.15.1 on 2026-11-01, on a clean index.
+**≈ 11.5× fewer tokens** for the fourteen questions — 235 000 tokens saved, enough to keep a long refactoring session inside a single context window. The saving comes from the questions that otherwise mean reading code (`discovery`, `callers`, `explore`: 91.5%, ≈ 12×) and from the cross-repository and route questions (`deps`, an endpoint lookup: 94–99%); the full endpoint catalogue of a small application saves 43%. Measured on 2026-12-20 with the knot CLI built from master (1.31.0 plus the compact `endpoints` answer), against indexes built by knot-server 0.22.0 (knot 1.29.0): spring-ai, puppeteer and spring-petclinic indexed from scratch, the other repositories kept up to date by incremental syncs.
 
 <details>
 <summary><b>Methodology (and how to reproduce it)</b></summary>
@@ -178,21 +183,28 @@ Both sides are measured on the **exact bytes an LLM would receive as tool output
 
 | Task | knot-server/knot side (MCP tool, `knot` CLI) | Read-the-code side |
 |------|-----------|--------------------|
-| `discovery` | `search_hybrid_context` (`knot search "<question>" --output markdown`) | `rg -l <keyword>` (candidate list) **+ full read of the files that actually answer the question** |
-| `callers` | `find_callers` (`knot callers "<symbol>" --output markdown`) | `rg -n "\b<symbol>\b"` **+ full read of the first 5 distinct files with hits** |
-| `explore` | `explore_file` (`knot explore "<file>" --output markdown`) | full read of the file |
+| `discovery` | `search_hybrid_context` (`knot search "<question>" --repo <r> --output markdown`) | `rg -l <keyword>` (candidate list) **+ full read of the files that actually answer the question** |
+| `callers` | `find_callers` (`knot callers "<symbol>" --repo <r> --output markdown`) | `rg -n "\b<symbol>\b"` **+ full read of the first 5 distinct files with hits** |
+| `explore` | `explore_file` (`knot explore "<file>" --repo <r> --output markdown`) | full read of the file |
+| `endpoints` | `list_endpoints` (`knot endpoints [--method M] [--path P] --repo <r> --output markdown`) | `rg -n -A1` over the Spring MVC / JAX-RS mapping annotations (the line after each one names its handler) |
+| `deps` | `list_repo_dependencies` (`knot deps <r> [--reverse] --output markdown`) | reverse: `rg -l <name>` over the build manifests of every checkout; forward: `ls -1` of the checkouts; **+ full read of the manifests that declare the dependencies** |
+| `repos` | `list_repositories` (`knot repos --output markdown`) | `ls -1 <checkout>` and `rg --files <checkout> \| wc -l` for every checkout |
 
 The baseline is deliberately **generous**, so the measured saving is a lower bound:
 
-- greps are restricted to the source files of the language (`-t java`, `-t ts`, `-t rust`) — no changelogs, no generated docs, no `node_modules`;
-- for `discovery` the baseline is given *oracle file selection*: it reads only the files that answer the question, with zero wasted reads;
-- for `callers` it reads at most 5 files, while a rigorous impact analysis would need every file with a textual hit.
+- greps are restricted to the source files of the language (`-t java`, `-t ts`, `-t rust`) — no changelogs, no generated docs, no `node_modules` — and run from the repository root, so they print paths relative to it;
+- for `discovery` the baseline is given *oracle file selection*: it reads only the files that answer the question, with zero wasted reads, and so does `deps`, which reads only the manifests that declare the dependencies;
+- for `callers` it reads at most 5 files, while a rigorous impact analysis would need every file with a textual hit;
+- `endpoints` reads no file at all: on spring-petclinic the grep alone answers, the class-level `@RequestMapping` prefix included;
+- the workspace of `deps` and `repos` holds the 14 public checkouts of the 16 repositories indexed, while knot's `repos` answer lists all 16.
 
-Honest caveats: knot's cost scales with the **number of results**, not with repo size. `callers` answers list the references made from production code and **count** those made from test code (`+N in tests`, knot 1.15.0). Listing them too (`include_tests: true`) costs 16 422 / 773 / 1 003 tokens for the three `callers` rows and brings the total saving to **84.8%**: `ToolCallingManager` has 394 references, 320 of them in tests. The `explore` rows for large files are the least favourable, because signatures plus docstrings are a large fraction of a well-documented file.
+Honest caveats: knot's cost scales with the **number of results**, not with repo size. `callers` answers list the references made from production code and **count** those made from test code (`+N in tests`, knot 1.15.0). Listing them too (`include_tests: true`, CLI `--include-tests`) costs 18 615 / 868 / 1 154 tokens for the three `callers` rows and brings the total saving to **85.1%**: `ToolCallingManager` has 444 references, 358 of them in tests, and `format_references_result` is called mostly by unit tests. The `explore` rows for large files are the least favourable among the code questions, because signatures plus docstrings are a large fraction of a well-documented file.
 
-How the answers shrank on the same snapshots (knot tokens, 9 tasks): 59 579 with knot 1.12.4, 53 806 with 1.14.1 (compact search and explore answers) and 28 373 with 1.15.0 (compact callers answers), all on an incrementally built index that still held the stale entities fixed in knot 1.15.1; 20 266 with 1.15.1 after a clean re-index.
+`list_files` is not in the table because it saves no tokens: a list of files costs about the same however it is printed, and on three directories (a glob of spring-ai's chat-client tests, puppeteer's CDP layer, knot's resolver) its answer cost 14–23% more than `rg --files <dir> | xargs wc -l`. It is a navigation tool: use it for what a grep cannot give, exactly the files that are indexed, the scope for `search_hybrid_context`'s `path`, and entity counts rather than line counts. The endpoint catalogue saves 43% on spring-petclinic, whose 17 routes are literal strings that a grep shows in full. Matching a concrete URL against the route templates is where the grep stops being enough (93.9%), and a service whose paths come from constants or other files would need reads that this baseline does without. `deps` and `repos` answers cost a few tokens per repository.
 
-Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities (commit `b6b5767`), `puppeteer` 1 286 files / 11 733 entities (`08e7b1a`), `knot` 390 files / 5 956 entities (`421b515`). Raw measurements: [`.perf_metrics/token_savings.json`](https://github.com/raultov/knot/blob/master/.perf_metrics/token_savings.json) in the knot repository.
+How the answers shrank on the same snapshots (knot tokens, 9 tasks): 59 579 with knot 1.12.4, 53 806 with 1.14.1 (compact search and explore answers) and 28 373 with 1.15.0 (compact callers answers), all on an incrementally built index that still held the stale entities fixed in knot 1.15.1; 20 266 with 1.15.1 after a clean re-index. The `callers` rows alone went from 29 772 to 4 194 tokens. The 2026-12-19 measurement (21 161 tokens) runs on newer snapshots of the three repositories, which grew (entities: spring-ai +33%, knot +13%, puppeteer +5%): both sides rose (the read-the-code side by 13%, knot's answers by 4%), so it is not a like-for-like comparison with the earlier figures. On 2026-12-20 the greps of the baseline moved to paths relative to the repository root: absolute paths had added 6 082 tokens to the read-the-code side of those nine tasks (254 933 → 248 851), while knot's side stayed at 21 161.
+
+Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (commit `2d24f3c`), `puppeteer` 1 333 files / 12 354 entities (`8b83d9f`), `knot` 432 files / 6 731 entities (`1674e3f`), `spring-petclinic` 64 files / 5 278 entities (`3be767b`); the `deps` rows read `knot-lite` (`73204a3`), `knot-server` (`7f3d76d`), `browser-control-mcp` (`10b3e34`), `cdp-browser-lite` (`1a3e7b0`) and `bidi-browser-lite` (`d152619`). Raw measurements: [`.perf_metrics/token_savings.json`](https://github.com/raultov/knot/blob/master/.perf_metrics/token_savings.json) in the knot repository. To measure your own codebase, point the harness ([`scripts/token_savings_benchmark.py`](https://github.com/raultov/knot/blob/master/scripts/token_savings_benchmark.py)) and its task definitions ([`scripts/token_savings_tasks.json`](https://github.com/raultov/knot/blob/master/scripts/token_savings_tasks.json)) at any repository you have indexed.
 
 </details>
 
@@ -375,9 +387,9 @@ syncs complete before rolling back.
 
 ### 🔍 Code Intelligence Search
 - **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
-- **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. A query starting with `@` (`@CacheEvict`) resolves the name after it, and the methods an annotation or a TypeScript/JavaScript decorator is written on are listed in `references` (knot 1.30.0). Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused.
+- **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. A query starting with `@` (`@CacheEvict`) resolves the name after it, and the methods an annotation or a TypeScript/JavaScript decorator is written on are listed in `references` (knot 1.30.0). Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused. An `http_calls` bucket lists the HTTP client calls (Feign, RestTemplate, WebClient, …; heuristic) that hit those endpoints.
 - **`GET /api/repos/:id/explore?path=...`**: File anatomy inspection. Quickly see all classes, interfaces, methods, and functions in a specific file.
-- **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [...], "diagnostics": {...} | null, "depth": {...}}`. When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with the `list_repo_dependencies` MCP tool. Depth clamping is surfaced explicitly in `depth`.
+- **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [{"repo_name": "mid", "depth": 1, "via": null}, {"repo_name": "lib", "depth": 2, "via": "mid"}], "diagnostics": {...} | null, "depth": {...}}`. The `dependencies` field is a flat array listing each reachable repository once on its shortest path, with `depth` (hops from the queried repository, starting at 1) and `via` (`null` for direct dependencies, or the parent repository on the shortest path for transitive ones; knot 1.32.0). In MCP `list_repo_dependencies`, transitive dependencies render nested under the repository they come through. When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with `list_repo_dependencies`. Depth clamping is surfaced explicitly in `depth`.
 
 These per-repo routes, `deps` aside, answer `404` for an id that is not registered, even
 when entities of it are still in the databases (a job that ran on after a `DELETE`).
@@ -554,9 +566,9 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 make check                                  # Run all local quality gates (fmt, clippy, test, dupes)
 
 # Or run gates individually:
-cargo clippy --all-targets -- -D warnings  # Must pass
+cargo clippy --all-targets --all-features -- -D warnings  # Must pass
 cargo fmt -- --check                        # Must pass
-cargo test --all-targets                    # Run unit tests
+cargo test --all-targets --all-features    # Run unit tests
 cargo dupes check                           # Code duplication check
 ```
 
@@ -914,9 +926,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, replace `latest` with the version tag:
+For a specific version, use the release tag in the URL (e.g. `v0.23.0`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.23.0/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
@@ -1486,7 +1498,7 @@ databases off the network.
 
 ```bash
 docker run --network host \
-  -v ${HOME}/.ssh:/root/.ssh:ro \
+  -v ${HOME}/.ssh:/tmp/ssh_keys:ro \
   -e KNOT_SERVER_RAYON_THREADS=2 \
   -e KNOT_SERVER_BATCH_SIZE=16 \
   -e KNOT_SERVER_INGEST_CONCURRENCY=1 \
@@ -1631,6 +1643,8 @@ When enabled, `knot-server` automatically instruments:
 - W3C `traceparent` context propagation across service boundaries
 
 ---
+
+## 🚦 Walkthrough with `curl`
 
 Here is an end-to-end example of managing a repository with `knot-server` using `curl`:
 
@@ -1790,7 +1804,7 @@ services:
       # - KNOT_SERVER_INGEST_CONCURRENCY=1
     volumes:
       - knot_shared_workspace:/var/lib/knot/repos
-      - ~/.ssh:/root/.ssh:ro
+      - ~/.ssh:/tmp/ssh_keys:ro
     deploy:
       replicas: 3
     depends_on:
@@ -1910,11 +1924,10 @@ the file until it is restored, or deleted, and no job deletes an index on its ac
 
 ## 🗺️ Roadmap
 
-    - Language support in the knot library: Java, Kotlin, JavaScript, TypeScript, Rust, Python, and Varnish have been refined and are polished for production use. Groovy has received significant improvements in v1.5.6 (property accessor synthesis, parser/Javadoc hardening); further refinement is planned to complete verified coverage of the JVM family. C# has been recently added: knot-server categorises every C# declaration kind so C# repositories render correctly in the graph overview. C/C++ follows as the most widely used languages still pending deep verification.
+- Language support in the knot library: Java, Kotlin, JavaScript, TypeScript, Rust, Python, Groovy, C#, C/C++ and Varnish are indexed, with call resolution refined release by release (see knot's [CHANGELOG](https://github.com/raultov/knot/blob/master/CHANGELOG.md)). Go and Ruby are on knot's roadmap.
 - Implement language-based color coding in the `/graph` view to distinguish nodes by programming language.
-- Resolve cross-file aliases for JavaScript and TypeScript (`require`, `import`): when a local alias shadows an imported entity, graph relationships should resolve to the original definition rather than the alias constant. Python alias resolution to follow. 
-  See PR2 plan in the knot repository.
-- After alias resolution: add a dedicated `TypeScriptModule` entity kind for synthetic `<module>` entities generated by re-export-only files, with its own color and filter toggle in `/graph`.
+- Bind JavaScript and TypeScript calls through a package import or a path alias (`@/utils`) to the imported definition: since knot 1.27.0–1.28.0 calls through relative and renamed imports do, the rest still bind by name.
+- Add a dedicated `TypeScriptModule` entity kind for synthetic `<module>` entities generated by re-export-only files, with its own color and filter toggle in `/graph`.
 - Add a HELP section in the `/graph` viewer to assist users in understanding the graph visualization.
 
 ---

@@ -525,7 +525,7 @@ pub async fn explore_handler(
         (status = 400, description = "Missing or invalid query parameter", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
-    description = "Cross-repository dependency lookup. Returns an object with dependencies array, depth report, and diagnostic details when empty.",
+    description = "Cross-repository dependency lookup. Returns an object with a flat dependencies array (each row carries `repo_name`, `depth`, and `via` — `null` when direct), depth report, and diagnostic details when empty.",
 )]
 #[tracing::instrument(
     name = "deps",
@@ -549,7 +549,18 @@ pub async fn deps_handler(
 
     match knot::cli_tools::run_deps(&id, effective_depth, reverse, &state.graph_db).await {
         Ok(value) => {
-            let diagnostics = if value.as_array().is_some_and(|a| a.is_empty()) {
+            let dependencies = match super::deps_response::extract_dependency_rows(value) {
+                Ok(rows) => rows,
+                Err(msg) => {
+                    tracing::error!("Unexpected deps payload shape for repo '{id}': {msg}");
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Deps lookup returned an unrecognized payload: {msg}"),
+                    );
+                }
+            };
+
+            let diagnostics = if dependencies.is_empty() {
                 match knot::cli_tools::collect_deps_diagnostics(&id, reverse, &state.graph_db).await
                 {
                     Ok(diag) => Some(diag),
@@ -563,7 +574,7 @@ pub async fn deps_handler(
             };
 
             let body = super::deps_response::build_deps_response(
-                value,
+                dependencies,
                 diagnostics.as_ref(),
                 reverse,
                 requested_depth,
