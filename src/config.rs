@@ -137,11 +137,23 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_QUEUE_CAPACITY",
         default_value_t = 16,
-        value_parser = at_least_one::<usize>("KNOT_SERVER_QUEUE_CAPACITY")
+        value_parser = one_to(
+            "KNOT_SERVER_QUEUE_CAPACITY",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )
     )]
     pub queue_capacity: usize,
 
-    #[arg(long, env = "KNOT_SERVER_METRICS_ENABLED", default_value_t = true)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_METRICS_ENABLED",
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = false,
+        help = "Serve Prometheus metrics at /metrics"
+    )]
     pub metrics_enabled: bool,
 
     #[arg(
@@ -198,7 +210,10 @@ pub struct ServerConfig {
         long,
         env = "KNOT_SERVER_LOG_BUFFER_LINES",
         default_value_t = crate::log_buffer::DEFAULT_BUFFER_LINES,
-        value_parser = at_least_one::<usize>("KNOT_SERVER_LOG_BUFFER_LINES")
+        value_parser = one_to(
+            "KNOT_SERVER_LOG_BUFFER_LINES",
+            crate::log_buffer::MAX_BUFFER_LINES
+        )
     )]
     pub log_buffer_lines: usize,
 }
@@ -222,7 +237,8 @@ fn at_least_one<T: TryFrom<u64>>(
 
 /// [`at_least_one`] up to `max`: knot refuses a batch size, an ingest
 /// concurrency or a number of Rayon threads its pipeline cannot hold, and
-/// every job would fail (knot#139, knot#145).
+/// every job would fail (knot#139, knot#145); a queue or a log buffer larger
+/// than can be allocated would panic at startup (issue #75).
 fn one_to(
     env: &'static str,
     max: usize,
@@ -497,6 +513,14 @@ mod tests {
         assert!(parse_args(&[]).metrics_enabled);
     }
 
+    /// Issue #78: the flag takes a value, and still works without one.
+    #[test]
+    fn test_metrics_can_be_disabled() {
+        assert!(!parse_args(&["--metrics-enabled=false"]).metrics_enabled);
+        assert!(!parse_args(&["--metrics-enabled", "false"]).metrics_enabled);
+        assert!(parse_args(&["--metrics-enabled"]).metrics_enabled);
+    }
+
     #[test]
     fn test_mcp_enabled_default_true() {
         assert!(parse_args(&[]).mcp_enabled);
@@ -629,9 +653,10 @@ mod tests {
     /// knot 1.27.0 (knot#139) refuses a batch size or an ingest concurrency
     /// above what its pipeline holds, and knot 1.28.0 (knot#145) a number of
     /// Rayon threads of 0, which hung the run, or above what a pool runs: the
-    /// server refuses them at startup.
+    /// server refuses them at startup. Issue #75: so it does a queue or a log
+    /// buffer it cannot allocate.
     #[test]
-    fn test_run_limits_have_knots_bounds() {
+    fn test_sizes_have_an_upper_bound() {
         for (flag, env, max) in [
             (
                 "batch-size",
@@ -647,6 +672,16 @@ mod tests {
                 "rayon-threads",
                 "KNOT_SERVER_RAYON_THREADS",
                 knot::config::max_rayon_threads(),
+            ),
+            (
+                "queue-capacity",
+                "KNOT_SERVER_QUEUE_CAPACITY",
+                tokio::sync::Semaphore::MAX_PERMITS,
+            ),
+            (
+                "log-buffer-lines",
+                "KNOT_SERVER_LOG_BUFFER_LINES",
+                crate::log_buffer::MAX_BUFFER_LINES,
             ),
         ] {
             let parse = |value: usize| {
