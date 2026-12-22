@@ -1919,6 +1919,7 @@ dependencies = [
  "opentelemetry_sdk",
  "rayon",
  "rust-mcp-sdk",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

@@ -1,8 +1,17 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
+use crate::git_process;
 use crate::models::RepoEntry;
+
+/// How long the check before a fresh clone and the change check wait for
+/// `git ls-remote` (issues #57, #73).
+const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a clone or a fetch may go without any progress (issue #73).
+const TRANSFER_MAX_SILENCE: Duration = Duration::from_secs(600);
 
 pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
     let local_path = Path::new(&repo.local_path);
@@ -28,8 +37,8 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Cloning {} to {}", repo.url, repo.local_path);
 
-    let mut cmd = Command::new("git");
-    cmd.arg("clone")
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["clone", "--progress"])
         .arg("--branch")
         .arg(&repo.branch)
         .arg("--")
@@ -38,11 +47,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 
     // For HTTPS auth, we'd set GIT_ASKPASS or credential helper
     // This is done in a future phase (Phase 4/5 credential management)
-    let status = tokio::task::spawn_blocking(move || cmd.status()).await??;
-
-    if !status.success() {
-        anyhow::bail!("git clone failed with exit code: {:?}", status.code());
-    }
+    git_process::run(&mut cmd, "git clone", Some(TRANSFER_MAX_SILENCE)).await?;
 
     tracing::info!("Clone of {} completed", repo.id);
     Ok(())
@@ -52,26 +57,53 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 /// tag, like `git clone --branch`) without touching the local checkout. The
 /// worker runs it before wiping a repository for a fresh clone.
 pub async fn check_remote_reachable(repo: &RepoEntry) -> anyhow::Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.args(["ls-remote", "--exit-code", "--"])
-        .arg(&repo.url)
-        .arg(format!("refs/heads/{}", repo.branch))
-        .arg(format!("refs/tags/{}", repo.branch));
-
-    let output = tokio::task::spawn_blocking(move || cmd.output()).await??;
-    if output.status.success() {
-        return Ok(());
-    }
-    // `--exit-code` exits with 2 when the remote answered but no ref matched.
-    if output.status.code() == Some(2) {
-        anyhow::bail!("branch '{}' not found in {}", repo.branch, repo.url);
-    }
-    anyhow::bail!(
+    let refs = [
+        format!("refs/heads/{}", repo.branch),
+        format!("refs/tags/{}", repo.branch),
+    ];
+    let output = ls_remote(repo, &refs).await?;
+    anyhow::ensure!(
+        output.status.success(),
         "source {} is unreachable (git ls-remote exit code {:?}): {}",
         repo.url,
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(())
+}
+
+/// `git ls-remote` of `refs` in `repo.url`, which never prompts for
+/// credentials and gives up after [`LS_REMOTE_TIMEOUT`], or on a transfer
+/// slower than 1 KB/s for 20 s. Fails when the remote has none of `refs`; any
+/// other failure of git is in the output's status.
+async fn ls_remote(repo: &RepoEntry, refs: &[String]) -> anyhow::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=20",
+    ])
+    .args(["ls-remote", "--exit-code", "--"])
+    .arg(&repo.url)
+    .args(refs);
+    let output = git_process::output_within(&mut cmd, LS_REMOTE_TIMEOUT)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "git ls-remote {} gave no answer within {}s",
+                repo.url,
+                LS_REMOTE_TIMEOUT.as_secs()
+            )
+        })?;
+    // `--exit-code` exits with 2 when the remote answered but no ref matched.
+    anyhow::ensure!(
+        output.status.code() != Some(2),
+        "branch '{}' not found in {}",
+        repo.branch,
+        repo.url
+    );
+    Ok(output)
 }
 
 pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
@@ -96,43 +128,22 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
     })
     .await?;
 
-    let fetch_status = tokio::task::spawn_blocking({
-        let local = local.clone();
-        let refspec = tracked.refspec.clone();
-        move || {
-            Command::new("git")
-                .args(["fetch", "origin", &refspec])
-                .current_dir(&local)
-                .status()
-        }
-    })
-    .await??;
+    let mut fetch = tokio::process::Command::new("git");
+    fetch
+        .args(["fetch", "--progress", "origin", &tracked.refspec])
+        .current_dir(&local);
+    git_process::run(&mut fetch, "git fetch", Some(TRANSFER_MAX_SILENCE)).await?;
 
-    if !fetch_status.success() {
-        anyhow::bail!("git fetch failed with exit code: {:?}", fetch_status.code());
-    }
-
-    let reset_status = tokio::task::spawn_blocking({
-        let local = local.clone();
-        move || {
-            Command::new("git")
-                .args(["reset", "--hard", &tracked.local_ref])
-                .current_dir(&local)
-                .status()
-        }
-    })
-    .await??;
-
-    if !reset_status.success() {
-        anyhow::bail!("git reset failed with exit code: {:?}", reset_status.code());
-    }
+    // Silent however long it takes, so its silence says nothing.
+    let mut reset = tokio::process::Command::new("git");
+    reset
+        .args(["reset", "--hard", &tracked.local_ref])
+        .current_dir(&local);
+    git_process::run(&mut reset, "git reset", None).await?;
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
 }
-
-/// How long the change check waits for `git ls-remote` (issue #57).
-const LS_REMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The commit the checkout at `local_path` is at.
 pub async fn checkout_revision(local_path: &str) -> anyhow::Result<String> {
@@ -152,43 +163,14 @@ pub async fn checkout_revision(local_path: &str) -> anyhow::Result<String> {
 /// The commit `repo.branch` names in `repo.url` now, as a pull would check
 /// it out: the ref the checkout tracks ([`TrackedRef`]), or without a
 /// checkout the branch when the remote has one, otherwise the tag, peeled to
-/// its commit. Asks the remote without touching the checkout, never prompts
-/// for credentials, and gives up on a transfer slower than 1 KB/s for 20 s.
+/// its commit. Asks the remote ([`ls_remote`]) without touching the checkout.
 pub async fn remote_revision(repo: &RepoEntry) -> anyhow::Result<String> {
     let branch = format!("refs/heads/{}", repo.branch);
     let tag = format!("refs/tags/{}", repo.branch);
     // The peeled line of an annotated tag is only listed when asked for.
     let peeled = format!("{tag}^{{}}");
     let tracks_tag = tracked_kind_of(repo).await == Some(TrackedKind::Tag);
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args([
-        "-c",
-        "http.lowSpeedLimit=1000",
-        "-c",
-        "http.lowSpeedTime=20",
-    ])
-    .args(["ls-remote", "--exit-code", "--"])
-    .arg(&repo.url)
-    .args([&branch, &tag, &peeled])
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .stdin(std::process::Stdio::null())
-    .kill_on_drop(true);
-    let output = tokio::time::timeout(LS_REMOTE_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "git ls-remote {} gave no answer within {}s",
-                repo.url,
-                LS_REMOTE_TIMEOUT.as_secs()
-            )
-        })??;
-    // `--exit-code` exits with 2 when the remote answered but no ref matched.
-    anyhow::ensure!(
-        output.status.code() != Some(2),
-        "branch '{}' not found in {}",
-        repo.branch,
-        repo.url
-    );
+    let output = ls_remote(repo, &[branch.clone(), tag.clone(), peeled]).await?;
     anyhow::ensure!(
         output.status.success(),
         "git ls-remote {} failed (exit code {:?}): {}",
@@ -571,6 +553,30 @@ mod tests {
         repo.url = dir.path().join("missing").to_string_lossy().into_owned();
         let err = remote_revision(&repo).await.unwrap_err().to_string();
         assert!(err.contains("git ls-remote"), "{err}");
+    }
+
+    /// Issue #76: a remote asking for credentials fails the check at once,
+    /// with git's reason.
+    #[tokio::test]
+    async fn test_a_remote_asking_for_credentials_is_an_error() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/private.git", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 4096]).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let dir = TempDir::new().unwrap();
+        let repo = create_test_repo_entry("private", url, &dir.path().join("private"));
+        let err = check_remote_reachable(&repo).await.unwrap_err();
+        assert!(err.to_string().contains("unreachable"), "{err:#}");
     }
 
     #[tokio::test]
