@@ -10,10 +10,10 @@ pub struct DepsResponse {
     /// `repo_name`, `depth` (hops from the queried repository, starting at 1), and
     /// `via` (`null` for direct dependencies, or the parent repository on the shortest
     /// path for transitive ones), e.g.
-    /// `[{"repo_name": "mid", "depth": 1, "via": null}, {"repo_name": "lib", "depth": 2, "via": "mid"}]`.
+    /// `[{"repo_name": "lib", "depth": 2, "via": "mid"}, {"repo_name": "mid", "depth": 1, "via": null}]`.
     #[schema(example = json!([
-        {"repo_name": "mid", "depth": 1, "via": null},
-        {"repo_name": "lib", "depth": 2, "via": "mid"}
+        {"repo_name": "lib", "depth": 2, "via": "mid"},
+        {"repo_name": "mid", "depth": 1, "via": null}
     ]))]
     pub dependencies: Vec<serde_json::Value>,
     /// Diagnostic details explaining why an empty result set occurred, or `null` when dependencies were found.
@@ -646,9 +646,12 @@ mod tests {
         assert!(description.contains("via"), "description: {description}");
         let example = deps_prop["example"].as_array().expect("example array");
         assert_eq!(example.len(), 2);
-        assert_eq!(example[0]["depth"], 1);
-        assert!(example[0]["via"].is_null());
-        assert_eq!(example[1]["depth"], 2);
-        assert_eq!(example[1]["via"], "mid");
+        // Ordered by repository name, as the description says (issue #72).
+        assert_eq!(example[0]["repo_name"], "lib");
+        assert_eq!(example[0]["depth"], 2);
+        assert_eq!(example[0]["via"], "mid");
+        assert_eq!(example[1]["repo_name"], "mid");
+        assert_eq!(example[1]["depth"], 1);
+        assert!(example[1]["via"].is_null());
     }
 }

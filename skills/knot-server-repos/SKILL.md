@@ -151,7 +151,7 @@ Read `last_error` first. Common causes:
 | `could not read Username` | Private repo registered with `https://`: re-register with the SSH URL. |
 | `Permission denied (publickey)` / `Host key verification failed` | The server's SSH key or `known_hosts` is missing or not authorised for that repo. |
 | `branch 'X' not found` | Re-register with the right `branch`. |
-| `is unreachable` | Network, DNS or a wrong URL. A previously indexed repo keeps its index. |
+| `is unreachable` / `gave no answer within 30s` | Network, DNS, a wrong URL or a host that never replies. A previously indexed repo keeps its index. |
 | `local source path ... does not exist` | The local path was moved or is not mounted in the container. |
 | an embedding model / dimension mismatch | The index was built with another model; see the `knot-server-ops` skill. |
 

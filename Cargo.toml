@@ -46,7 +46,7 @@ lto = "thin"
 ort-load-dynamic = ["knot/ort-load-dynamic"]
 
 [dependencies]
-knot = "1.32.0"
+knot = "1.33.0"
 rust-mcp-sdk = "1.1"
 ignore = "0.4"
 same-file = "1"
@@ -74,6 +74,9 @@ opentelemetry = "0.32"
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic"] }
 tracing-opentelemetry = "0.33"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"

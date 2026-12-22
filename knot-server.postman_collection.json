@@ -647,7 +647,7 @@
             }
           ]
         },
-        "description": "Cross-repository dependencies (knot 1.32.0). Returns a flat `dependencies` array where each row carries `repo_name`, `depth` (hops from the queried repo), and `via` (`null` when direct, or the parent repo on the shortest path), e.g. `{\"dependencies\": [{\"repo_name\": \"mid\", \"depth\": 1, \"via\": null}, {\"repo_name\": \"lib\", \"depth\": 2, \"via\": \"mid\"}], \"diagnostics\": null, \"depth\": {\"requested\": 3, \"effective\": 3, \"clamped\": false, \"ceiling\": 10}}`."
+        "description": "Cross-repository dependencies (knot 1.32.0). Returns a flat `dependencies` array where each row carries `repo_name`, `depth` (hops from the queried repo), and `via` (`null` when direct, or the parent repo on the shortest path), e.g. `{\"dependencies\": [{\"repo_name\": \"lib\", \"depth\": 2, \"via\": \"mid\"}, {\"repo_name\": \"mid\", \"depth\": 1, \"via\": null}], \"diagnostics\": null, \"depth\": {\"requested\": 3, \"effective\": 3, \"clamped\": false, \"ceiling\": 10}}`."
       },
       "response": [
         {

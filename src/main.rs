@@ -3,6 +3,7 @@ mod cleanup;
 mod config;
 mod fs_utils;
 mod git;
+mod git_process;
 mod handlers;
 mod jobs;
 mod local_sync;

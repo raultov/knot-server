@@ -32,6 +32,10 @@ use utoipa::ToSchema;
 /// Ring buffer size when `KNOT_SERVER_LOG_BUFFER_LINES` is not set.
 pub const DEFAULT_BUFFER_LINES: usize = 2000;
 
+/// Most lines the buffer may be set to keep (issue #75): its memory is
+/// reserved at startup, and lines are usually a few hundred bytes.
+pub const MAX_BUFFER_LINES: usize = 1_000_000;
+
 /// Live lines a slow SSE subscriber may fall behind before it skips ahead.
 const BROADCAST_CAPACITY: usize = 1024;
 
