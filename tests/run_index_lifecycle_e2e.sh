@@ -2,7 +2,8 @@
 # E2E index lifecycle tests for knot-server: how registrations and syncs
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
 # knot 1.22.0, issue #36; knot 1.23.0; knot 1.25.0, issue #54), and what the
-# server makes of it (issues #28-#31, #34, #35, #37-#39, #41-#44, #52).
+# server makes of it (issues #28-#31, #34, #35, #37-#39, #41-#44, #52,
+# #73-#77).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -49,7 +50,8 @@
 #   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
 #      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
 #      naming the variable (#35), and so does BATCH_SIZE or INGEST_CONCURRENCY
-#      over knot's maximum (knot 1.27.0, knot#139).
+#      over knot's maximum (knot 1.27.0, knot#139), or QUEUE_CAPACITY or
+#      LOG_BUFFER_LINES over what the server can allocate (#75).
 #   T. A local source at <workspace>/<id> (a working tree or a bare
 #      repository), or inside it, is rejected with 400 and left in place
 #      (#37).
@@ -105,7 +107,7 @@
 #      and a file replaced by a symlink; the index follows it (#64-#66).
 #  AL. Callers of a Java annotation (@CacheEvict) list the method it is
 #      written on, not an unannotated one, and the index is built by knot
-#      1.32.0 (knot#161, #70, #71).
+#      1.33.0 (knot#161, #70, #71).
 #  AM. Transitive Cargo chain app -> mid -> lib at max_depth=2: REST /deps
 #      returns flat rows carrying depth and via, MCP list_repo_dependencies
 #      nests transitive deps under their parent, reverse traversal matches on
@@ -117,6 +119,13 @@
 #  AK. On a ninth server ingesting one entity per batch, a registration over
 #      an emptied repos.json answers 500 and leaves it as it is; the running
 #      job of another repository keeps its entities and local dir (#67).
+#  AN. A file deleted by one sync and restored by a later one gets back the
+#      CALLS of the unchanged file that uses it (knot 1.33.0, knot#182).
+#  AO. On a tenth server, a registration whose remote never answers ends in
+#      error within a minute and the repository queued behind it is indexed
+#      (#73); one whose remote asks for credentials ends in error naming the
+#      cause (#76); and SIGTERM stops the server within 10 s while a git
+#      waits on the silent remote, leaving no git behind (#74, #77).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1020,8 +1029,10 @@ for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER
 done
 # knot 1.27.0 (knot#139) and 1.28.0 (knot#145): one above knot's maximum would
 # fail every job. A Rayon pool runs at most 65535 threads on 64-bit targets.
+# #75: a queue or log buffer too large to allocate panicked.
 for OVER in KNOT_SERVER_BATCH_SIZE=576460752303423488 KNOT_SERVER_INGEST_CONCURRENCY=2305843009213693952 \
-    KNOT_SERVER_RAYON_THREADS=65536; do
+    KNOT_SERVER_RAYON_THREADS=65536 KNOT_SERVER_QUEUE_CAPACITY=2305843009213693952 \
+    KNOT_SERVER_LOG_BUFFER_LINES=1000001; do
     VAR=${OVER%%=*}
     OVER_LOG="$SUITE_DIR/over-$VAR.log"
     OVER_EXIT=0
@@ -1819,7 +1830,7 @@ if [ "$(register_repo "$AN")" = annotcallers ] && wait_indexed annotcallers; the
     AN_METHODS=$(curl -sf --max-time 60 "$BASE_URL/api/repos/annotcallers/callers?entity=%40CacheEvict" |
         jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')
     expect "$AN_METHODS" = annotatedEvict "callers of @CacheEvict list the annotated method, not the control"
-    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.32.0 "knot 1.32.0 built the index"
+    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.33.0 "knot 1.33.0 built the index"
 else
     fail "the repository with an annotation is indexed"
 fi
@@ -1916,6 +1927,116 @@ if [ "$(register_repo "$FIXTURE_DIR/depschain-lib")" = depschain-lib ] && wait_i
 else
     fail "the depschain-lib/mid/app repositories are indexed"
 fi
+
+# ── Test AN: a deleted file restored by a later sync (knot 1.33.0, knot#182) ──
+echo -e "\n${CYAN}Test AN: a file deleted by one sync and restored by a later one gets its callers back${NC}"
+LE="$FIXTURE_DIR/lostedge"
+mkdir -p "$LE/src/main/java/qa/le"
+printf 'package qa.le;\n\npublic class Util {\n    public static int leRun() { return 1; }\n}\n' \
+    > "$LE/src/main/java/qa/le/Util.java"
+printf 'package qa.le;\n\npublic class App {\n    public int leGo() { return Util.leRun(); }\n}\n' \
+    > "$LE/src/main/java/qa/le/App.java"
+le_calls() {
+    neo4j_query_value "MATCH (:Entity {repo_name: 'lostedge', name: 'leGo'})-[:CALLS]->(:Entity {repo_name: 'lostedge', name: 'leRun'}) RETURN count(*)"
+}
+if [ "$(register_repo "$LE")" = lostedge ] && wait_indexed lostedge; then
+    expect "$(le_calls)" = 1 "leGo calls leRun"
+    mv "$LE/src/main/java/qa/le/Util.java" "$FIXTURE_DIR/Util.java.kept"
+    sync_and_wait lostedge || fail "the sync after the deletion completes"
+    expect "$(neo4j_entity_count lostedge leRun)" = 0 "the deleted file's method is gone"
+    mv "$FIXTURE_DIR/Util.java.kept" "$LE/src/main/java/qa/le/Util.java"
+    sync_and_wait lostedge || fail "the sync after the restoration completes"
+    expect "$(le_calls)" = 1 "leGo calls leRun again once the file is back"
+else
+    fail "the repository of the deleted file is indexed"
+fi
+
+# ── Test AO: remotes that never answer or ask for credentials (#73, #74, #76, #77) ──
+echo -e "\n${CYAN}Test AO: a silent remote holds up neither the queue nor SIGTERM, and one asking for credentials is an error${NC}"
+SR_WS="$FIXTURE_DIR/ws-silent"
+SR_PORT=$((SERVER_PORT + 20))
+mkdir -p "$SR_WS"
+ln -s /tmp/fastembed_cache_shared "$SR_WS/fastembed_cache"
+make_tree "$FIXTURE_DIR/behindsilent" behind_silent_fn
+# Accepts connections on SR_PORT and never answers; answers 401 on SR_PORT + 1.
+cat > "$SUITE_DIR/remotes.py" <<'PY'
+import http.server, socket, sys, threading
+
+port = int(sys.argv[1])
+
+
+class Private(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", "Basic realm=e2e")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+private = http.server.ThreadingHTTPServer(("127.0.0.1", port + 1), Private)
+threading.Thread(target=private.serve_forever, daemon=True).start()
+silent = socket.create_server(("127.0.0.1", port))
+held = []
+while True:
+    held.append(silent.accept()[0])
+PY
+python3 "$SUITE_DIR/remotes.py" "$SR_PORT" &
+REMOTES_PID=$!
+register_url() {
+    register_json "$(jq -n --arg url "$1" '{url: $url, branch: "main"}')"
+}
+if start_side_server $((SERVER_PORT + 10)) "$FIXTURE_DIR" "$SR_WS" "$SUITE_DIR/side-silent.log"; then
+    register_url "http://127.0.0.1:$SR_PORT/silentone.git" >/dev/null
+    if [ "$(register_repo "$FIXTURE_DIR/behindsilent")" = behindsilent ] && wait_indexed behindsilent; then
+        pass "the repository queued behind a silent remote is indexed"
+    else
+        fail "the repository queued behind a silent remote is indexed"
+    fi
+    expect "$(repo_field silentone status)" = error "the registration of the silent remote ends in error"
+    case "$(repo_field silentone last_error)" in
+        *"gave no answer within 30s"* | *"unreachable"*) pass "its last_error says the remote did not answer" ;;
+        *) fail "its last_error says the remote did not answer (got: $(repo_field silentone last_error))" ;;
+    esac
+    register_url "http://127.0.0.1:$((SR_PORT + 1))/private.git" >/dev/null
+    wait_status private error || true
+    case "$(repo_field private last_error)" in
+        *"could not read Username"*) pass "a remote asking for credentials ends in an error saying so" ;;
+        *) fail "a remote asking for credentials ends in an error saying so (got: $(repo_field private last_error))" ;;
+    esac
+    register_url "http://127.0.0.1:$SR_PORT/silenttwo.git" >/dev/null
+    for _ in $(seq 1 40); do
+        pgrep -f "127.0.0.1:$SR_PORT/silenttwo" >/dev/null && break
+        sleep 0.25
+    done
+    if pgrep -f "127.0.0.1:$SR_PORT/silenttwo" >/dev/null; then
+        pass "a git waits on the silent remote"
+    else
+        fail "a git waits on the silent remote"
+    fi
+    kill -TERM "$SIDE_PID"
+    STOPPED=no
+    for _ in $(seq 1 40); do
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            STOPPED=yes
+            break
+        fi
+        sleep 0.25
+    done
+    expect "$STOPPED" = yes "the server exits within 10 s of SIGTERM meanwhile"
+    if pgrep -f "127.0.0.1:$SR_PORT/silenttwo" >/dev/null; then
+        fail "no git is left behind"
+        pkill -9 -f "127.0.0.1:$SR_PORT/silenttwo" || true
+    else
+        pass "no git is left behind"
+    fi
+else
+    fail "the server for the silent remote starts"
+fi
+kill "$REMOTES_PID" 2>/dev/null || true
+stop_side_server
 
 # ── Test AJ: a local library's sync left queued at a restart (#69) ──
 echo -e "\n${CYAN}Test AJ: a local library's sync left queued at a restart keeps the calls other repositories make into it${NC}"
@@ -2123,6 +2244,8 @@ echo "  - A working tree re-registered as its own .git, and back, keeps the inde
 echo "  - A local mirror follows .knot* deletions, nested .gitignore files and type changes"
 echo "  - Callers of a Java annotation list the methods it is written on"
 echo "  - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics"
+echo "  - A file restored by a later sync gets its unchanged callers back"
+echo "  - A silent remote, or one asking for credentials, ends in error and stops neither the queue nor SIGTERM"
 echo "  - A local library's sync left queued at a restart keeps its consumers' calls"
 echo "  - A registration over an emptied registry is refused and deletes nothing"
 echo "  - SIGTERM stops the server while a log stream client is connected"
