@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.25.0] - 2026-12-22
+
+### Changed
+- **knot 1.33.0**, from 1.32.0 ([release notes](https://github.com/raultov/knot/releases/tag/v1.33.0)):
+  - knot#176, knot#182: a declaration moved to another file keeps its callers on an incremental sync, and a file deleted by one sync and restored by a later one gets its unchanged callers back, those of other repositories included.
+  - knot#183–#186 (`deps`): a root `build.gradle` takes the name of its `settings.gradle`, more Gradle dependency notations are read, a declared dependency is matched within its own ecosystem, and a repository whose `pom.xml` is gone or changed loses the edges of the consumers that no longer resolve to it.
+  - knot#178 (C#), knot#187 (Python), knot#190 (HTTP clients): variables are typed by scope, a metaclass or type argument is no longer a base class, and a client path built from another file's constant resolves.
+  - knot#177, knot#179–#181: a small React repository is no longer reported as JavaScript, homonyms of two repositories keep separate callers, `Max(int?)` and `Max(int)` resolve apart, and an exact `explore` path is not reported as ambiguous.
+
+  knot#177, #179–#181 apply to an existing index at once, #185 and #186 from the next sync of the repository. The entities and edges of #178, #183, #184, #187 and #190 appear on a clean sync, or on the next sync that re-parses the file; edges lost by an earlier version come back with a clean sync only. In a cluster, upgrade every node first.
+- A failed `git clone`, `git fetch` or `git reset` reports git's own message in `last_error`, not only its exit code.
+
+### Fixed
+- **A remote that accepts the connection and never answers held the worker for ever** ([#73](https://github.com/raultov/knot-server/issues/73)), and every repository queued behind it. The check before a fresh clone now gives up after 30 s, like the change check, and a clone or fetch once it makes no progress for 10 minutes; the job ends in `error`.
+- **`SIGTERM` did not stop the server while git waited on a silent remote** ([#77](https://github.com/raultov/knot-server/issues/77)). A git still running at shutdown is now terminated, with the helpers it started.
+- **Each change check that timed out left `git-upload-pack` processes behind** ([#74](https://github.com/raultov/knot-server/issues/74)). git runs in a process group of its own, which is ended as a whole.
+- **A server run from a terminal prompted there for the credentials of an `https://` URL**, and the job never ended ([#76](https://github.com/raultov/knot-server/issues/76)). No git command of a job prompts any more: the registration fails with `could not read Username`. An unknown SSH host key cannot be accepted on the terminal either: add it to `known_hosts`.
+- **A huge `KNOT_SERVER_QUEUE_CAPACITY` or `KNOT_SERVER_LOG_BUFFER_LINES` panicked at startup** ([#75](https://github.com/raultov/knot-server/issues/75)). Values above what the queue can hold, or above 1,000,000 log lines, now exit with code 2 and an error naming the variable.
+- **`--metrics-enabled=false` was refused** ([#78](https://github.com/raultov/knot-server/issues/78)). The flag takes an optional `true` or `false`, like `--mcp-enabled`.
+
+### Docs
+- The `/deps` examples of the OpenAPI schema, the Postman collection and the README list rows by repository name, as the server returns them ([#72](https://github.com/raultov/knot-server/issues/72)).
+
+### Tests
+- Lifecycle Test AN (a deleted file restored by a later sync), Test AO (silent remotes, credentials, `SIGTERM`), and the upper bounds of #75 in Test R. Unit tests cover the end of git's helpers on a timeout and on a runtime shutdown.
+
 ## [0.24.0] - 2026-12-20
 
 ### Changed

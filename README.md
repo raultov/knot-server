@@ -143,7 +143,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   `list_files` or `list_endpoints` answer names the repository once above its table. These need no
 >   re-index.
 >
-> ⚠️ **Upgrading to knot 1.33.0 — callers kept across moves, Gradle and Maven `deps`, stalled remotes.**
+> ⚠️ **Upgrading to v0.25.0 (knot 1.33.0) — callers kept across moves, Gradle and Maven `deps`, stalled remotes.**
 > - A declaration moved to another file keeps its callers, and a file deleted by one sync and restored
 >   by a later one gets them back. Edges lost before the upgrade were not recorded: a
 >   [clean sync](#-clean-sync) brings them back.
@@ -941,9 +941,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.24.0`):
+For a specific version, use the release tag in the URL (e.g. `v0.25.0`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.24.0/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.25.0/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
