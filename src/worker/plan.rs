@@ -6,7 +6,7 @@ use crate::models::{IndexJob, RepoEntry};
 pub(crate) enum GitAction {
     /// Remote repo, start from a clean directory (`git clone`).
     FreshClone,
-    /// Remote repo with an existing `.git`, incremental `git fetch`/reset.
+    /// Remote repo with a checkout, incremental `git fetch`/reset.
     Pull,
     /// Local working-tree source, mirror it into the workspace.
     LocalSync,
@@ -31,12 +31,13 @@ pub(crate) struct JobPlan {
 /// Semantics (design doc §2.2):
 /// - `Clone` means "start from scratch": always wipe, then fresh-clone (or
 ///   local-sync for a local source).
-/// - `Pull` is incremental: pull when `.git` exists, but **fall back to a
-///   fresh-clone** (with wipe) when the directory is gone, so a manual sync of
-///   an errored repo without a directory recovers instead of failing with
-///   "cannot pull".
+/// - `Pull` is incremental: pull when there is a checkout to pull, but **fall
+///   back to a fresh-clone** (with wipe) when there is none, or it is not one
+///   of the registered source ([`crate::git::checkout_defect`]), so a manual
+///   sync of an errored repo without a directory recovers instead of failing
+///   with "cannot pull".
 /// - A local source always uses `LocalSync`; it only wipes for a `Clone`.
-pub(crate) fn decide_job_plan(job: &IndexJob, git_dir_exists: bool, is_local: bool) -> JobPlan {
+pub(crate) fn decide_job_plan(job: &IndexJob, has_checkout: bool, is_local: bool) -> JobPlan {
     if is_local {
         return JobPlan {
             wipe_before: matches!(job, IndexJob::Clone { .. }),
@@ -49,7 +50,7 @@ pub(crate) fn decide_job_plan(job: &IndexJob, git_dir_exists: bool, is_local: bo
             action: GitAction::FreshClone,
         },
         IndexJob::Pull { .. } => {
-            if git_dir_exists {
+            if has_checkout {
                 JobPlan {
                     wipe_before: false,
                     action: GitAction::Pull,
@@ -69,10 +70,10 @@ pub(crate) fn decide_job_plan(job: &IndexJob, git_dir_exists: bool, is_local: bo
 /// without a wipe: the index is deleted only once that has succeeded. A
 /// remote repository without a checkout is not cloned again, since a clone
 /// that failed after its wipe would leave neither checkout nor index.
-pub(crate) fn decide_clean_plan(git_dir_exists: bool, is_local: bool) -> Option<JobPlan> {
+pub(crate) fn decide_clean_plan(has_checkout: bool, is_local: bool) -> Option<JobPlan> {
     let action = if is_local {
         GitAction::LocalSync
-    } else if git_dir_exists {
+    } else if has_checkout {
         GitAction::Pull
     } else {
         return None;

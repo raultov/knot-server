@@ -723,23 +723,40 @@ fn mark_indexed(
     Ok(())
 }
 
+/// Whether `job` can pull the checkout of `repo`
+/// ([`crate::git::checkout_defect`]). A `Clone` replaces it, whatever it is,
+/// and a local source is mirrored again.
+async fn has_checkout_to_pull(repo: &RepoEntry, job: &IndexJob) -> anyhow::Result<bool> {
+    if matches!(job, IndexJob::Clone { .. }) || crate::local_sync::is_local_path(&repo.url) {
+        return Ok(false);
+    }
+    let defect = crate::git::checkout_defect(repo).await?;
+    if let Some(defect) = defect {
+        tracing::warn!(
+            "Worker: the checkout of '{}' cannot be pulled, {defect}: cloning it again",
+            repo.id
+        );
+    }
+    Ok(defect.is_none())
+}
+
 /// The plan of `job` when it rebuilds the index from scratch on the existing
 /// checkout (issue #44): a `Pull` of a repository with a clean sync pending
 /// and a checkout to rebuild from. Without a checkout the `Pull` falls back to
 /// a fresh clone, as a sync's does, which rebuilds from scratch anyway; so
 /// does a `Clone`. Refusing it would fail every later sync until the
 /// repository is registered again.
-fn clean_pass_plan(repo: &RepoEntry, job: &IndexJob) -> Option<plan::JobPlan> {
+fn clean_pass_plan(repo: &RepoEntry, job: &IndexJob, has_checkout: bool) -> Option<plan::JobPlan> {
     if repo.clean_generation.is_none() || !matches!(job, IndexJob::Pull { .. }) {
         return None;
     }
-    clean_plan(repo).ok()
+    clean_plan(repo, has_checkout).ok()
 }
 
 /// The plan of a clean pass of `repo` (issue #44), or why it cannot run.
-pub(crate) fn clean_plan(repo: &RepoEntry) -> Result<plan::JobPlan, String> {
-    let exists = Path::new(&repo.local_path).join(".git").exists();
-    plan::decide_clean_plan(exists, crate::local_sync::is_local_path(&repo.url)).ok_or_else(|| {
+pub(crate) fn clean_plan(repo: &RepoEntry, has_checkout: bool) -> Result<plan::JobPlan, String> {
+    let is_local = crate::local_sync::is_local_path(&repo.url);
+    plan::decide_clean_plan(has_checkout, is_local).ok_or_else(|| {
         format!(
             "a clean sync rebuilds the index on the existing checkout, and {} has none; \
              register the repository again to clone it",
@@ -893,12 +910,10 @@ async fn run_locked_job(
     //    needed (under the lock, so no race with re-registration)
     //    A clean pass keeps the checkout and wipes only after its fetch.
     let is_local = crate::local_sync::is_local_path(&repo.url);
-    let clean_pass = clean_pass_plan(repo, job);
+    let has_checkout = has_checkout_to_pull(repo, job).await?;
+    let clean_pass = clean_pass_plan(repo, job, has_checkout);
     let clean = clean_pass.is_some();
-    let job_plan = clean_pass.unwrap_or_else(|| {
-        let exists = Path::new(&repo.local_path).join(".git").exists();
-        decide_job_plan(job, exists, is_local)
-    });
+    let job_plan = clean_pass.unwrap_or_else(|| decide_job_plan(job, has_checkout, is_local));
     tracing::info!(
         "Worker: job plan for '{}': {:?}, clean pass: {clean}",
         repo.id,
@@ -2512,6 +2527,44 @@ mod tests {
         assert!(marker.exists() && local.join("README.md").exists());
     }
 
+    /// Issue #80: a sync after a re-registration to another URL failed reads
+    /// that URL. While it does not answer, the job fails and the checkout and
+    /// the index of the old one stay; once it does, it is cloned.
+    #[tokio::test]
+    async fn test_pull_of_another_urls_checkout_clones_the_registered_url() {
+        let dir = TempDir::new().unwrap();
+        let old_url = create_bare_repo(dir.path());
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let (mut repo, marker) = seed_clean_pending(&state, "moved", &old_url);
+        repo.clean_generation = None;
+        repo.url = "https://invalid.example/moved.git".into();
+        let register = |repo: &RepoEntry| {
+            let mut registry = state.registry.lock().unwrap();
+            registry.add_or_replace(repo.clone()).unwrap();
+        };
+        register(&repo);
+        let error = process_repository(&repo, &state, &pull("moved"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unreachable"), "{error:#}");
+        assert!(marker.exists());
+        assert!(registry_entry(&state, "moved").last_indexed.is_some());
+
+        let new_source = dir.path().join("new");
+        std::fs::create_dir_all(&new_source).unwrap();
+        repo.url = create_bare_repo(&new_source);
+        register(&repo);
+        // The test state has no databases, so the job fails after the clone.
+        let _ = process_repository(&repo, &state, &pull("moved")).await;
+        assert!(!marker.exists(), "the old checkout is replaced");
+        assert_eq!(
+            crate::git::checkout_defect(&repo).await.unwrap(),
+            None,
+            "by a clone of the registered URL"
+        );
+    }
+
     /// Issue #44: a pending clean sync of a remote repository whose checkout
     /// is gone does not fail every later job: the `Pull` falls back to a fresh
     /// clone, as a sync's does.
@@ -2538,7 +2591,7 @@ mod tests {
             .add_or_replace(repo.clone())
             .unwrap();
 
-        assert!(clean_pass_plan(&repo, &pull("nockout")).is_none());
+        assert!(clean_pass_plan(&repo, &pull("nockout"), false).is_none());
         let result = process_repository(&repo, &state, &pull("nockout")).await;
         if let Err(error) = &result {
             assert!(!format!("{error:#}").contains("has none"), "{error:#}");
@@ -2562,13 +2615,13 @@ mod tests {
         repo.clean_generation = Some(3);
         let job = crate::scheduler::recovery_job(&repo);
         assert!(matches!(job, IndexJob::Pull { .. }));
-        assert!(clean_pass_plan(&repo, &job).is_some());
+        assert!(clean_pass_plan(&repo, &job, true).is_some());
         let clone = IndexJob::Clone {
             repo_id: "resumed".into(),
         };
-        assert!(clean_pass_plan(&repo, &clone).is_none());
+        assert!(clean_pass_plan(&repo, &clone, true).is_none());
         repo.clean_generation = None;
-        assert!(clean_pass_plan(&repo, &job).is_none());
+        assert!(clean_pass_plan(&repo, &job, true).is_none());
     }
 
     /// Issue #69: an interrupted job of a local source resumes as a `Pull`
@@ -2627,7 +2680,7 @@ mod tests {
 
         assert!(claim_queued_job(&state, "again", &job).is_some());
         let claimed = registry_entry(&state, "again");
-        assert!(clean_pass_plan(&claimed, &job).is_some());
+        assert!(clean_pass_plan(&claimed, &job, true).is_some());
         mark_indexed(&state, &claimed, true, None).unwrap();
         let entry = registry_entry(&state, "again");
         assert_eq!(entry.clean_generation, None);

@@ -22,7 +22,7 @@ use crate::models::AppState;
         (status = 409, description = "`clean=true` for a repository without a checkout to rebuild the index from", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
-    description = "Manually trigger a sync (incremental pull + re-index) for a repository. If the local checkout is missing (e.g. the repo is in `error` with no directory), the worker automatically falls back to a fresh clone instead of failing. A sync requested while a job is running is not lost: the status keeps showing the running job, `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one).\n\nWith `clean=true` (allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`), the job fetches the existing checkout, then deletes the repository's index and rebuilds it from every file: use it after a knot upgrade whose fixes only reach re-indexed files. It never clones again, and the webhook secret and every other registration field stay. Search and callers return partial results for the repository until it completes. `clean_pending` stays `true` until a clean pass succeeds; a failed one is retried by the next job.",
+    description = "Manually trigger a sync (incremental pull + re-index) for a repository. If the local checkout is missing (e.g. the repo is in `error` with no directory), incomplete, or a clone of another URL than the registered one, the worker clones the repository again once it has checked that the source is reachable. A sync requested while a job is running is not lost: the status keeps showing the running job, `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one).\n\nWith `clean=true` (allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`), the job fetches the existing checkout, then deletes the repository's index and rebuilds it from every file: use it after a knot upgrade whose fixes only reach re-indexed files. It only clones again a checkout that a plain sync would, and the webhook secret and every other registration field stay. Search and callers return partial results for the repository until it completes. `clean_pending` stays `true` until a clean pass succeeds; a failed one is retried by the next job.",
 )]
 pub async fn sync_repo_handler(
     State(state): State<Arc<AppState>>,
@@ -72,8 +72,9 @@ fn clean_sync(state: &AppState, id: &str) -> Result<String, HandlerError> {
             format!("Repository '{id}' not found"),
         )));
     };
+    let checkout = std::path::Path::new(&entry.local_path).join(".git");
     crate::models::validate_repo_dir(&state.workspace_dir, &entry)
-        .and_then(|()| crate::worker::clean_plan(&entry).map(|_| ()))
+        .and_then(|()| crate::worker::clean_plan(&entry, checkout.exists()).map(|_| ()))
         .map_err(|reason| {
             HandlerError::from(error_response(
                 StatusCode::CONFLICT,
