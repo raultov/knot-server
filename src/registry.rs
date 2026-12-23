@@ -18,6 +18,24 @@ pub enum JobRequest {
     Deferred { status: RepoStatus },
 }
 
+impl JobRequest {
+    /// Whether the caller must enqueue a job for the request. `queued_here`:
+    /// whether its node has a job of the repository in its queue. A repository
+    /// queued on another node only gets a job here too: that node may be gone,
+    /// its queue with it (issue #79). If it is not, one of the two jobs is
+    /// left over, and does no harm ([`Registry::claim_job`]).
+    pub fn needs_job(&self, queued_here: bool) -> bool {
+        match self {
+            Self::Enqueue { .. } => true,
+            Self::AlreadyQueued
+            | Self::Deferred {
+                status: RepoStatus::Queued,
+            } => !queued_here,
+            Self::Deferred { .. } => false,
+        }
+    }
+}
+
 /// Result of [`Registry::register`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
@@ -35,6 +53,7 @@ fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
             status: entry.status.clone(),
         };
     }
+    entry.queued_job = entry.queued_job.max(Some(kind));
     let previous = std::mem::replace(&mut entry.status, RepoStatus::Queued);
     JobRequest::Enqueue { previous }
 }
@@ -252,6 +271,24 @@ impl Registry {
         })
     }
 
+    /// Queue `id`, whose job was lost or never enqueued, for a `kind` job, if
+    /// its status is one of `from`. Returns whether it was.
+    pub fn requeue(
+        &mut self,
+        id: &str,
+        from: &[RepoStatus],
+        kind: JobKind,
+    ) -> anyhow::Result<bool> {
+        self.mutate_entry(id, |entry| {
+            let requeued = from.contains(&entry.status);
+            if requeued {
+                entry.status = RepoStatus::Queued;
+                entry.queued_job = entry.queued_job.max(Some(kind));
+            }
+            requeued
+        })
+    }
+
     /// Record a request for a `kind` job on `id`, atomically. Returns `None`
     /// when the repository does not exist.
     ///
@@ -290,7 +327,7 @@ impl Registry {
     /// back from `Queued` to `previous`, and a clean sync's generation back to
     /// the one before it, unless another request has bumped it since. A
     /// generation counts up from 1, so the one before `g` is `g - 1`, or none
-    /// for 1.
+    /// for 1. A `Pending` repository still waits for its job.
     pub fn withdraw_request(
         &mut self,
         id: &str,
@@ -299,6 +336,9 @@ impl Registry {
     ) -> anyhow::Result<()> {
         self.mutate_entry(id, |entry| {
             if entry.status == RepoStatus::Queued {
+                if !matches!(previous, RepoStatus::Queued | RepoStatus::Pending) {
+                    entry.queued_job = None;
+                }
                 entry.status = previous;
             }
             if let Some(generation) = clean_generation
@@ -347,16 +387,20 @@ impl Registry {
         })
     }
 
-    /// Claim a queued repository for a `kind` job: `Queued` becomes `Cloning`
-    /// or `Pulling`. Returns the job to run, upgraded to the pending one when
-    /// that supersedes it, or `None` when the repository is not `Queued`
-    /// (the job is stale).
+    /// Claim a queued repository: `Queued` becomes `Cloning` or `Pulling`.
+    /// Returns the job to run, or `None` when the repository is not `Queued`
+    /// (the job is stale). The job to run is the one recorded, a `Clone`
+    /// superseding a `Pull`, whatever the `kind` of the job received: that one
+    /// may be left over from a request another node has served, and a `Clone`
+    /// left over must not wipe the index for a sync. `kind` only counts for a
+    /// repository queued by a version before 0.26.0, which records none.
     pub fn claim_job(&mut self, id: &str, kind: JobKind) -> anyhow::Result<Option<JobKind>> {
         self.mutate_entry(id, |entry| {
             if entry.status != RepoStatus::Queued {
                 return None;
             }
-            let effective = entry.pending_job.take().map_or(kind, |p| p.max(kind));
+            let requested = entry.queued_job.take().max(entry.pending_job.take());
+            let effective = requested.unwrap_or(kind);
             entry.status = match effective {
                 JobKind::Clone => RepoStatus::Cloning,
                 JobKind::Pull => RepoStatus::Pulling,
@@ -482,6 +526,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -532,6 +577,60 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         assert!(registry.is_registered("r1").is_err(), "missing file");
+    }
+
+    /// Issue #82: the kind of the queued job is recorded until the claim,
+    /// which runs it whatever job another node, or a restart, claims with. A
+    /// request withdrawn takes it back, unless the repository still waits.
+    #[test]
+    fn test_queued_job_is_kept_until_the_claim() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let queued = |registry: &mut Registry| registry.get("r1").unwrap().queued_job;
+        let entry = make_entry("r1", "git@github.com:org/new.git", "/tmp/r1");
+        registry.register(entry.clone()).unwrap();
+        assert_eq!(queued(&mut registry), Some(JobKind::Clone));
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(queued(&mut registry), Some(JobKind::Clone));
+        let claimed = registry.claim_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(claimed, Some(JobKind::Clone));
+        assert_eq!(queued(&mut registry), None);
+
+        // A registration whose job did not fit in the queue: a sync that does
+        // not fit either leaves it waiting.
+        registry.fail_job("r1", "failed".into()).unwrap();
+        registry.register(entry).unwrap();
+        registry.update_status("r1", RepoStatus::Pending).unwrap();
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        registry
+            .withdraw_request("r1", RepoStatus::Pending, None)
+            .unwrap();
+        assert_eq!(queued(&mut registry), Some(JobKind::Clone));
+
+        registry.update_status("r1", RepoStatus::Queued).unwrap();
+        registry
+            .withdraw_request("r1", RepoStatus::Error, None)
+            .unwrap();
+        assert_eq!(queued(&mut registry), None);
+    }
+
+    /// Issue #79: a `Clone` left over in the queue of a node, another one
+    /// having served that registration, does not wipe the index for a sync
+    /// requested since, nor for one that is recovered: the claim runs the job
+    /// recorded. Earlier versions recorded none.
+    #[test]
+    fn test_a_clone_left_over_runs_the_job_recorded() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        registry.request_job("r1", JobKind::Pull).unwrap();
+        let claim = |registry: &mut Registry| registry.claim_job("r1", JobKind::Clone).unwrap();
+        assert_eq!(claim(&mut registry), Some(JobKind::Pull));
+
+        let running = [RepoStatus::Pulling];
+        assert!(registry.requeue("r1", &running, JobKind::Pull).unwrap());
+        assert!(!registry.requeue("r1", &running, JobKind::Clone).unwrap());
+        assert_eq!(claim(&mut registry), Some(JobKind::Pull));
+
+        registry.update_status("r1", RepoStatus::Queued).unwrap();
+        assert_eq!(claim(&mut registry), Some(JobKind::Clone));
     }
 
     #[test]
@@ -801,6 +900,8 @@ mod tests {
         assert!(json.get("last_full_rebuild_knot_version").is_none());
         assert!(!entry.keep_index, "issue #60");
         assert!(json.get("keep_index").is_none(), "issue #60");
+        assert_eq!(entry.queued_job, None, "issue #82");
+        assert!(json.get("queued_job").is_none(), "issue #82");
     }
 
     /// Issue #60: a new entry never keeps an index; a replacement keeps it

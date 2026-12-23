@@ -123,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Registry loaded: {} repositories", registry.list().len());
 
     // Create job queue channel
-    let (job_tx, job_rx) = tokio::sync::mpsc::channel::<models::IndexJob>(cfg.queue_capacity);
+    let (job_tx, job_rx) = jobs::JobSender::channel(cfg.queue_capacity);
 
     recover_stuck_repos(&mut registry, &job_tx, Path::new(&cfg.workspace_dir));
 
@@ -469,11 +469,7 @@ fn setup_embedder(cache_dir: std::path::PathBuf) -> anyhow::Result<Embedder> {
 /// and it is not ours to reset (cluster restart, or a second instance). A
 /// queued one is enqueued once the lock is released, since no job of the
 /// holder covers it (issue #43).
-fn recover_stuck_repos(
-    registry: &mut Registry,
-    job_tx: &tokio::sync::mpsc::Sender<models::IndexJob>,
-    workspace_dir: &Path,
-) {
+fn recover_stuck_repos(registry: &mut Registry, job_tx: &jobs::JobSender, workspace_dir: &Path) {
     let stuck: Vec<models::RepoEntry> = registry
         .list()
         .iter()
@@ -502,6 +498,9 @@ fn recover_stuck_repos(
                 ".git exists, enqueuing Pull"
             }
             models::IndexJob::Pull { .. } => "local mirror exists, enqueuing Pull",
+            models::IndexJob::Clone { .. } if scheduler::has_checkout(&repo) => {
+                "a Clone was requested, enqueuing Clone (worker will wipe + fresh-clone)"
+            }
             models::IndexJob::Clone { .. } => {
                 ".git missing, enqueuing Clone (worker will wipe + fresh-clone)"
             }
@@ -512,6 +511,7 @@ fn recover_stuck_repos(
             repo.status,
             plan
         );
+        let kind = job.kind();
         if job_tx.try_send(job).is_err() {
             tracing::warn!(
                 "Failed to enqueue recovery job for '{}', leaving Pending",
@@ -519,7 +519,7 @@ fn recover_stuck_repos(
             );
             let _ = registry.update_status(&repo.id, models::RepoStatus::Pending);
         } else {
-            let _ = registry.update_status(&repo.id, models::RepoStatus::Queued);
+            let _ = registry.requeue(&repo.id, std::slice::from_ref(&repo.status), kind);
         }
     }
 }
@@ -528,7 +528,7 @@ fn recover_stuck_repos(
 /// enqueue a queued one once the lock is released.
 fn skip_locked_repo(
     repo: &models::RepoEntry,
-    job_tx: &tokio::sync::mpsc::Sender<models::IndexJob>,
+    job_tx: &jobs::JobSender,
     lock_path: std::path::PathBuf,
 ) {
     let queued = repo.status == models::RepoStatus::Queued;
@@ -641,7 +641,7 @@ mod tests {
         }
         let _held =
             locking::acquire_file_lock(&locking::repo_lock_path(workspace, "busy")).unwrap();
-        let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
+        let (job_tx, mut job_rx) = jobs::JobSender::channel(4);
 
         recover_stuck_repos(&mut registry, &job_tx, workspace);
 
@@ -649,15 +649,37 @@ mod tests {
             registry.get("busy").unwrap().status,
             models::RepoStatus::Indexing
         );
-        assert_eq!(
-            registry.get("orphan").unwrap().status,
-            models::RepoStatus::Queued
-        );
+        let orphan = registry.get("orphan").unwrap();
+        assert_eq!(orphan.status, models::RepoStatus::Queued);
+        assert_eq!(orphan.queued_job, Some(models::JobKind::Clone));
         match job_rx.try_recv() {
             Ok(models::IndexJob::Clone { repo_id }) => assert_eq!(repo_id, "orphan"),
             other => panic!("expected one Clone job for 'orphan', got {other:?}"),
         }
         assert!(job_rx.try_recv().is_err());
+    }
+
+    /// Issue #82: a registration still queued when the server stopped runs as
+    /// the `Clone` it was, not as a pull of the checkout it replaces.
+    #[test]
+    fn recover_stuck_repos_runs_a_queued_clone_as_a_clone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path();
+        let local = workspace.join("moved");
+        std::fs::create_dir_all(local.join(".git")).unwrap();
+        let mut repo =
+            handlers::tests_common::make_test_repo("moved", &local, models::RepoStatus::Indexed);
+        let mut registry = Registry::load_or_create(workspace).unwrap();
+        registry.add_or_replace(repo.clone()).unwrap();
+        repo.url = "https://invalid.example/other/moved.git".into();
+        registry.register(repo).unwrap();
+
+        // A new process: the queue is gone, the registry file is not.
+        let mut registry = Registry::load_or_create(workspace).unwrap();
+        let (job_tx, mut job_rx) = jobs::JobSender::channel(4);
+        recover_stuck_repos(&mut registry, &job_tx, workspace);
+        let job = job_rx.try_recv();
+        assert!(matches!(job, Ok(models::IndexJob::Clone { .. })), "{job:?}");
     }
 
     /// Issue #43: a queued repository whose lock is held at startup is
@@ -674,9 +696,10 @@ mod tests {
         registry.add_or_replace(repo).unwrap();
         let held =
             locking::acquire_file_lock(&locking::repo_lock_path(workspace, "waiting")).unwrap();
-        let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(4);
+        let (job_tx, mut job_rx) = jobs::JobSender::channel(4);
 
         recover_stuck_repos(&mut registry, &job_tx, workspace);
+        assert!(job_tx.has_job_of("waiting"), "it covers a sync meanwhile");
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         assert!(job_rx.try_recv().is_err(), "nothing while the lock is held");
         drop(held);

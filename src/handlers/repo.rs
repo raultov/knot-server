@@ -99,6 +99,7 @@ pub async fn register_repo_handler(
         last_indexed: None,
         status: crate::models::RepoStatus::Pending,
         last_error: None,
+        queued_job: None,
         pending_job: None,
         clean_generation: None,
         last_full_rebuild_knot_version: None,
@@ -111,34 +112,32 @@ pub async fn register_repo_handler(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    match &registration.request {
-        JobRequest::Enqueue { .. } => {
-            let job = crate::models::IndexJob::Clone {
-                repo_id: id.clone(),
-            };
-            match state.job_tx.try_send(job) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    let _ = registry.update_status(&id, crate::models::RepoStatus::Pending);
-                    return error_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Server is at maximum capacity: indexing queue is full",
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("Failed to enqueue Clone job for {}: {e}", id);
-                    let _ = registry.update_status(&id, crate::models::RepoStatus::Pending);
-                }
+    if registration.request.needs_job(state.job_tx.has_job_of(&id)) {
+        let job = crate::models::IndexJob::Clone {
+            repo_id: id.clone(),
+        };
+        let sent = state.job_tx.try_send(job);
+        // The scheduler enqueues a `Pending` repository later. One queued on
+        // another node stays so, or that node would drop its job as stale.
+        if sent.is_err() && matches!(registration.request, JobRequest::Enqueue { .. }) {
+            let _ = registry.update_status(&id, crate::models::RepoStatus::Pending);
+        }
+        match sent {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                return error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Server is at maximum capacity: indexing queue is full",
+                );
             }
+            Err(e) => tracing::error!("Failed to enqueue Clone job for {}: {e}", id),
         }
-        JobRequest::Deferred { status } => {
-            tracing::info!(
-                "Repository '{}' is {}: its Clone job will run once the current job ends",
-                id,
-                status
-            );
-        }
-        JobRequest::AlreadyQueued => {}
+    } else if let JobRequest::Deferred { status } = &registration.request {
+        tracing::info!(
+            "Repository '{}' is {}: its Clone job will run once the current job ends",
+            id,
+            status
+        );
     }
 
     let was_replaced = registration.replaced;
@@ -320,7 +319,9 @@ fn remove_repo_lock_file(state: &AppState, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::tests_common::create_test_state_with_rx;
+    use crate::handlers::tests_common::{
+        create_test_state_with_capacity, create_test_state_with_rx,
+    };
     use crate::models::AuthType;
     use knot::pipeline::progress::ProgressTracker;
     use std::sync::Arc;
@@ -363,6 +364,7 @@ mod tests {
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -412,6 +414,7 @@ mod tests {
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -456,6 +459,58 @@ mod tests {
             .clone();
         assert_eq!(entry.status, crate::models::RepoStatus::Indexed);
         assert!(entry.last_indexed.is_some());
+    }
+
+    /// Issue #79: a re-registration of a repository only another node has
+    /// queued gets a job here; the next one is covered by it. A queue without
+    /// room leaves the repository to that node, and an idle one to the
+    /// scheduler, its `Clone` recorded.
+    #[tokio::test]
+    async fn test_reregister_of_a_repository_queued_elsewhere_queues_a_clone() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let (state, mut job_rx) = create_test_state_with_capacity(&workspace, 1).await;
+        let (queued, pending) = (
+            crate::models::RepoStatus::Queued,
+            crate::models::RepoStatus::Pending,
+        );
+        let add = |id: &str, status: &crate::models::RepoStatus| {
+            let url = format!("git@github.com:org/{id}.git");
+            let local_path = crate::models::repo_local_path(&state.workspace_dir, id);
+            let mut entry = indexed_entry(id, &url, &local_path);
+            entry.status = status.clone();
+            let mut registry = state.registry.lock().unwrap();
+            registry.add_or_replace(entry).unwrap();
+        };
+        let register = async |id: &str| {
+            let body = RegisterRepoRequest {
+                url: format!("git@github.com:org/{id}.git"),
+                auth_type: None,
+                branch: "main".into(),
+                webhook_secret: None,
+            };
+            register_repo_handler(State(state.clone()), Json(body))
+                .await
+                .status()
+        };
+        add("taken", &queued);
+        assert_eq!(register("taken").await, StatusCode::ACCEPTED);
+        assert_eq!(register("taken").await, StatusCode::ACCEPTED);
+        for (id, before, after) in [
+            ("elsewhere", &queued, &queued),
+            ("idle", &crate::models::RepoStatus::Indexed, &pending),
+        ] {
+            add(id, before);
+            assert_eq!(register(id).await, StatusCode::TOO_MANY_REQUESTS);
+            let entry = state.registry.lock().unwrap().get(id).unwrap().clone();
+            assert_eq!(&entry.status, after, "{id}");
+            let job = crate::scheduler::recovery_job(&entry);
+            assert!(matches!(job, crate::models::IndexJob::Clone { .. }));
+        }
+
+        let job = job_rx.try_recv().expect("a job on this node");
+        assert!(matches!(job, crate::models::IndexJob::Clone { repo_id } if repo_id == "taken"));
+        assert!(job_rx.try_recv().is_err(), "one job is enough");
     }
 
     #[tokio::test]
@@ -813,6 +868,7 @@ mod tests {
             last_indexed: None,
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -861,6 +917,7 @@ mod tests {
             last_indexed: None,
             status: crate::models::RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,

@@ -23,7 +23,7 @@ pub(crate) async fn create_test_state_with_capacity(
             .await
             .expect("connect for test vector db should work");
 
-    let (job_tx, job_rx) = tokio::sync::mpsc::channel::<crate::models::IndexJob>(queue_capacity);
+    let (job_tx, job_rx) = crate::jobs::JobSender::channel(queue_capacity);
 
     (
         Arc::new(AppState {
@@ -78,6 +78,7 @@ pub(crate) fn make_test_repo(
         last_indexed: None,
         status,
         last_error: None,
+        queued_job: None,
         pending_job: None,
         clean_generation: None,
         last_full_rebuild_knot_version: None,
@@ -905,6 +906,7 @@ mod tests {
                     last_indexed: None,
                     status: crate::models::RepoStatus::Indexed,
                     last_error: None,
+                    queued_job: None,
                     pending_job: None,
                     clean_generation: None,
                     last_full_rebuild_knot_version: None,
@@ -959,6 +961,7 @@ mod tests {
                 last_indexed: None,
                 status: crate::models::RepoStatus::Indexed,
                 last_error: None,
+                queued_job: None,
                 pending_job: None,
                 clean_generation: None,
                 last_full_rebuild_knot_version: None,

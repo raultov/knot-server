@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 use crate::cleanup::CleanupScope;
+use crate::jobs::JobSender;
 use crate::locking::{FileLock, acquire_file_lock_with_retry, repo_lock_path};
 use crate::models::{IndexJob, RepoEntry};
 
@@ -34,8 +35,9 @@ fn take_repo_entry(state: &Arc<crate::models::AppState>, repo_id: &str) -> Optio
 }
 
 /// Transition the repo from `Queued` to its in-progress status. Returns the
-/// job to run — `job`, or the `Clone` requested since it was queued — or
-/// `None` when the job is stale and must be dropped.
+/// job to run, the one the registry recorded rather than `job`
+/// ([`crate::registry::Registry::claim_job`]), or `None` when the job is
+/// stale and must be dropped.
 fn claim_queued_job(
     state: &Arc<crate::models::AppState>,
     repo_id: &str,
@@ -48,14 +50,17 @@ fn claim_queued_job(
             return None;
         }
     };
+    // Under the registry lock, which a request holds too: it finds the job
+    // still waiting here, or the repository claimed.
+    state.job_tx.received(repo_id);
     match registry.claim_job(repo_id, job.kind()) {
         Ok(Some(kind)) => {
             if kind != job.kind() {
                 tracing::info!(
-                    "Running {:?} job {:?} for '{}' instead: it was requested while queued",
+                    "Running a {:?} job for '{}' in the place of {:?}: it is the one requested",
                     kind,
-                    job,
-                    repo_id
+                    repo_id,
+                    job
                 );
             }
             Some(kind.into_job(repo_id.to_string()))
@@ -94,11 +99,8 @@ const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1
 /// Enqueue `job` once nobody holds `lock_path`. Its repository is `Queued`,
 /// and a sync of a queued repository adds no job, so without it the
 /// repository stayed queued until the server restarted (issue #43).
-pub(crate) fn requeue_when_unlocked(
-    job_tx: tokio::sync::mpsc::Sender<IndexJob>,
-    job: IndexJob,
-    lock_path: PathBuf,
-) {
+pub(crate) fn requeue_when_unlocked(job_tx: JobSender, job: IndexJob, lock_path: PathBuf) {
+    job_tx.hold(&job);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(LOCK_POLL_INTERVAL).await;
@@ -116,6 +118,7 @@ pub(crate) fn requeue_when_unlocked(
 /// left it queued until the server restarted.
 fn requeue_later(state: &Arc<crate::models::AppState>, job: IndexJob, delay: std::time::Duration) {
     let job_tx = state.job_tx.clone();
+    job_tx.hold(&job);
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         // Fails only once the worker is gone, at shutdown.
@@ -132,6 +135,7 @@ pub async fn worker_loop(
         tracing::info!("Worker picked up job: {:?} for {}", job, repo_id);
 
         if take_repo_entry(&state, &repo_id).is_none() {
+            state.job_tx.received(&repo_id);
             continue;
         }
 
@@ -1354,8 +1358,10 @@ mod tests {
         let job = IndexJob::Pull {
             repo_id: "repo-a".into(),
         };
+        state.job_tx.hold(&job);
         let claimed = claim_queued_job(&state, "repo-a", &job);
         assert!(matches!(claimed, Some(IndexJob::Pull { .. })));
+        assert!(!state.job_tx.has_job_of("repo-a"), "issue #79");
 
         let status = state
             .registry
@@ -1366,6 +1372,27 @@ mod tests {
             .status
             .clone();
         assert_eq!(status, RepoStatus::Pulling);
+    }
+
+    /// Issue #79: the job of a repository deleted since is no longer in this
+    /// node's queue once the worker has dropped it, so it does not cover a
+    /// request for the same id, registered again on another node.
+    #[tokio::test]
+    async fn test_worker_loop_takes_a_deleted_repos_job_out_of_the_queue() {
+        let dir = TempDir::new().unwrap();
+        let (state, rx) = create_test_state_with_rx(&dir.path().join("workspace")).await;
+        state.job_tx.try_send(pull("unregistered")).unwrap();
+        assert!(state.job_tx.has_job_of("unregistered"));
+        let worker = tokio::spawn(worker_loop(rx, state.clone()));
+        let taken = async {
+            while state.job_tx.has_job_of("unregistered") {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), taken)
+            .await
+            .expect("the worker takes the job");
+        worker.abort();
     }
 
     /// A claim that fails leaves the repository `Queued`, and a sync of a
@@ -1390,6 +1417,7 @@ mod tests {
             repo_id: "repo-r".into(),
         };
         assert!(claim_queued_job(&state, "repo-r", &job).is_none());
+        assert!(state.job_tx.has_job_of("repo-r"), "it still covers a sync");
 
         std::fs::remove_dir(&registry_file).unwrap();
         std::fs::write(&registry_file, saved).unwrap();
@@ -1456,6 +1484,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1585,6 +1614,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1638,6 +1668,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Error,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1717,6 +1748,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexing,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1868,6 +1900,7 @@ mod tests {
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: RepoStatus::Indexing,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -2320,6 +2353,7 @@ mod tests {
         let updated = registry_entry(&state, "alpha");
         assert_eq!(updated.status, RepoStatus::Queued);
         assert_eq!(updated.pending_job, Some(crate::models::JobKind::Pull));
+        assert!(state.job_tx.has_job_of("alpha"), "it still covers a sync");
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         assert!(job_rx.try_recv().is_err(), "nothing while the lock is held");
 

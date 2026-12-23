@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::locking::{is_lock_held, is_lock_stale, remove_stale_lock, repo_lock_path};
 use crate::models::AppState;
-use crate::models::{IndexJob, RepoEntry, RepoStatus};
+use crate::models::{IndexJob, JobKind, RepoEntry, RepoStatus};
 
 /// The longest a [`Pacer`] sleeps before it looks at the wall clock again,
 /// and so the longest a pass can be late after the host resumes.
@@ -86,13 +86,15 @@ pub async fn scheduler_loop(
     }
 }
 
-/// The job that resumes an interrupted repository: an incremental `Pull`
-/// when a checkout exists, otherwise a `Clone` (the worker wipes and starts
-/// from scratch). A local source's mirror has no `.git`: the mirror itself
-/// is its checkout (issue #69).
+/// The job that resumes an interrupted repository: the `Clone` it was queued
+/// for or that was requested since (issue #82), otherwise an incremental
+/// `Pull` when a checkout exists, and a `Clone` when none does (the worker
+/// wipes and starts from scratch). A local source's mirror has no `.git`: the
+/// mirror itself is its checkout (issue #69).
 pub(crate) fn recovery_job(repo: &RepoEntry) -> IndexJob {
     let repo_id = repo.id.clone();
-    if has_checkout(repo) {
+    let requested = repo.queued_job.max(repo.pending_job);
+    if requested != Some(JobKind::Clone) && has_checkout(repo) {
         IndexJob::Pull { repo_id }
     } else {
         IndexJob::Clone { repo_id }
@@ -161,6 +163,7 @@ fn is_in_progress(status: &RepoStatus) -> bool {
 /// transition is a CAS, so a repo that moved on since the pass listed it is
 /// left alone. Returns `true` when a job was enqueued.
 fn requeue_stuck_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
+    let job = recovery_job(repo);
     let mut registry = state.registry.lock().unwrap();
     let in_progress = [
         RepoStatus::Cloning,
@@ -168,12 +171,11 @@ fn requeue_stuck_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
         RepoStatus::Indexing,
     ];
     if !matches!(
-        registry.transition_status(&repo.id, &in_progress, RepoStatus::Queued),
+        registry.requeue(&repo.id, &in_progress, job.kind()),
         Ok(true)
     ) {
         return false;
     }
-    let job = recovery_job(repo);
     tracing::warn!(
         "Recovering stuck repo '{}' (was {}): no worker holds its lock, enqueuing {:?}",
         repo.id,
@@ -227,7 +229,7 @@ fn recover_stale_lock(
 fn pickup_pending_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
     let job = recovery_job(repo);
     let mut registry = state.registry.lock().unwrap();
-    match registry.transition_status(&repo.id, &[RepoStatus::Pending], RepoStatus::Queued) {
+    match registry.requeue(&repo.id, &[RepoStatus::Pending], job.kind()) {
         Ok(true) => {
             tracing::info!(
                 "Picking up Pending repo '{}' (no lock), enqueuing {:?}",
@@ -262,7 +264,9 @@ fn pickup_pending_repo(state: &Arc<AppState>, repo: &RepoEntry) -> bool {
 /// age within half a poll interval, so that it is synced at the pass nearest
 /// that age. `last_indexed` is stamped when a job ends, so with a poll
 /// interval equal to the maximum age, a strict comparison skipped every
-/// other pass and synced at twice the interval (issue #57). Returns `true`
+/// other pass and synced at twice the interval (issue #57). A queued
+/// repository is left to its job, on whichever node: every node runs this
+/// pass, and would fill its queue with the jobs of the others. Returns `true`
 /// when a job was successfully enqueued.
 fn enqueue_if_overdue(
     state: &Arc<AppState>,
@@ -270,6 +274,9 @@ fn enqueue_if_overdue(
     max_index_age_secs: u64,
     poll_interval_secs: u64,
 ) -> bool {
+    if repo.status == RepoStatus::Queued {
+        return false;
+    }
     let Some(ref last_indexed_str) = repo.last_indexed else {
         return false;
     };
@@ -287,7 +294,7 @@ fn enqueue_if_overdue(
     );
     // Through the registry: a Pull enqueued without moving the repo to
     // `Queued` would be dropped as stale by the worker's claim.
-    match crate::jobs::request_job(state, &repo.id, crate::models::JobKind::Pull) {
+    match crate::jobs::request_job(state, &repo.id, JobKind::Pull) {
         crate::jobs::JobOutcome::Enqueued => true,
         crate::jobs::JobOutcome::QueueFull => {
             tracing::warn!(
@@ -454,7 +461,48 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no job while one is running");
         let entry = state.registry.lock().unwrap().get("r5").unwrap().clone();
         assert_eq!(entry.status, RepoStatus::Indexing);
-        assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
+        assert_eq!(entry.pending_job, Some(JobKind::Pull));
+    }
+
+    /// Issue #79: every node runs this pass, so a repository another node
+    /// has queued is left to it. Only a request takes it over.
+    #[tokio::test]
+    async fn test_enqueue_if_overdue_leaves_a_queued_repo_to_its_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("ws");
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        let mut repo = make_repo("r6", &workspace.join("r6"), RepoStatus::Queued);
+        repo.last_indexed = Some("2020-01-01T00:00:00Z".into());
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .add_or_replace(repo.clone())
+            .unwrap();
+
+        assert!(!enqueue_if_overdue(&state, &repo, 3600, 60));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Issue #82: a repository queued, or waiting, for a `Clone` is recovered
+    /// with one although the checkout it replaces is still there.
+    #[test]
+    fn test_recovery_job_runs_the_clone_it_was_queued_for() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let mut repo = make_repo("r7", dir.path(), RepoStatus::Queued);
+        let (pull, clone) = (Some(JobKind::Pull), Some(JobKind::Clone));
+        for (queued, pending, expected) in [
+            (None, None, JobKind::Pull),
+            (pull, None, JobKind::Pull),
+            (clone, None, JobKind::Clone),
+            (clone, pull, JobKind::Clone),
+            (pull, clone, JobKind::Clone),
+        ] {
+            (repo.queued_job, repo.pending_job) = (queued, pending);
+            let job = recovery_job(&repo).kind();
+            assert_eq!(job, expected, "{queued:?}, {pending:?}");
+        }
     }
 
     #[tokio::test]
@@ -476,15 +524,9 @@ mod tests {
         assert!(enqueued);
         assert!(rx.try_recv().is_ok(), "expected a job in the channel");
 
-        let status = state
-            .registry
-            .lock()
-            .unwrap()
-            .get("r4")
-            .unwrap()
-            .status
-            .clone();
-        assert_eq!(status, RepoStatus::Queued);
+        let entry = state.registry.lock().unwrap().get("r4").unwrap().clone();
+        assert_eq!(entry.status, RepoStatus::Queued);
+        assert_eq!(entry.queued_job, Some(JobKind::Clone), "for the claim");
     }
 
     #[tokio::test]
@@ -544,7 +586,10 @@ mod tests {
         );
 
         assert_eq!(heal_stuck_repos(&state, &mut suspects), 1);
-        assert_eq!(status_of(&state, "stuck"), RepoStatus::Queued);
+        let stuck = state.registry.lock().unwrap().get("stuck").cloned();
+        let stuck = stuck.unwrap();
+        assert_eq!(stuck.status, RepoStatus::Queued);
+        assert_eq!(stuck.queued_job, Some(JobKind::Clone), "for the claim");
         match rx.try_recv() {
             Ok(IndexJob::Clone { repo_id }) => assert_eq!(repo_id, "stuck"),
             other => panic!("expected a Clone job for 'stuck', got {other:?}"),

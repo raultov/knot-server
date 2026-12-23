@@ -518,6 +518,7 @@ mod tests {
                 last_indexed: None,
                 status: status.clone(),
                 last_error: None,
+                queued_job: None,
                 pending_job: None,
                 clean_generation: None,
                 last_full_rebuild_knot_version: None,
@@ -527,7 +528,7 @@ mod tests {
             registry.add_or_replace(repo).unwrap();
         }
 
-        let (job_tx, _rx) = tokio::sync::mpsc::channel::<crate::models::IndexJob>(16);
+        let (job_tx, _rx) = crate::jobs::JobSender::channel(16);
         let state = AppState {
             vector_db: Arc::new(tokio::runtime::Runtime::new().unwrap().block_on(async {
                 knot::db::vector::VectorDb::connect("http://localhost:9999", "test", 384)
