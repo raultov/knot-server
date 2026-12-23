@@ -2822,8 +2822,8 @@ mod tests {
 
     /// Issue #60: a repository indexed from `seed`, the working tree
     /// `create_bare_repo` makes on `main`, whose checkout `local` holds
-    /// `files` and a saved state, re-registered as `url` and ready for its
-    /// `Clone`.
+    /// `files` and the saved state of a run cut short, re-registered as `url`
+    /// and ready for its `Clone`.
     fn seed_switch(
         state: &Arc<crate::models::AppState>,
         url: &Path,
@@ -2836,6 +2836,7 @@ mod tests {
         }
         let mut saved = knot::pipeline::state::IndexState {
             embed_model: Some(state.embed_model.clone()),
+            unfinished_run: true,
             ..Default::default()
         };
         saved.file_hashes.insert("README.md".into(), "h1".into());
@@ -2858,11 +2859,14 @@ mod tests {
         IndexJob::Clone { repo_id: id.into() }
     }
 
-    /// The tracked files of the saved state in `local`.
+    /// The tracked files of the saved state in `local`, which must still say
+    /// that the run before was cut short: the next one binds the references
+    /// that run left behind (knot 1.33.1, issue #85).
     fn saved_files(local: &Path) -> Vec<String> {
         let saved =
             knot::pipeline::state::IndexState::load_for_indexer(&local.to_string_lossy(), "", true)
                 .unwrap();
+        assert!(saved.unfinished_run);
         saved.file_hashes.into_keys().collect()
     }
 
