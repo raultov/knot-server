@@ -3,7 +3,7 @@
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
 # knot 1.22.0, issue #36; knot 1.23.0; knot 1.25.0, issue #54), and what the
 # server makes of it (issues #28-#31, #34, #35, #37-#39, #41-#44, #52,
-# #73-#77).
+# #73-#77, #80-#85).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -107,7 +107,7 @@
 #      and a file replaced by a symlink; the index follows it (#64-#66).
 #  AL. Callers of a Java annotation (@CacheEvict) list the method it is
 #      written on, not an unannotated one, and the index is built by knot
-#      1.33.0 (knot#161, #70, #71).
+#      1.34.0 (knot#161, #70, #71).
 #  AM. Transitive Cargo chain app -> mid -> lib at max_depth=2: REST /deps
 #      returns flat rows carrying depth and via, MCP list_repo_dependencies
 #      nests transitive deps under their parent, reverse traversal matches on
@@ -126,6 +126,20 @@
 #      (#73); one whose remote asks for credentials ends in error naming the
 #      cause (#76); and SIGTERM stops the server within 10 s while a git
 #      waits on the silent remote, leaving no git behind (#74, #77).
+#  AP. Plain syncs link what an unchanged file already uses: a method, and a
+#      superclass, declared after it are called and extended once, and a
+#      method whose parameter type changes keeps its caller (knot 1.33.1,
+#      knot#192, knot#193, #85). One of a repository whose vectors are gone
+#      from Qdrant indexes it again (knot 1.34.0, knot#199).
+#  AQ. A re-registration on a branch that only matches as a pattern (mai*)
+#      fails and keeps the index and the checkout (#84). So does one to a URL
+#      that does not answer, and a sync after it reads that URL, not the old
+#      one: it fails too, and indexes the new content once it answers (#80).
+#  AR. A server killed during the first clone of a repository on a tag, with
+#      a re-registration to another URL queued behind it: on restart, the tag
+#      is cloned afresh and checked out (#81), and the queued one indexes the
+#      new URL's content (#82). A sync of a checkout with the index.lock of a
+#      killed git removes it and completes (#83).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -1830,7 +1844,7 @@ if [ "$(register_repo "$AN")" = annotcallers ] && wait_indexed annotcallers; the
     AN_METHODS=$(curl -sf --max-time 60 "$BASE_URL/api/repos/annotcallers/callers?entity=%40CacheEvict" |
         jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')
     expect "$AN_METHODS" = annotatedEvict "callers of @CacheEvict list the annotated method, not the control"
-    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.33.0 "knot 1.33.0 built the index"
+    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.34.0 "knot 1.34.0 built the index"
 else
     fail "the repository with an annotation is indexed"
 fi
@@ -2138,6 +2152,202 @@ else
 fi
 stop_side_server
 
+# ── Test AP: a sync links what unchanged files already use (knot 1.33.1, knot#192, knot#193, #85) ──
+echo -e "\n${CYAN}Test AP: a plain sync links the unchanged files that use what it declares${NC}"
+# edges <repo> <relationship> <from> <to>: how many there are.
+edges() {
+    neo4j_query_value "MATCH (:Entity {repo_name: '$1', name: '$3'})-[:$2]->(:Entity {repo_name: '$1', name: '$4'}) RETURN count(*)"
+}
+# java_file <repo> <class> <body>: src/<class>.java of a fixture.
+java_file() {
+    mkdir -p "$FIXTURE_DIR/$1/src"
+    printf 'package qa.%s;\n\npublic class %b\n' "$1" "$3" > "$FIXTURE_DIR/$1/src/$2.java"
+}
+# rest_callers <repo> <entity>: the names of its callers, by REST.
+rest_callers() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/callers?entity=$2" |
+        jq -r '[.calls[]?.name] | unique | join(",")'
+}
+java_file latecallee App 'App {\n    public int lcGo() { return Util.lcRun("x"); }\n}'
+java_file latesuper Child 'Child extends Base { }'
+java_file resigned App 'App {\n    public int rsGo() { return Util.rsRun("x"); }\n}'
+java_file resigned Util 'Util {\n    static int rsRun(Object x) { return 1; }\n}'
+for LINKED in latecallee latesuper resigned; do
+    register_repo "$FIXTURE_DIR/$LINKED" >/dev/null
+    wait_indexed "$LINKED" || fail "$LINKED is indexed"
+done
+expect "$(edges latecallee CALLS lcGo lcRun)" = 0 "lcGo calls nothing while lcRun is not declared"
+expect "$(edges latesuper EXTENDS Child Base)" = 0 "Child extends nothing while Base is not declared"
+expect "$(edges resigned CALLS rsGo rsRun)" = 1 "rsGo calls rsRun(Object)"
+java_file latecallee Util 'Util {\n    static int lcRun(Object x) { return 1; }\n}'
+java_file latesuper Base 'Base { }'
+java_file resigned Util 'Util {\n    static int rsRun(String x) { return 1; }\n}'
+for LINKED in latecallee latesuper resigned; do
+    sync_and_wait "$LINKED" || fail "the sync of $LINKED completes"
+done
+expect "$(edges latecallee CALLS lcGo lcRun)" = 1 "a sync declaring lcRun links the unchanged lcGo to it"
+expect "$(rest_callers latecallee lcRun)" = lcGo "/callers lists lcGo"
+expect "$(edges latesuper EXTENDS Child Base)" = 1 "a sync declaring Base links the unchanged Child to it"
+expect "$(edges resigned CALLS rsGo rsRun)" = 1 "rsGo still calls rsRun once its parameter type has changed"
+expect "$(neo4j_query_value "MATCH (:Entity {repo_name: 'resigned', name: 'rsGo'})-[:CALLS]->(e:Entity {name: 'rsRun'}) RETURN e.signature CONTAINS 'String'")" \
+    = true "the call goes to rsRun(String)"
+expect "$(rest_callers resigned rsRun)" = rsGo "/callers lists rsGo"
+expect "$(qdrant_point_count latecallee lcRun)" = 1 "lcRun has a vector"
+curl -sf -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d '{"filter": {"must": [{"key": "repo_name", "match": {"value": "latecallee"}}]}}' \
+    "$E2E_QDRANT_HTTP/collections/$QDRANT_COLLECTION/points/delete?wait=true"
+expect "$(qdrant_point_count latecallee lcRun)" = 0 "the vectors of latecallee are deleted"
+sync_and_wait latecallee || fail "the sync of latecallee without vectors completes"
+expect "$(qdrant_point_count latecallee lcRun)" = 1 "a sync brings its vectors back (knot#199)"
+
+# A static ("dumb") git remote of the bare repositories in a directory. While
+# the file <hold> exists, a clone gets the refs and waits for the objects.
+cat > "$SUITE_DIR/static_remote.py" <<'PY'
+import functools, http.server, os, sys, time
+
+port, directory, hold = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+
+class Remote(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        while "/objects/" in self.path and os.path.exists(hold):
+            time.sleep(0.1)
+        try:
+            super().do_GET()
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+handler = functools.partial(Remote, directory=directory)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+PY
+SW_PORT=$((SERVER_PORT + 22))
+SW_ROOT="$FIXTURE_DIR/static"
+SW_HOLD="$SUITE_DIR/static.hold"
+start_static_remote() {
+    python3 "$SUITE_DIR/static_remote.py" "$SW_PORT" "$SW_ROOT" "$SW_HOLD" &
+    STATIC_PID=$!
+    local _
+    for _ in $(seq 1 50); do
+        curl -s -o /dev/null "http://127.0.0.1:$SW_PORT/" && return 0
+        sleep 0.1
+    done
+    return 1
+}
+# bare_of <dir> <name> <function>: the bare repository <dir>/<name>.git
+# holding <function> in a.py, on main and on the tag v1, ready to be served.
+bare_of() {
+    make_tree "$1/$2-src" "$3"
+    git -C "$1/$2-src" tag v1
+    git clone -q --bare "$1/$2-src" "$1/$2.git"
+    git -C "$1/$2.git" update-server-info
+}
+
+# ── Test AQ: a sync after a re-registration that failed (#80, #84) ──
+echo -e "\n${CYAN}Test AQ: a re-registration that fails keeps the index, and a later sync reads the new URL${NC}"
+bare_of "$FIXTURE_DIR/one" moved old_url_fn
+bare_of "$SW_ROOT" moved new_url_fn
+MV_NEW="http://127.0.0.1:$SW_PORT/moved.git"
+# moved_registration <url> <branch>: re-registers it and waits for the job.
+moved_registration() {
+    register_json "$(jq -n --arg url "$1" --arg branch "$2" '{url: $url, branch: $branch}')" >/dev/null
+    wait_status moved error || true
+}
+# expect_moved_kept <what>: the old URL's index and checkout are still there.
+expect_moved_kept() {
+    expect "$(explored moved a.py old_url_fn)" = 1 "$1 keeps the index"
+    expect_kept "$WORKSPACE_DIR/moved/.git/HEAD"
+}
+if [ "$(register_repo "$FIXTURE_DIR/one/moved.git")" = moved ] && wait_indexed moved; then
+    moved_registration "file://$FIXTURE_DIR/one/moved.git" 'mai*'
+    case "$(repo_field moved last_error)" in
+        *"branch 'mai*' not found"*) pass "a branch that only matches as a pattern is not found" ;;
+        *) fail "a branch that only matches as a pattern is not found (got: $(repo_field moved last_error))" ;;
+    esac
+    expect_moved_kept "the registration on 'mai*'"
+    moved_registration "$MV_NEW" main
+    expect_moved_kept "the registration to a URL that does not answer"
+    curl -s -o /dev/null -X POST "$BASE_URL/api/repos/moved/sync"
+    wait_idle
+    expect "$(repo_field moved status)" = error "a sync while the new URL does not answer ends in error"
+    case "$(repo_field moved last_error)" in
+        *"$MV_NEW is unreachable"*) pass "its last_error names the new URL" ;;
+        *) fail "its last_error names the new URL (got: $(repo_field moved last_error))" ;;
+    esac
+    expect_moved_kept "that sync"
+    if start_static_remote && sync_and_wait moved; then
+        expect "$(explored moved a.py new_url_fn)" = 1 "once it answers, a sync indexes the new URL's content"
+        expect "$(explored moved a.py old_url_fn)" = 0 "and drops the old one's"
+        expect "$(git -C "$WORKSPACE_DIR/moved" config --get remote.origin.url)" = "$MV_NEW" "the checkout is a clone of the new URL"
+        expect "$(repo_field moved last_full_rebuild_knot_version)" = "$(knot_lib_version)" "which rebuilt the index"
+    else
+        fail "the sync completes once the new URL answers"
+    fi
+else
+    fail "the repository of the old URL is indexed"
+fi
+
+# ── Test AR: a server killed during a first clone (#81, #82, #83) ──
+echo -e "\n${CYAN}Test AR: a server killed during a first clone recovers it, and the re-registration queued behind it${NC}"
+KC_WS="$FIXTURE_DIR/ws-killed"
+mkdir -p "$KC_WS"
+ln -s /tmp/fastembed_cache_shared "$KC_WS/fastembed_cache"
+bare_of "$FIXTURE_DIR/one" requeued before_restart_fn
+bare_of "$FIXTURE_DIR/two" requeued after_restart_fn
+bare_of "$SW_ROOT" killed killed_clone_fn
+if start_side_server $((SERVER_PORT + 11)) "$FIXTURE_DIR" "$KC_WS" "$SUITE_DIR/side-killed.log" \
+    && [ "$(register_repo "$FIXTURE_DIR/one/requeued.git")" = requeued ] && wait_indexed requeued; then
+    touch "$SW_HOLD"
+    register_json "$(jq -n --arg url "http://127.0.0.1:$SW_PORT/killed.git" '{url: $url, branch: "v1"}')" >/dev/null
+    for _ in $(seq 1 60); do
+        [ -e "$KC_WS/killed/.git/HEAD" ] && break
+        sleep 0.5
+    done
+    register_repo "$FIXTURE_DIR/two/requeued.git" >/dev/null
+    expect "$(repo_field killed status)/$(repo_field requeued status)" = cloning/queued \
+        "a clone waits for its objects, with a re-registration queued behind it"
+    # As a container's kill does: the server and its git die at once.
+    kill -9 "$SIDE_PID"
+    pkill -9 -f "127.0.0.1:$SW_PORT/killed.git" || true
+    stop_side_server
+    rm -f "$SW_HOLD"
+    if start_side_server $((SERVER_PORT + 11)) "$FIXTURE_DIR" "$KC_WS" "$SUITE_DIR/side-killed-2.log" \
+        && wait_indexed killed && wait_status requeued indexed; then
+        expect "$(explored killed a.py killed_clone_fn)" = 1 "the interrupted clone of a tag is indexed after the restart"
+        expect "$(git -C "$KC_WS/killed" rev-parse HEAD)" = "$(git -C "$SW_ROOT/killed.git" rev-parse 'v1^{commit}')" \
+            "its checkout is at the tag's commit"
+        expect "$(explored requeued a.py after_restart_fn)" = 1 "the queued re-registration indexes the new URL's content"
+        expect "$(explored requeued a.py before_restart_fn)" = 0 "and not the old one's"
+        if grep -q "Recovering stuck repo 'requeued' (was queued): a Clone was requested" "$SERVER_LOG"; then
+            pass "it is recovered as the Clone it was"
+        else
+            fail "it is recovered as the Clone it was"
+        fi
+        touch "$KC_WS/requeued/.git/index.lock"
+        make_tree "$FIXTURE_DIR/two/requeued-src" locked_out_fn
+        git -C "$FIXTURE_DIR/two/requeued-src" push -q "$FIXTURE_DIR/two/requeued.git" main
+        if sync_and_wait requeued; then
+            expect "$(explored requeued a.py locked_out_fn)" = 1 "a sync gets past the index.lock of a killed git"
+        else
+            fail "a sync gets past the index.lock of a killed git"
+        fi
+        if [ -e "$KC_WS/requeued/.git/index.lock" ]; then
+            fail "the leftover index.lock is gone"
+        else
+            pass "the leftover index.lock is gone"
+        fi
+    else
+        fail "both repositories are indexed after the restart"
+    fi
+else
+    fail "the server to be killed starts and indexes a repository"
+fi
+kill "$STATIC_PID" 2>/dev/null || true
+stop_side_server
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -2246,6 +2456,9 @@ echo "  - Callers of a Java annotation list the methods it is written on"
 echo "  - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics"
 echo "  - A file restored by a later sync gets its unchanged callers back"
 echo "  - A silent remote, or one asking for credentials, ends in error and stops neither the queue nor SIGTERM"
+echo "  - A sync links the unchanged files using what it declares, and re-indexes lost vectors"
+echo "  - A failed re-registration keeps the index, and a later sync reads the registered URL"
+echo "  - A clone, a re-registration and a sync cut short by a kill are recovered"
 echo "  - A local library's sync left queued at a restart keeps its consumers' calls"
 echo "  - A registration over an emptied registry is refused and deletes nothing"
 echo "  - SIGTERM stops the server while a log stream client is connected"

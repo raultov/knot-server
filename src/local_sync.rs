@@ -162,6 +162,16 @@ pub fn is_working_tree_switch(old: &str, new: &str) -> bool {
     is_own_git_dir(old, new) || is_own_git_dir(new, old)
 }
 
+/// Whether the URLs `a` and `b` name the same source: the same URL, or the
+/// same existing local path, however each spells it (`git clone` records an
+/// absolute path for a relative one).
+pub fn is_same_source(a: &str, b: &str) -> bool {
+    a == b
+        || local_source_path(a)
+            .zip(local_source_path(b))
+            .is_some_and(|(a, b)| fs::canonicalize(a).is_ok_and(|a| is_same_dir(&a, b)))
+}
+
 /// Whether `git` is the `.git` of the working tree `tree`.
 fn is_own_git_dir(tree: &Path, git: &Path) -> bool {
     git.file_name() == Some(".git".as_ref())
@@ -742,6 +752,35 @@ mod tests {
             !is_local_path(&path),
             "bare git repo must be cloned, not synced as a local working tree"
         );
+    }
+
+    /// Issue #80: two spellings of a local path are one source, as are a
+    /// `file://` URL and its path; two remote URLs only when they are equal.
+    #[test]
+    fn test_is_same_source_compares_paths_by_what_they_name() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("x.git");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(dir.path().join("y.git")).unwrap();
+        let url = |path: &Path| path.to_string_lossy().into_owned();
+        let same = |other: &str| is_same_source(&url(&repo), other);
+        assert!(same(&url(&repo)));
+        assert!(same(&format!("file://{}", repo.display())));
+        assert!(same(&url(&dir.path().join("y.git/../x.git"))));
+        assert!(!same(&url(&dir.path().join("y.git"))));
+        assert!(!same("https://host/x.git"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+            assert!(same(&url(&link.join("x.git"))));
+        }
+
+        fs::remove_dir(&repo).unwrap();
+        assert!(same(&url(&repo)), "a source that is gone is still itself");
+        assert!(is_same_source("https://host/x", "https://host/x"));
+        assert!(!is_same_source("https://host/x", "https://host/x.git"));
+        assert!(!is_same_source("git@host:x.git", "ssh://git@host/x.git"));
     }
 
     /// Issue #60: a working tree and its own `.git`, a directory or a linked

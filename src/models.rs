@@ -89,6 +89,12 @@ pub struct RepoEntry {
     /// Error of the last failed job, cleared by the next successful one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The job the repository was `Queued` for, until it is claimed (issue
+    /// #82): the job itself is only in the memory of the node that queued it,
+    /// and a `Clone` recovered as a `Pull` would keep the checkout the
+    /// registration replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_job: Option<JobKind>,
     /// A job requested while the repository was queued or a job was running.
     /// The worker runs it once, after the current job (several requests
     /// collapse into one, a `Clone` superseding a `Pull`).
@@ -476,7 +482,7 @@ pub struct AppState {
     pub embedder: Option<Arc<Mutex<Embedder>>>,
     pub workspace_dir: String,
     pub registry: Arc<Mutex<Registry>>,
-    pub job_tx: tokio::sync::mpsc::Sender<IndexJob>,
+    pub job_tx: crate::jobs::JobSender,
     pub qdrant_url: String,
     pub qdrant_collection: String,
     pub neo4j_uri: String,
@@ -675,6 +681,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -849,6 +856,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Error,
             last_error: Some("boom".into()),
+            queued_job: None,
             pending_job: Some(JobKind::Pull),
             clean_generation: None,
             last_full_rebuild_knot_version: None,

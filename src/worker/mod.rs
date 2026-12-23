@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tracing::Instrument;
 
 use crate::cleanup::CleanupScope;
+use crate::jobs::JobSender;
 use crate::locking::{FileLock, acquire_file_lock_with_retry, repo_lock_path};
 use crate::models::{IndexJob, RepoEntry};
 
@@ -34,8 +35,9 @@ fn take_repo_entry(state: &Arc<crate::models::AppState>, repo_id: &str) -> Optio
 }
 
 /// Transition the repo from `Queued` to its in-progress status. Returns the
-/// job to run — `job`, or the `Clone` requested since it was queued — or
-/// `None` when the job is stale and must be dropped.
+/// job to run, the one the registry recorded rather than `job`
+/// ([`crate::registry::Registry::claim_job`]), or `None` when the job is
+/// stale and must be dropped.
 fn claim_queued_job(
     state: &Arc<crate::models::AppState>,
     repo_id: &str,
@@ -48,14 +50,17 @@ fn claim_queued_job(
             return None;
         }
     };
+    // Under the registry lock, which a request holds too: it finds the job
+    // still waiting here, or the repository claimed.
+    state.job_tx.received(repo_id);
     match registry.claim_job(repo_id, job.kind()) {
         Ok(Some(kind)) => {
             if kind != job.kind() {
                 tracing::info!(
-                    "Running {:?} job {:?} for '{}' instead: it was requested while queued",
+                    "Running a {:?} job for '{}' in the place of {:?}: it is the one requested",
                     kind,
-                    job,
-                    repo_id
+                    repo_id,
+                    job
                 );
             }
             Some(kind.into_job(repo_id.to_string()))
@@ -94,11 +99,8 @@ const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1
 /// Enqueue `job` once nobody holds `lock_path`. Its repository is `Queued`,
 /// and a sync of a queued repository adds no job, so without it the
 /// repository stayed queued until the server restarted (issue #43).
-pub(crate) fn requeue_when_unlocked(
-    job_tx: tokio::sync::mpsc::Sender<IndexJob>,
-    job: IndexJob,
-    lock_path: PathBuf,
-) {
+pub(crate) fn requeue_when_unlocked(job_tx: JobSender, job: IndexJob, lock_path: PathBuf) {
+    job_tx.hold(&job);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(LOCK_POLL_INTERVAL).await;
@@ -116,6 +118,7 @@ pub(crate) fn requeue_when_unlocked(
 /// left it queued until the server restarted.
 fn requeue_later(state: &Arc<crate::models::AppState>, job: IndexJob, delay: std::time::Duration) {
     let job_tx = state.job_tx.clone();
+    job_tx.hold(&job);
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         // Fails only once the worker is gone, at shutdown.
@@ -132,6 +135,7 @@ pub async fn worker_loop(
         tracing::info!("Worker picked up job: {:?} for {}", job, repo_id);
 
         if take_repo_entry(&state, &repo_id).is_none() {
+            state.job_tx.received(&repo_id);
             continue;
         }
 
@@ -719,23 +723,40 @@ fn mark_indexed(
     Ok(())
 }
 
+/// Whether `job` can pull the checkout of `repo`
+/// ([`crate::git::checkout_defect`]). A `Clone` replaces it, whatever it is,
+/// and a local source is mirrored again.
+async fn has_checkout_to_pull(repo: &RepoEntry, job: &IndexJob) -> anyhow::Result<bool> {
+    if matches!(job, IndexJob::Clone { .. }) || crate::local_sync::is_local_path(&repo.url) {
+        return Ok(false);
+    }
+    let defect = crate::git::checkout_defect(repo).await?;
+    if let Some(defect) = defect {
+        tracing::warn!(
+            "Worker: the checkout of '{}' cannot be pulled, {defect}: cloning it again",
+            repo.id
+        );
+    }
+    Ok(defect.is_none())
+}
+
 /// The plan of `job` when it rebuilds the index from scratch on the existing
 /// checkout (issue #44): a `Pull` of a repository with a clean sync pending
 /// and a checkout to rebuild from. Without a checkout the `Pull` falls back to
 /// a fresh clone, as a sync's does, which rebuilds from scratch anyway; so
 /// does a `Clone`. Refusing it would fail every later sync until the
 /// repository is registered again.
-fn clean_pass_plan(repo: &RepoEntry, job: &IndexJob) -> Option<plan::JobPlan> {
+fn clean_pass_plan(repo: &RepoEntry, job: &IndexJob, has_checkout: bool) -> Option<plan::JobPlan> {
     if repo.clean_generation.is_none() || !matches!(job, IndexJob::Pull { .. }) {
         return None;
     }
-    clean_plan(repo).ok()
+    clean_plan(repo, has_checkout).ok()
 }
 
 /// The plan of a clean pass of `repo` (issue #44), or why it cannot run.
-pub(crate) fn clean_plan(repo: &RepoEntry) -> Result<plan::JobPlan, String> {
-    let exists = Path::new(&repo.local_path).join(".git").exists();
-    plan::decide_clean_plan(exists, crate::local_sync::is_local_path(&repo.url)).ok_or_else(|| {
+pub(crate) fn clean_plan(repo: &RepoEntry, has_checkout: bool) -> Result<plan::JobPlan, String> {
+    let is_local = crate::local_sync::is_local_path(&repo.url);
+    plan::decide_clean_plan(has_checkout, is_local).ok_or_else(|| {
         format!(
             "a clean sync rebuilds the index on the existing checkout, and {} has none; \
              register the repository again to clone it",
@@ -889,12 +910,10 @@ async fn run_locked_job(
     //    needed (under the lock, so no race with re-registration)
     //    A clean pass keeps the checkout and wipes only after its fetch.
     let is_local = crate::local_sync::is_local_path(&repo.url);
-    let clean_pass = clean_pass_plan(repo, job);
+    let has_checkout = has_checkout_to_pull(repo, job).await?;
+    let clean_pass = clean_pass_plan(repo, job, has_checkout);
     let clean = clean_pass.is_some();
-    let job_plan = clean_pass.unwrap_or_else(|| {
-        let exists = Path::new(&repo.local_path).join(".git").exists();
-        decide_job_plan(job, exists, is_local)
-    });
+    let job_plan = clean_pass.unwrap_or_else(|| decide_job_plan(job, has_checkout, is_local));
     tracing::info!(
         "Worker: job plan for '{}': {:?}, clean pass: {clean}",
         repo.id,
@@ -1354,8 +1373,10 @@ mod tests {
         let job = IndexJob::Pull {
             repo_id: "repo-a".into(),
         };
+        state.job_tx.hold(&job);
         let claimed = claim_queued_job(&state, "repo-a", &job);
         assert!(matches!(claimed, Some(IndexJob::Pull { .. })));
+        assert!(!state.job_tx.has_job_of("repo-a"), "issue #79");
 
         let status = state
             .registry
@@ -1366,6 +1387,27 @@ mod tests {
             .status
             .clone();
         assert_eq!(status, RepoStatus::Pulling);
+    }
+
+    /// Issue #79: the job of a repository deleted since is no longer in this
+    /// node's queue once the worker has dropped it, so it does not cover a
+    /// request for the same id, registered again on another node.
+    #[tokio::test]
+    async fn test_worker_loop_takes_a_deleted_repos_job_out_of_the_queue() {
+        let dir = TempDir::new().unwrap();
+        let (state, rx) = create_test_state_with_rx(&dir.path().join("workspace")).await;
+        state.job_tx.try_send(pull("unregistered")).unwrap();
+        assert!(state.job_tx.has_job_of("unregistered"));
+        let worker = tokio::spawn(worker_loop(rx, state.clone()));
+        let taken = async {
+            while state.job_tx.has_job_of("unregistered") {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), taken)
+            .await
+            .expect("the worker takes the job");
+        worker.abort();
     }
 
     /// A claim that fails leaves the repository `Queued`, and a sync of a
@@ -1390,6 +1432,7 @@ mod tests {
             repo_id: "repo-r".into(),
         };
         assert!(claim_queued_job(&state, "repo-r", &job).is_none());
+        assert!(state.job_tx.has_job_of("repo-r"), "it still covers a sync");
 
         std::fs::remove_dir(&registry_file).unwrap();
         std::fs::write(&registry_file, saved).unwrap();
@@ -1456,6 +1499,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1585,6 +1629,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexed,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1638,6 +1683,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Error,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1717,6 +1763,7 @@ mod tests {
             last_indexed: None,
             status: RepoStatus::Indexing,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -1868,6 +1915,7 @@ mod tests {
             last_indexed: Some("2026-07-06T00:00:00Z".into()),
             status: RepoStatus::Indexing,
             last_error: None,
+            queued_job: None,
             pending_job: None,
             clean_generation: None,
             last_full_rebuild_knot_version: None,
@@ -2320,6 +2368,7 @@ mod tests {
         let updated = registry_entry(&state, "alpha");
         assert_eq!(updated.status, RepoStatus::Queued);
         assert_eq!(updated.pending_job, Some(crate::models::JobKind::Pull));
+        assert!(state.job_tx.has_job_of("alpha"), "it still covers a sync");
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         assert!(job_rx.try_recv().is_err(), "nothing while the lock is held");
 
@@ -2478,6 +2527,44 @@ mod tests {
         assert!(marker.exists() && local.join("README.md").exists());
     }
 
+    /// Issue #80: a sync after a re-registration to another URL failed reads
+    /// that URL. While it does not answer, the job fails and the checkout and
+    /// the index of the old one stay; once it does, it is cloned.
+    #[tokio::test]
+    async fn test_pull_of_another_urls_checkout_clones_the_registered_url() {
+        let dir = TempDir::new().unwrap();
+        let old_url = create_bare_repo(dir.path());
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let (mut repo, marker) = seed_clean_pending(&state, "moved", &old_url);
+        repo.clean_generation = None;
+        repo.url = "https://invalid.example/moved.git".into();
+        let register = |repo: &RepoEntry| {
+            let mut registry = state.registry.lock().unwrap();
+            registry.add_or_replace(repo.clone()).unwrap();
+        };
+        register(&repo);
+        let error = process_repository(&repo, &state, &pull("moved"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unreachable"), "{error:#}");
+        assert!(marker.exists());
+        assert!(registry_entry(&state, "moved").last_indexed.is_some());
+
+        let new_source = dir.path().join("new");
+        std::fs::create_dir_all(&new_source).unwrap();
+        repo.url = create_bare_repo(&new_source);
+        register(&repo);
+        // The test state has no databases, so the job fails after the clone.
+        let _ = process_repository(&repo, &state, &pull("moved")).await;
+        assert!(!marker.exists(), "the old checkout is replaced");
+        assert_eq!(
+            crate::git::checkout_defect(&repo).await.unwrap(),
+            None,
+            "by a clone of the registered URL"
+        );
+    }
+
     /// Issue #44: a pending clean sync of a remote repository whose checkout
     /// is gone does not fail every later job: the `Pull` falls back to a fresh
     /// clone, as a sync's does.
@@ -2504,7 +2591,7 @@ mod tests {
             .add_or_replace(repo.clone())
             .unwrap();
 
-        assert!(clean_pass_plan(&repo, &pull("nockout")).is_none());
+        assert!(clean_pass_plan(&repo, &pull("nockout"), false).is_none());
         let result = process_repository(&repo, &state, &pull("nockout")).await;
         if let Err(error) = &result {
             assert!(!format!("{error:#}").contains("has none"), "{error:#}");
@@ -2528,13 +2615,13 @@ mod tests {
         repo.clean_generation = Some(3);
         let job = crate::scheduler::recovery_job(&repo);
         assert!(matches!(job, IndexJob::Pull { .. }));
-        assert!(clean_pass_plan(&repo, &job).is_some());
+        assert!(clean_pass_plan(&repo, &job, true).is_some());
         let clone = IndexJob::Clone {
             repo_id: "resumed".into(),
         };
-        assert!(clean_pass_plan(&repo, &clone).is_none());
+        assert!(clean_pass_plan(&repo, &clone, true).is_none());
         repo.clean_generation = None;
-        assert!(clean_pass_plan(&repo, &job).is_none());
+        assert!(clean_pass_plan(&repo, &job, true).is_none());
     }
 
     /// Issue #69: an interrupted job of a local source resumes as a `Pull`
@@ -2593,7 +2680,7 @@ mod tests {
 
         assert!(claim_queued_job(&state, "again", &job).is_some());
         let claimed = registry_entry(&state, "again");
-        assert!(clean_pass_plan(&claimed, &job).is_some());
+        assert!(clean_pass_plan(&claimed, &job, true).is_some());
         mark_indexed(&state, &claimed, true, None).unwrap();
         let entry = registry_entry(&state, "again");
         assert_eq!(entry.clean_generation, None);
@@ -2735,8 +2822,8 @@ mod tests {
 
     /// Issue #60: a repository indexed from `seed`, the working tree
     /// `create_bare_repo` makes on `main`, whose checkout `local` holds
-    /// `files` and a saved state, re-registered as `url` and ready for its
-    /// `Clone`.
+    /// `files` and the saved state of a run cut short, re-registered as `url`
+    /// and ready for its `Clone`.
     fn seed_switch(
         state: &Arc<crate::models::AppState>,
         url: &Path,
@@ -2749,6 +2836,7 @@ mod tests {
         }
         let mut saved = knot::pipeline::state::IndexState {
             embed_model: Some(state.embed_model.clone()),
+            unfinished_run: true,
             ..Default::default()
         };
         saved.file_hashes.insert("README.md".into(), "h1".into());
@@ -2771,11 +2859,14 @@ mod tests {
         IndexJob::Clone { repo_id: id.into() }
     }
 
-    /// The tracked files of the saved state in `local`.
+    /// The tracked files of the saved state in `local`, which must still say
+    /// that the run before was cut short: the next one binds the references
+    /// that run left behind (knot 1.33.1, issue #85).
     fn saved_files(local: &Path) -> Vec<String> {
         let saved =
             knot::pipeline::state::IndexState::load_for_indexer(&local.to_string_lossy(), "", true)
                 .unwrap();
+        assert!(saved.unfinished_run);
         saved.file_hashes.into_keys().collect()
     }
 

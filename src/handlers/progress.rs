@@ -386,6 +386,7 @@ mod tests {
                 last_indexed: None,
                 status: RepoStatus::Indexed,
                 last_error: None,
+                queued_job: None,
                 pending_job: None,
                 clean_generation: None,
                 last_full_rebuild_knot_version: None,

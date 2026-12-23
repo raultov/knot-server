@@ -97,6 +97,9 @@ The server heals itself; check before intervening:
 - A repository in `cloning`/`pulling`/`indexing` whose lock no live worker holds
   (its node crashed) is re-queued after two consecutive checks
   (`KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS`, default 60 s).
+- A repository still `queued` on a node that died is not re-queued by itself. Sync it on
+  a live node (knot-server 0.26.0; an earlier one answers `already queued` and runs
+  nothing), or start a node.
 - A lock file older than `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` (default 1 h) that
   nobody holds, on a repository still in `cloning`/`pulling`/`indexing`, is removed
   and the repository re-queued. Every finished job leaves its lock file behind; on

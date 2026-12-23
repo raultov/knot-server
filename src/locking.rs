@@ -1,5 +1,7 @@
-use std::fs::{self, File};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
@@ -110,17 +112,52 @@ pub async fn acquire_file_lock_with_retry(lock_path: &Path) -> anyhow::Result<Fi
 /// Whether a live process (another node, or a worker of this one) holds the
 /// lock right now. A missing lock file is never held. The probe takes the lock
 /// without blocking and releases it at once; any probe error counts as held,
-/// so callers err on the side of leaving the repository alone.
+/// so callers err on the side of leaving the repository alone, and is logged:
+/// nothing else tells such a lock from one a job holds.
 pub fn is_lock_held(lock_path: &Path) -> bool {
-    let Ok(file) = File::open(lock_path) else {
-        return false;
+    let probed = probe_lock(lock_path);
+    let mut failing = FAILING_PROBES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match probed {
+        Ok(held) => {
+            failing.remove(lock_path);
+            held
+        }
+        Err(e) => {
+            if failing.insert(lock_path.to_path_buf()) {
+                tracing::warn!(
+                    "Cannot tell whether {} is locked, taking it as held: {e}",
+                    lock_path.display()
+                );
+            }
+            true
+        }
+    }
+}
+
+/// The lock files whose last probe failed, so that a failure is logged when
+/// it starts: a job waiting for a lock probes it every second.
+static FAILING_PROBES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// [`is_lock_held`], or why the lock could not be probed. The file is opened
+/// for writing: NFSv4, and so EFS, refuses an exclusive lock on a read-only
+/// descriptor (`EBADF`), and a free lock then read as held for ever (issue
+/// #86). It is neither created nor truncated, which would refresh the
+/// modification time [`is_lock_stale`] reads.
+fn probe_lock(lock_path: &Path) -> std::io::Result<bool> {
+    let file = match OpenOptions::new().write(true).open(lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
     match file.try_lock_exclusive() {
         Ok(()) => {
             let _ = FileExt::unlock(&file);
-            false
+            Ok(false)
         }
-        Err(_) => true,
+        Err(e) if is_contended(&e) => Ok(true),
+        Err(e) => Err(e),
     }
 }
 
@@ -254,6 +291,48 @@ mod tests {
             acquire_file_lock(&lock_path).is_ok(),
             "the probe must release the lock it took"
         );
+    }
+
+    /// Issue #86: NFSv4 only gives an exclusive lock on a file opened for
+    /// writing. Local disks do not mind, so the probe's open mode shows here
+    /// through a file its owner may write and not read (root may do both).
+    #[cfg(unix)]
+    #[test]
+    fn test_is_lock_held_opens_the_file_for_writing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("alpha.lock");
+        let held = acquire_file_lock(&lock_path).unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(is_lock_held(&lock_path));
+        drop(held);
+        assert!(!is_lock_held(&lock_path));
+    }
+
+    /// Issue #86: a lock file that cannot be probed is held, on a doubt. Only
+    /// a missing one is free without a probe.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_lock_that_cannot_be_probed_is_held() {
+        let dir = TempDir::new().unwrap();
+        let not_a_dir = dir.path().join("file");
+        fs::write(&not_a_dir, "").unwrap();
+        assert!(is_lock_held(&not_a_dir.join("alpha.lock")));
+    }
+
+    /// The probe leaves the lock file's age alone: `recover_stale_lock` tells
+    /// a crashed job by it.
+    #[test]
+    fn test_is_lock_held_keeps_the_modification_time() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("alpha.lock");
+        let hour = Duration::from_secs(3600);
+        let file = File::create(&lock_path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * hour)
+            .unwrap();
+        drop(file);
+        assert!(!is_lock_held(&lock_path));
+        assert!(is_lock_stale(&lock_path, hour));
     }
 
     #[tokio::test]

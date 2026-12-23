@@ -8,6 +8,10 @@
 #   2. Start Instance B (shared workspace)
 #   3. Force A to acquire a lock, then kill -9 A
 #   4. Verify B detects the stale lock, cleans it, and re-processes the repo
+#   5. Start A again, hold its worker, queue two repos on it and kill -9 A:
+#      a sync of one and a re-registration of the other on B run (#79)
+#   6. Stop B, leave a repo in `pulling` with a free lock, and start A with
+#      NFSv4's rule for flock(): it recovers the repo (#86)
 
 set -e
 set -u
@@ -93,7 +97,7 @@ echo -e "${GREEN}knot-server Cluster Coordination E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
 # ── Step 0: Setup ────────────────────────────────────────────────
-echo -e "\n${YELLOW}[0/5] Setup: databases, fixtures, build...${NC}"
+echo -e "\n${YELLOW}[0/7] Setup: databases, fixtures, build...${NC}"
 
 # Start the databases (tests/lib/e2e_db.sh)
 e2e_db_start || exit 1
@@ -149,7 +153,7 @@ knot_server_build_bin || exit 1
 BINARY="$KNOT_SERVER_BIN"
 
 # ── Step 1: Start Instance A ─────────────────────────────────────
-echo -e "\n${YELLOW}[1/5] Starting Instance A (port $SERVER_A_PORT)...${NC}"
+echo -e "\n${YELLOW}[1/7] Starting Instance A (port $SERVER_A_PORT)...${NC}"
 
 start_server() {
     local port="$1"
@@ -172,22 +176,24 @@ start_server() {
 SERVER_A_LOG="/tmp/knot-cluster-e2e-a-$$.log"
 SERVER_A_PID=$(start_server "$SERVER_A_PORT" "$SERVER_A_LOG")
 
-# Wait for Instance A to be ready
-for i in $(seq 1 90); do
-    if curl -sf "http://localhost:$SERVER_A_PORT/api/health" > /dev/null 2>&1; then
-        echo "  Instance A ready"
-        break
-    fi
-    if [ "$i" -eq 90 ]; then
-        echo -e "${RED}Instance A failed to start${NC}"
-        cat "$SERVER_A_LOG"
-        exit 1
-    fi
-    sleep 1
-done
+# wait_for_ready <A or B> <port> <log>
+wait_for_ready() {
+    local _
+    for _ in $(seq 1 90); do
+        if curl -sf "http://localhost:$2/api/health" > /dev/null 2>&1; then
+            echo "  Instance $1 ready"
+            return 0
+        fi
+        sleep 1
+    done
+    echo -e "${RED}Instance $1 failed to start${NC}"
+    cat "$3"
+    exit 1
+}
+wait_for_ready A "$SERVER_A_PORT" "$SERVER_A_LOG"
 
 # ── Step 2: Register repos via Instance A ────────────────────────
-echo -e "\n${YELLOW}[2/5] Registering repos via Instance A...${NC}"
+echo -e "\n${YELLOW}[2/7] Registering repos via Instance A...${NC}"
 
 BASE_A="http://localhost:$SERVER_A_PORT"
 
@@ -244,24 +250,12 @@ assert_status "$STATUS_A_BETA" "indexed" "repo-beta is indexed on A"
 assert_status "$STATUS_A_GAMMA" "indexed" "repo-gamma is indexed on A"
 
 # ── Step 3: Start Instance B ─────────────────────────────────────
-echo -e "\n${YELLOW}[3/5] Starting Instance B (port $SERVER_B_PORT)...${NC}"
+echo -e "\n${YELLOW}[3/7] Starting Instance B (port $SERVER_B_PORT)...${NC}"
 
 SERVER_B_LOG="/tmp/knot-cluster-e2e-b-$$.log"
 SERVER_B_PID=$(start_server "$SERVER_B_PORT" "$SERVER_B_LOG")
 
-# Wait for Instance B to be ready
-for i in $(seq 1 90); do
-    if curl -sf "http://localhost:$SERVER_B_PORT/api/health" > /dev/null 2>&1; then
-        echo "  Instance B ready"
-        break
-    fi
-    if [ "$i" -eq 90 ]; then
-        echo -e "${RED}Instance B failed to start${NC}"
-        cat "$SERVER_B_LOG"
-        exit 1
-    fi
-    sleep 1
-done
+wait_for_ready B "$SERVER_B_PORT" "$SERVER_B_LOG"
 
 BASE_B="http://localhost:$SERVER_B_PORT"
 
@@ -272,7 +266,7 @@ assert_contains "$LIST_B" '"repo-beta"' "repo-beta visible on B"
 assert_contains "$LIST_B" '"repo-gamma"' "repo-gamma visible on B"
 
 # ── Step 4: Create orphaned lock file and kill Instance A ─────────
-echo -e "\n${YELLOW}[4/5] Simulating orphaned lock after crash of A...${NC}"
+echo -e "\n${YELLOW}[4/7] Simulating orphaned lock after crash of A...${NC}"
 
 LOCK_PATH="$SHARED_WORKSPACE/.locks/repo-alpha.lock"
 
@@ -315,9 +309,13 @@ echo "  Instance A killed (SIGKILL)"
 # only then is an old lock orphaned (issue #22). Write it as the server does:
 # under the registry lock, through an atomic rename.
 REGISTRY="$SHARED_WORKSPACE/repos.json"
-flock "$SHARED_WORKSPACE/repos.json.lock" sh -c \
-    'jq "(.repositories[] | select(.id == \"repo-alpha\") | .status) = \"indexing\"" "$1" > "$1.e2e" && mv "$1.e2e" "$1"' \
-    _ "$REGISTRY"
+# leave_alpha <status>: what the registry says of repo-alpha.
+leave_alpha() {
+    flock "$SHARED_WORKSPACE/repos.json.lock" sh -c \
+        'jq --arg s "$2" "(.repositories[] | select(.id == \"repo-alpha\") | .status) = \$s" "$1" > "$1.e2e" && mv "$1.e2e" "$1"' \
+        _ "$REGISTRY" "$1"
+}
+leave_alpha indexing
 echo "  repo-alpha left in 'indexing' in the shared registry, as A's crash would"
 
 # Verify A is dead
@@ -336,7 +334,7 @@ echo "  repo-alpha lock artificially aged (mtime set to 10s ago)"
 assert_file_exists "$LOCK_PATH" "repo-alpha lock orphaned on disk after crash"
 
 # ── Step 5: Verify B detects stale lock and recovers ─────────────
-echo -e "\n${YELLOW}[5/5] Waiting for B to detect stale lock and recover...${NC}"
+echo -e "\n${YELLOW}[5/7] Waiting for B to detect stale lock and recover...${NC}"
 
 # With poll_interval=2s and stale_lock_timeout=3s, B's scheduler
 # should detect the orphaned lock within ~6 seconds. When it does:
@@ -407,6 +405,122 @@ else
     fail "idle repos re-indexed $IDLE_RECOVERIES time(s) for their old lock files (issue #22)"
 fi
 
+# ── Step 6: a job queued on a node that dies (#79) ───────────────
+echo -e "\n${YELLOW}[6/7] A sync and a re-registration queued on A when it dies...${NC}"
+
+SERVER_A_LOG_2="/tmp/knot-cluster-e2e-a2-$$.log"
+SERVER_A_PID=$(start_server "$SERVER_A_PORT" "$SERVER_A_LOG_2")
+wait_for_ready A "$SERVER_A_PORT" "$SERVER_A_LOG_2"
+
+# push_class <bare repo> <class>: commits <class>.cs to its main branch.
+push_class() {
+    local tmp="$FIXTURES_ROOT/push-tmp"
+    rm -rf "$tmp"
+    git clone -q --branch main "$1" "$tmp"
+    echo "public class $2 { }" > "$tmp/$2.cs"
+    git -C "$tmp" add .
+    git -C "$tmp" -c user.email=test@test.com -c user.name=Test commit -qm "add $2"
+    git -C "$tmp" push -q origin main
+    rm -rf "$tmp"
+}
+# class_on_b <repo> <class>: how many entities B explores in <class>.cs.
+class_on_b() {
+    curl -s "$BASE_B/api/repos/$1/explore?path=$2.cs" |
+        jq --arg n "$2" '[.entities[]? | select(.name == $n)] | length'
+}
+status_on_b() {
+    curl -sf "$BASE_B/api/repos/$1" | jq -r '.status'
+}
+push_class "$REPO_BETA" PushedBeta
+push_class "$REPO_GAMMA" PushedGamma
+
+# A remote that does not answer (its refs are a FIFO) holds A's only worker
+# for the 30 s of `git ls-remote`.
+REPO_HOLD=$(create_fixture_repo "repo-hold")
+git -C "$REPO_HOLD" pack-refs --all
+mv "$REPO_HOLD/packed-refs" "$FIXTURES_ROOT/packed-refs.kept"
+mkfifo "$REPO_HOLD/packed-refs"
+register_repo "repo-hold" "$REPO_HOLD" > /dev/null
+for _ in $(seq 1 40); do
+    pgrep -f "ls-remote .*$REPO_HOLD" > /dev/null && break
+    sleep 0.25
+done
+SYNC_A=$(curl -s -X POST "$BASE_A/api/repos/repo-beta/sync")
+assert_contains "$SYNC_A" "Sync job enqueued" "A queues a sync of repo-beta behind the held job"
+curl -s -o /dev/null -X POST "$BASE_A/api/repos/repo-gamma/sync"
+SYNC_A=$(curl -s -X POST "$BASE_A/api/repos/repo-beta/sync")
+assert_contains "$SYNC_A" "already queued" "A covers a second sync with the job in its own queue"
+
+kill -9 "$SERVER_A_PID"
+wait "$SERVER_A_PID" 2>/dev/null || true
+SERVER_A_PID=""
+pkill -9 -f "$REPO_HOLD" 2>/dev/null || true
+rm -f "$REPO_HOLD/packed-refs"
+mv "$FIXTURES_ROOT/packed-refs.kept" "$REPO_HOLD/packed-refs"
+sleep 5 # two passes of B's scheduler
+assert_status "$(status_on_b repo-beta)" "queued" "repo-beta stays queued after A's death, without a request"
+
+SYNC_B=$(curl -s -X POST "$BASE_B/api/repos/repo-beta/sync")
+assert_contains "$SYNC_B" "Sync job enqueued" "a sync asked of B gets a job of its own"
+curl -s -o /dev/null -X POST "$BASE_B/api/repos" -H "Content-Type: application/json" \
+    -d "{\"url\": \"$REPO_GAMMA\"}"
+wait_for_indexed "repo-beta" "$SERVER_B_PORT" || true
+wait_for_indexed "repo-gamma" "$SERVER_B_PORT" || true
+assert_status "$(status_on_b repo-beta)" "indexed" "B runs the sync of repo-beta"
+assert_status "$(class_on_b repo-beta PushedBeta)" "1" "and indexes the commit pushed meanwhile"
+assert_status "$(status_on_b repo-gamma)" "indexed" "B runs the re-registration of repo-gamma"
+assert_status "$(class_on_b repo-gamma PushedGamma)" "1" "and indexes the commit pushed meanwhile"
+
+# ── Step 7: a workspace on NFSv4 (#86) ───────────────────────────
+echo -e "\n${YELLOW}[7/7] Recovering an interrupted repo where flock() follows NFSv4's rule...${NC}"
+
+# NFSv4 refuses an exclusive lock on a file opened read-only (EBADF). A
+# preloaded flock() applies the rule to the local disk of the workspace.
+NFS_RULE="$SHARED_WORKSPACE/nfs_flock.so"
+if ! command -v cc > /dev/null; then
+    fail "a C compiler is installed (cc), to apply NFSv4's rule"
+elif ! cc -shared -fPIC -o "$NFS_RULE" -x c - -ldl <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+int flock(int fd, int op) {
+    int (*real)(int, int) = (int (*)(int, int))dlsym(RTLD_NEXT, "flock");
+    if ((op & LOCK_EX) && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) {
+        errno = EBADF;
+        return -1;
+    }
+    return real(fd, op);
+}
+C
+then
+    fail "NFSv4's rule for flock() compiles"
+else
+    kill "$SERVER_B_PID" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+        kill -0 "$SERVER_B_PID" 2>/dev/null || break
+        sleep 0.25
+    done
+    SERVER_B_PID=""
+    leave_alpha pulling
+    if (exec 9< "$LOCK_PATH"; LD_PRELOAD="$NFS_RULE" flock -x -n 9) 2>/dev/null; then
+        fail "an exclusive lock on a file opened read-only is refused, as on NFSv4"
+    else
+        pass "an exclusive lock on a file opened read-only is refused, as on NFSv4"
+    fi
+    SERVER_A_LOG_3="/tmp/knot-cluster-e2e-a3-$$.log"
+    SERVER_A_PID=$(LD_PRELOAD="$NFS_RULE" start_server "$SERVER_A_PORT" "$SERVER_A_LOG_3")
+    wait_for_ready A "$SERVER_A_PORT" "$SERVER_A_LOG_3"
+    wait_for_indexed "repo-alpha" "$SERVER_A_PORT" || true
+    assert_contains "$(cat "$SERVER_A_LOG_3")" "Recovering stuck repo 'repo-alpha' (was pulling)" \
+        "A takes the free lock of repo-alpha for free"
+    assert_status "$(curl -sf "$BASE_A/api/repos/repo-alpha" | jq -r '.status')" "indexed" \
+        "repo-alpha is recovered"
+    assert_contains "$(curl -s -X POST "$BASE_A/api/repos/repo-alpha/sync")" "Sync job enqueued" \
+        "and a later sync is enqueued"
+fi
+
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -422,6 +536,8 @@ echo "  - Orphaned lock after crash (SIGKILL)"
 echo "  - Scheduler stale lock detection and cleanup"
 echo "  - Automatic re-enqueue and recovery by surviving node"
 echo "  - Idle repos' leftover lock files are not taken for orphaned locks"
+echo "  - Jobs queued on a node that died run when another node is asked for them"
+echo "  - A free lock on NFSv4 reads as free"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

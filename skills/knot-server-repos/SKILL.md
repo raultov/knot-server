@@ -97,13 +97,23 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos/REPO_ID/s
 Always `202`; read the message:
 
 - `Sync job enqueued`: it will run shortly.
-- `... already queued`: a queued job covers it.
+- `... already queued`: a queued job covers it. Since knot-server 0.26.0 that job is on
+  the node you asked; one queued on another node, which may be dead, does not stop
+  yours from being enqueued.
 - `... deferred`: a job is running; the status keeps showing it, `resync_pending`
   is `true`, and one extra sync runs when it ends (several requests collapse into one).
 
-A sync on a repository whose checkout is missing falls back to a fresh clone.
+A sync on a repository whose checkout is missing falls back to a fresh clone. Since
+knot-server 0.26.0 so does one whose checkout is incomplete, or a clone of another URL
+than the registered one (a re-registration to a new URL that failed): the sync reads
+the registered `url`, never the old one.
 To detect completion, compare `last_indexed` before and after: right after the
 `202` the status may still read `indexed` from the previous run.
+
+Register and sync libraries before the repositories that use them. A declaration added
+to a library after a consumer was indexed gets that consumer's callers only once the
+calling file is indexed again, or with a clean sync of the consumer: a sync of the
+library, or of the unchanged consumer, does not link them.
 
 ## Clean sync (rebuild the index from scratch)
 
@@ -152,6 +162,7 @@ Read `last_error` first. Common causes:
 | `Permission denied (publickey)` / `Host key verification failed` | The server's SSH key or `known_hosts` is missing or not authorised for that repo. |
 | `branch 'X' not found` | Re-register with the right `branch`. |
 | `is unreachable` / `gave no answer within 30s` | Network, DNS, a wrong URL or a host that never replies. A previously indexed repo keeps its index. |
+| `cannot read the checkout` | The workspace's storage failed, or the checkout is damaged. A previously indexed repo keeps its index. Sync again, and if that fails too, re-register the repository to clone it again. |
 | `local source path ... does not exist` | The local path was moved or is not mounted in the container. |
 | an embedding model / dimension mismatch | The index was built with another model; see the `knot-server-ops` skill. |
 

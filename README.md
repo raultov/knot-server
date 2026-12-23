@@ -157,6 +157,26 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   remote that does not answer within 30 s, or a transfer without progress for 10 minutes, ends the
 >   job in `error`.
 > - `KNOT_SERVER_LOG_BUFFER_LINES` above `1000000` stops the server at startup.
+>
+> ⚠️ **Upgrading to v0.26.0 (knot 1.34.0) — callers in unchanged files, NFSv4 and EFS locks, checkouts of another URL.**
+> - A sync links the unchanged files that use a declaration it adds, and keeps the callers of a
+>   method whose signature it changes. An edge already missing comes back when a sync changes the
+>   declaration it leads to, or with a [clean sync](#-clean-sync).
+> - Rust `impl` blocks written in another file than their type get their `IMPLEMENTS` edge, and calls
+>   such as `Widget::make::<u8>()` their `CALLS` edge. A clean sync adds these to what is already
+>   indexed, as does the next sync that re-indexes the file. A C or C++ repository with a file that
+>   includes a source file (`#include "impl.c"`) needs the clean sync: until then, calls to the
+>   `static` functions of the included file can be lost.
+> - A sync of a repository whose vectors are gone from Qdrant indexes every file again.
+> - On NFSv4, Amazon EFS included, a repository that a restart or a crash left unfinished is picked
+>   up again: its free lock no longer reads as held.
+> - The next sync clones a repository again when its checkout is of another URL than the registered
+>   one, or was left by a clone cut short, and rebuilds its index. This repairs a repository that
+>   shows its old URL's content under the new one. The edges other repositories hold into it come
+>   back with a clean sync of each of them.
+>
+> Upgrade every node of a cluster first: a node on an earlier version drops what the new ones record
+> of a queued job.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -321,7 +341,9 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
-- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
+- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it; when that one is in another node's queue, which may be gone with its node, a job is queued on this node too, and the first to start runs. A remote repository whose checkout is missing, incomplete (a clone cut short) or a clone of another URL than the registered one is cloned again, after the same check of the source as a registration's: if it fails, the index and the checkout are kept. A checkout that cannot be read for any other reason ends the job in `error`, as a failed fetch does; if that lasts, register the repository again. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
+
+  A sync updates the edges of the unchanged files that use a declaration it adds, removes or changes, but only within the repository. A consumer indexed before its library declares what it calls gets the edge once the calling file is indexed again, or with a clean sync of the consumer: a sync of the library, or of a consumer whose calling file has not changed, does not add it. Index libraries first.
 - **`GET /api/repos/:id/progress`**: Get live indexing progress. Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
 
   | Field | Meaning |
@@ -359,8 +381,8 @@ its existing checkout. Use it after a knot upgrade whose fixes only reach the fi
 that are re-indexed, or to remove entities a plain sync leaves behind. The job
 fetches the checkout (or mirrors a local source) as a sync does. Once the fetch has
 succeeded, it deletes the repository's entities from Neo4j and Qdrant, and indexes
-every file. It never clones again, and the registration, webhook secret included,
-is kept.
+every file. It keeps the checkout, if a sync can use it, and the registration,
+webhook secret included.
 
 The calls, references and other edges that other repositories hold into the
 repository are kept (knot 1.25.0): they are read before the delete and re-pointed
@@ -378,8 +400,9 @@ operators, for example through a reverse proxy.
   workspace, answers `409`. Register it again instead
   (`POST /api/repos` with its **original** `url`, `branch`, `auth_type` and
   `webhook_secret`): its clone wipes the index and the checkout before rebuilding
-  them. A checkout that disappears after the request is cloned again, as by a sync,
-  which rebuilds the index from scratch too.
+  them. A checkout that disappears after the request, or that a sync clones again (an
+  incomplete one, or one of another URL), is cloned again, which rebuilds the index
+  from scratch too.
 - A clean sync requested while a job is queued or running is applied by the next
   job, as a sync is. `clean_pending` shows it until a clean pass succeeds.
 - Until the clean pass completes, search and callers return partial results for the
@@ -1465,9 +1488,10 @@ knot-server 0.9.8 with `AllMiniLML6V2` on a 4-core Intel Celeron J3455 with
   for 405 files at batch size 32), so size the container limit for the batch.
 - Indexing runs one repository at a time, so registering many repositories at
   once queues them instead of multiplying the load. The queue survives a
-  restart: unfinished repositories are re-enqueued on startup, as an
-  incremental sync when their checkout (a `.git`, or a local source's mirror)
-  is there, and from scratch otherwise.
+  restart: unfinished repositories are re-enqueued on startup, a registration
+  that was still queued as the clone it was, and any other job as an
+  incremental sync when the checkout (a complete clone of the registered URL,
+  or a local source's mirror) is there, and from scratch otherwise.
 - Cap Neo4j explicitly; by default it sizes its heap from the host's RAM. With
   the settings below it stayed under 700 MiB.
 - Give the stack less CPU than its neighbours. With `cpus: 3`, embedding
@@ -1800,6 +1824,10 @@ A job that finds its repository's lock held by another node or process goes back
 `queued` and runs once the lock is released; so does a queued repository whose lock is
 held when a node starts. A node binds its port before touching the registry, so an
 instance started by mistake on a port that is already in use exits without claiming any job.
+
+Each node keeps its own job queue, in memory. A repository that was `queued` on a node
+that died stays so until a node starts, or until any node is asked for it again: a sync, a
+webhook push or a registration then queues a job there.
 
 ### Docker Compose (Multi-Instance)
 
