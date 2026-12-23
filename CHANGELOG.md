@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.26.0] - 2026-12-23
+
+### Changed
+- **knot 1.34.0**, from 1.33.0 ([#85](https://github.com/raultov/knot-server/issues/85); release notes of [1.33.1](https://github.com/raultov/knot/releases/tag/v1.33.1) and [1.34.0](https://github.com/raultov/knot/releases/tag/v1.34.0)):
+  - knot#192, knot#193: a sync links the unchanged files that use a declaration it adds, a superclass included, and keeps the callers of a method whose signature it changes. Only a clean sync did.
+  - knot#199: a sync of a repository whose vectors are gone from Qdrant indexes every file again. It ended `indexed` and left search without results.
+  - knot#198, knot#201, knot#202 (Rust): an `impl` written in another file than its type gets its `IMPLEMENTS` edge, a call after an item declared in a function body belongs to the function, and `Widget::make::<u8>()` gets its `CALLS` edge.
+  - knot#195, knot#200, knot#203: a reference to a C# namespace or `partial` class always goes to the same file, a C or C++ `static` function is only called from its own file and those compiled with it, and a VCL file added after the files including it gets its `INCLUDES` edges. `CONTAINS` edges are no longer lost when a member is written before its type.
+
+  knot#199 applies from the next sync. The rest reaches an existing index as its files are indexed again, or with a clean sync, which a C or C++ repository with a file that includes a source file (`#include "impl.c"`) needs. An edge already missing comes back when a sync changes the declaration it leads to, or with a clean sync. In a cluster, upgrade every node first.
+- A sync clones a repository again when its checkout is incomplete, or is of another URL than the registered one, after the same check of the source as a registration's. It used to do so only for a missing checkout.
+
+### Fixed
+- **On NFSv4, Amazon EFS included, a repository left unfinished by a restart or a crash was never recovered** ([#86](https://github.com/raultov/knot-server/issues/86)). Its free lock read as held, so neither a restart, the stuck check nor a sync ran a job for it, and the change check never synced anything. A lock that cannot be probed for another reason still counts as held, and is now logged.
+- **A job queued on a node that died blocked its repository on every other node** ([#79](https://github.com/raultov/knot-server/issues/79)). They answered that a job was already queued, and ran none. A node asked for a sync, a webhook push or a registration now queues a job of its own unless it has one.
+- **A sync after a re-registration to another URL had failed indexed the old URL's content under the new one** ([#80](https://github.com/raultov/knot-server/issues/80)). It now reads the registered URL: it ends in `error` while that does not answer, and keeps the index and the checkout.
+- **A re-registration still queued when the server restarted ran as a sync of the old checkout** ([#82](https://github.com/raultov/knot-server/issues/82)). The registry records the kind of the queued job.
+- **A first clone cut short by a crash was resumed as a fetch** ([#81](https://github.com/raultov/knot-server/issues/81)): a repository on a tag ended in `error`, and one on a branch was synced by every change check.
+- **The `.git/index.lock` left by a killed git made every later sync fail** ([#83](https://github.com/raultov/knot-server/issues/83)). A sync now gives it 10 s to go, then removes it.
+- **Re-registering with a branch that only matches as a pattern (`mai*`) deleted the index and the checkout before failing** ([#84](https://github.com/raultov/knot-server/issues/84)). The check before the wipe compares exact names.
+- When a re-registration on a tag newer than the checkout had failed, every later sync looked for a branch of that name and failed too.
+
+### Docs
+- The README and the `knot-server-repos` skill say which sync links a consumer to a declaration its library gains later. The cluster section says what becomes of the jobs queued on a node that dies.
+
+### Tests
+- Lifecycle Test AP (edges of unchanged files, vectors gone from Qdrant), Test AQ (a re-registration that fails, then a sync) and Test AR (a server killed during a first clone, with a re-registration queued behind it, and a leftover `index.lock`). Cluster steps 6 (jobs queued on a node that dies) and 7 (a workspace with NFSv4's rule for `flock()`).
+- Upgrade check, by hand: a workspace and databases written by 0.25.0 (knot 1.33.0) are taken over by this version. A sync brings back the caller that 0.25.0 had missed without indexing every file again, and repairs the repositories #80 and #81 had left behind.
+
 ## [0.25.0] - 2026-12-22
 
 ### Changed
