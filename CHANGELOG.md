@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.26.1] - 2026-12-24
+
+### Added
+- **Repositories whose vectors are gone from Qdrant are indexed again without waiting for the age rule** ([#89](https://github.com/raultov/knot-server/issues/89)). When Qdrant lost its data (a volume recreated, an older snapshot restored), every repository stayed `indexed` and search found nothing for up to `KNOT_SERVER_MAX_INDEX_AGE_SECS`. A vector check now runs at startup and every `KNOT_SERVER_POLL_INTERVAL_SECS`: it names each repository that had vectors in the server's collection and has none, and syncs them, one at a time per node and leaving a slot of the job queue free. A repository last seen with vectors in another collection or of another model, or never seen with any, only gets a warning.
+
+  The registry records where each repository was last seen with vectors, after every job and check, so a loss from before the upgrade is only warned about. A node on 0.26.0 or earlier drops that record when it rewrites the registry; the next check writes it again.
+- `docker-compose.yml` takes the host ports of its databases from `KNOT_NEO4J_HTTP_PORT`, `KNOT_NEO4J_BOLT_PORT`, `KNOT_QDRANT_REST_PORT` and `KNOT_QDRANT_GRPC_PORT`, with the same defaults, so that it can run next to knot's stack or that of another checkout.
+
+### Changed
+- **Each checkout has E2E databases of its own**, as in knot: a Compose project named after its path, on free ports picked for each run, as are those of the servers under test. Until now, a run removed the databases of any other one on the machine. A second run within one checkout stops with an error, where `flock` is installed. `tests/docker-compose.e2e.yml` only starts through the scripts: `./tests/e2e_db.sh up` and `down` start and remove the databases by hand. `KNOT_E2E_EXTERNAL_DB=1` keeps its default ports, and `KNOT_E2E_*_PORT` name others.
+- `make check` and CI check the E2E scripts (`tests/lint_e2e_scripts.sh`): each parses, and none fixes a port, a container name or a file in `/tmp`.
+
+### Fixed
+- `down.sh --clean` deleted the volumes of the stack called `knot-server`, whichever stack it was run for. It now deletes those of its own.
+
+### Tests
+- Unit tests cover what counts as a loss, when a sync is requested and what the registry records. Lifecycle e2e Test AS restarts the server once Qdrant has lost the vectors of a repository, on another collection, and once the whole collection is gone; a repository with nothing to index is never synced.
+
 ## [0.26.0] - 2026-12-23
 
 ### Changed
