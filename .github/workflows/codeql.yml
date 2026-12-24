@@ -2,6 +2,9 @@
 # workflows. tests/ is left out: its Java files are samples the E2E suites
 # index, and its scripts only drive those suites. GitHub's default setup
 # cannot leave folders out, hence this advanced setup.
+#
+# CodeQL finds the models in .github/codeql/extensions on its own: they tell it
+# that a local source can be any path by design.
 
 name: CodeQL
 

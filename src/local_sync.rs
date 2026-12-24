@@ -93,6 +93,9 @@ impl Ignores {
 /// `file://` URL or a plain path), or `None` for a remote URL (`scheme://…`
 /// or scp-like `[user@]host:path`). Whether the path exists is not checked,
 /// so a local source that has been deleted is still recognized as local.
+///
+/// The CodeQL model in `.github/codeql/extensions` names this function and
+/// [`mirror_source`]: renaming either brings code scanning alerts back.
 pub fn local_source_path(url: &str) -> Option<&Path> {
     if let Some(path) = url.strip_prefix("file://") {
         return Some(Path::new(path));

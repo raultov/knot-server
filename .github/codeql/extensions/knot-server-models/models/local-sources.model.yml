@@ -1,0 +1,14 @@
+# A local source can be any path the server can read, by design: the API is
+# unauthenticated and has to stay on a trusted network (#62, #87). These two
+# functions return that path, so rust/path-injection does not report what is
+# done with it. The rule still covers every other path, such as the raw URL.
+#
+# CodeQL names the crate as the package: `knot-server`, not `knot_server`. A
+# row that names no function has no effect.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: barrierModel
+    data:
+      - ["knot-server::local_sync::local_source_path", "ReturnValue", "path-injection", "manual"]
+      - ["knot-server::local_sync::mirror_source", "ReturnValue", "path-injection", "manual"]
