@@ -25,15 +25,15 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-progress-e2e-$$"
-SERVER_A_PORT=18083
+SERVER_A_PORT=$((KNOT_E2E_SERVER_PORT + 3))
 SERVER_A_PID=""
-SERVER_B_PORT=18084
+SERVER_B_PORT=$((KNOT_E2E_SERVER_PORT + 4))
 SERVER_B_PID=""
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 
 PASSED=0
 FAILED=0

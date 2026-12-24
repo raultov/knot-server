@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# The databases of the E2E suites, shared by every suite (issue #20).
+# The databases of the E2E suites, shared by every suite (issue #20), and the
+# ports of a run. Each checkout has databases of its own, on ports nobody else
+# listens on, so runs of several checkouts, knot's suites and the developer's
+# databases can all be up on one machine.
 #
 # Docker mode (default): e2e_db_up recreates the stack of
 # tests/docker-compose.e2e.yml (down -v, up -d) and e2e_db_down removes it.
@@ -10,9 +13,28 @@
 # running. run_all_e2e.sh runs every suite in this mode, against the stack it
 # starts once (Docker mode) or checks once.
 #
-# Ports, as published by tests/docker-compose.e2e.yml: Neo4j bolt 17687 and
-# HTTP 17474, Qdrant REST 16333 and gRPC 16334, Jaeger OTLP 24317 and query
-# 26686. Ports are probed with bash's /dev/tcp (no nc); Neo4j must also answer
+# Sourcing this file exports:
+#   COMPOSE_PROJECT_NAME        knot-server-e2e-<checksum of the checkout's
+#                               path>: the only project `docker compose`
+#                               touches from here
+#   KNOT_E2E_NEO4J_HTTP_PORT    the ports of the databases on localhost. One
+#   KNOT_E2E_NEO4J_BOLT_PORT    already set is kept. The others are free ports
+#   KNOT_E2E_QDRANT_REST_PORT   or, with KNOT_E2E_EXTERNAL_DB=1, 17474, 17687,
+#   KNOT_E2E_QDRANT_GRPC_PORT   16333, 16334, 24317 and 26686
+#   KNOT_E2E_JAEGER_OTLP_PORT
+#   KNOT_E2E_JAEGER_QUERY_PORT
+#   KNOT_E2E_SERVER_PORT        the first of 32 free ports for the servers and
+#                               the git remotes a suite starts, kept if set
+# and sets:
+#   E2E_NEO4J_URI  E2E_QDRANT_URL (gRPC)  E2E_QDRANT_HTTP (REST)
+#   E2E_JAEGER_OTLP  E2E_JAEGER_QUERY
+#
+# In Docker mode it exits when another run is using the databases of this
+# checkout: starting them again would remove them under it. The servers a run
+# starts hold the lock too, so one that a killed run left behind counts. (Not
+# checked without `flock`, which macOS does not ship.)
+#
+# Ports are probed with bash's /dev/tcp (no nc); Neo4j must also answer
 # `RETURN 1` over HTTP and Qdrant must list its collections.
 #
 # Functions:
@@ -26,28 +48,19 @@
 #   e2e_db_ready         e2e_db_wait, then e2e_db_empty in external mode
 #   e2e_db_start         e2e_db_up + e2e_db_ready
 #   e2e_db_down          Docker mode: down -v; external: nothing
-#   e2e_jaeger_ready     true when Jaeger answers on 24317 and 26686
+#   e2e_jaeger_ready     true when Jaeger answers on its two ports
 #
 # A suite that cannot run its checks here (run_tracing_e2e.sh without a
 # Jaeger) exits with E2E_SKIPPED (77); run_all_e2e.sh lists it as skipped.
 #
 # Needs tests/lib/neo4j_query.sh, sourced below.
 
+# shellcheck disable=SC2034 # E2E_* are read by the suites that source this file
+
+_E2E_TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
 # shellcheck source=SCRIPTDIR/neo4j_query.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/neo4j_query.sh"
-
-E2E_COMPOSE_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/docker-compose.e2e.yml"
-E2E_DB_PORTS=(17687 17474 16333 16334)
-E2E_QDRANT_HTTP="http://localhost:16333"
-E2E_JAEGER_OTLP_PORT=24317
-E2E_JAEGER_QUERY_PORT=26686
-E2E_JAEGER_QUERY="http://localhost:$E2E_JAEGER_QUERY_PORT"
-# shellcheck disable=SC2034 # read by the suites that source this file
-E2E_SKIPPED=77
-
-_E2E_RED='\033[0;31m'
-_E2E_GREEN='\033[0;32m'
-_E2E_NC='\033[0m'
+source "$_E2E_TESTS_DIR/lib/neo4j_query.sh"
 
 e2e_db_external() {
     [ -n "${KNOT_E2E_EXTERNAL_DB:-}" ] && [ "$KNOT_E2E_EXTERNAL_DB" != "0" ]
@@ -56,6 +69,63 @@ e2e_db_external() {
 e2e_port_open() {
     (exec 3<>"/dev/tcp/localhost/$1") 2>/dev/null
 }
+
+# The first of 40 free ports in a row: below those knot's suites pick (20000
+# and up) and those the kernel gives to outgoing connections.
+_e2e_free_ports() {
+    local first port
+    while :; do
+        first=$((10000 + RANDOM % 250 * 40))
+        for ((port = first; port < first + 40; port++)); do
+            e2e_port_open "$port" && continue 2
+        done
+        echo "$first"
+        return
+    done
+}
+
+COMPOSE_PROJECT_NAME="knot-server-e2e-$(printf '%s' "$_E2E_TESTS_DIR" | cksum | cut -d ' ' -f 1)"
+export COMPOSE_PROJECT_NAME
+E2E_COMPOSE_FILE="$_E2E_TESTS_DIR/docker-compose.e2e.yml"
+
+_e2e_first=$(_e2e_free_ports)
+if e2e_db_external; then
+    : "${KNOT_E2E_NEO4J_HTTP_PORT:=17474}" "${KNOT_E2E_NEO4J_BOLT_PORT:=17687}"
+    : "${KNOT_E2E_QDRANT_REST_PORT:=16333}" "${KNOT_E2E_QDRANT_GRPC_PORT:=16334}"
+    : "${KNOT_E2E_JAEGER_OTLP_PORT:=24317}" "${KNOT_E2E_JAEGER_QUERY_PORT:=26686}"
+else
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$_E2E_TESTS_DIR/.e2e.lock"
+        if ! flock -n 9; then
+            echo "ERROR: another E2E run is using the databases of this checkout ($_E2E_TESTS_DIR)" >&2
+            echo "       (a run or a server left behind: \`fuser -v $_E2E_TESTS_DIR/.e2e.lock\` lists it)" >&2
+            exit 1
+        fi
+    fi
+    : "${KNOT_E2E_NEO4J_HTTP_PORT:=$_e2e_first}" "${KNOT_E2E_NEO4J_BOLT_PORT:=$((_e2e_first + 1))}"
+    : "${KNOT_E2E_QDRANT_REST_PORT:=$((_e2e_first + 2))}" "${KNOT_E2E_QDRANT_GRPC_PORT:=$((_e2e_first + 3))}"
+    : "${KNOT_E2E_JAEGER_OTLP_PORT:=$((_e2e_first + 4))}" "${KNOT_E2E_JAEGER_QUERY_PORT:=$((_e2e_first + 5))}"
+fi
+: "${KNOT_E2E_SERVER_PORT:=$((_e2e_first + 8))}"
+export KNOT_E2E_NEO4J_HTTP_PORT KNOT_E2E_NEO4J_BOLT_PORT
+export KNOT_E2E_QDRANT_REST_PORT KNOT_E2E_QDRANT_GRPC_PORT
+export KNOT_E2E_JAEGER_OTLP_PORT KNOT_E2E_JAEGER_QUERY_PORT
+export KNOT_E2E_SERVER_PORT
+
+E2E_DB_PORTS=(
+    "$KNOT_E2E_NEO4J_BOLT_PORT" "$KNOT_E2E_NEO4J_HTTP_PORT"
+    "$KNOT_E2E_QDRANT_REST_PORT" "$KNOT_E2E_QDRANT_GRPC_PORT"
+)
+E2E_NEO4J_URI="bolt://localhost:$KNOT_E2E_NEO4J_BOLT_PORT"
+E2E_QDRANT_URL="http://localhost:$KNOT_E2E_QDRANT_GRPC_PORT"
+E2E_QDRANT_HTTP="http://localhost:$KNOT_E2E_QDRANT_REST_PORT"
+E2E_JAEGER_OTLP="http://localhost:$KNOT_E2E_JAEGER_OTLP_PORT"
+E2E_JAEGER_QUERY="http://localhost:$KNOT_E2E_JAEGER_QUERY_PORT"
+E2E_SKIPPED=77
+
+_E2E_RED='\033[0;31m'
+_E2E_GREEN='\033[0;32m'
+_E2E_NC='\033[0m'
 
 e2e_wait_port() {
     local port="$1" label="$2" max_wait="${3:-60}" _
@@ -96,7 +166,7 @@ _e2e_db_answers() {
 
 e2e_db_wait() {
     local timeout="${E2E_DB_TIMEOUT:-180}" elapsed=0 port
-    echo -n "  Waiting for Neo4j (17687, 17474) and Qdrant (16333, 16334)..."
+    echo -n "  Waiting for Neo4j ($KNOT_E2E_NEO4J_BOLT_PORT, $KNOT_E2E_NEO4J_HTTP_PORT) and Qdrant ($KNOT_E2E_QDRANT_REST_PORT, $KNOT_E2E_QDRANT_GRPC_PORT)..."
     while ! _e2e_db_answers; do
         if [ "$elapsed" -ge "$timeout" ]; then
             echo -e " ${_E2E_RED}timeout after ${timeout}s${_E2E_NC}"
@@ -180,7 +250,7 @@ e2e_db_start() {
 }
 
 e2e_jaeger_ready() {
-    e2e_port_open "$E2E_JAEGER_OTLP_PORT" &&
-        e2e_port_open "$E2E_JAEGER_QUERY_PORT" &&
+    e2e_port_open "$KNOT_E2E_JAEGER_OTLP_PORT" &&
+        e2e_port_open "$KNOT_E2E_JAEGER_QUERY_PORT" &&
         curl -sf --max-time 10 "$E2E_JAEGER_QUERY/api/services" >/dev/null 2>&1
 }

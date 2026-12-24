@@ -23,7 +23,9 @@ source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-workspace-$$"
-SERVER_PORT=18080
+TMP=$(mktemp -d)
+SERVER_LOG="$TMP/knot-server.log"
+SERVER_PORT=$KNOT_E2E_SERVER_PORT
 SERVER_PID=""
 FIXTURE_REPO=""
 SIGTEST_REPO=""
@@ -32,10 +34,10 @@ LOCAL_SOURCE_ROOT=""
 RECOVERY_LOG_Q=""
 RECOVERY_LOG_R=""
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}knot-server E2E Integration Test${NC}"
@@ -51,8 +53,8 @@ cleanup() {
     e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -rf "$LOCAL_SOURCE_ROOT" 2>/dev/null || true
-    cp /tmp/knot-server-e2e.log "$SCRIPT_DIR/.last-e2e-server.log" 2>/dev/null || true
-    rm -f /tmp/knot-server-e2e.log
+    cp "$SERVER_LOG" "$SCRIPT_DIR/.last-e2e-server.log" 2>/dev/null || true
+    rm -rf "$TMP"
     cp "$RECOVERY_LOG_R" "$SCRIPT_DIR/.last-recovery-r.log" 2>/dev/null || true
     rm -f "$RECOVERY_LOG_Q" "$RECOVERY_LOG_R"
     if [ $exit_code -ne 0 ]; then
@@ -71,7 +73,7 @@ trap cleanup EXIT INT TERM
 sync_and_wait_indexed() {
     local repo_id="$1"
     local max_wait="${2:-60}"
-    local log_file="${3:-/tmp/knot-server-e2e.log}"
+    local log_file="${3:-$SERVER_LOG}"
     local before code json status last i
 
     before=$(curl -sf "$BASE_URL/api/repos/$repo_id" 2>/dev/null \
@@ -185,7 +187,7 @@ KNOT_SERVER_PORT="$SERVER_PORT" \
 KNOT_WORKSPACE_DIR="$WORKSPACE_DIR" \
 KNOT_SERVER_QUEUE_CAPACITY="${KNOT_SERVER_QUEUE_CAPACITY:-4}" \
 RUST_LOG="${RUST_LOG:-info}" \
-   "$KNOT_SERVER_BIN" >/tmp/knot-server-e2e.log 2>&1 &
+   "$KNOT_SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 echo "Waiting for knot-server on port $SERVER_PORT..."
@@ -222,7 +224,7 @@ echo -e "${YELLOW}[4/7] Register repository + wait for indexing...${NC}"
 
 # Test B: Register the repo with the local fixture bare repo URL
 echo -e "\n${CYAN}Test B: Register repository${NC}"
-REGISTER_CODE=$(curl -sf -w "%{http_code}" -o /tmp/register_body.json \
+REGISTER_CODE=$(curl -sf -w "%{http_code}" -o "$TMP/register_body.json" \
     -X POST "$BASE_URL/api/repos" \
     -H "Content-Type: application/json" \
     -d "{\"url\": \"$FIXTURE_REPO\", \"auth_type\": \"ssh\"}")
@@ -230,10 +232,10 @@ if [ "$REGISTER_CODE" = "202" ]; then
     echo -e "${GREEN}PASS${NC} — 202 Accepted"
 else
     echo -e "${RED}FAIL${NC} — expected 202, got $REGISTER_CODE"
-    cat /tmp/register_body.json
+    cat "$TMP/register_body.json"
     exit 1
 fi
-REPO_ID=$(jq -r '.id' /tmp/register_body.json)
+REPO_ID=$(jq -r '.id' "$TMP/register_body.json")
 echo "  Repo ID: $REPO_ID"
 
 # Test C: Get repo immediately (should exist, status may be indexing or error)
@@ -296,14 +298,14 @@ for i in $(seq 1 60); do
     elif [ "$STATUS" = "error" ]; then
         echo -e "${RED}FAIL${NC} — indexing failed with error status"
         echo "Server log tail:"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     
     if [ "$i" -eq 60 ]; then
         echo -e "${RED}FAIL${NC} — indexing did not complete within 60s (status: $STATUS)"
         echo "Server log tail:"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     sleep 1
@@ -348,28 +350,28 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G2: Graph endpoint with depth and relationships params ──
     echo -e "\n${CYAN}Test G2: Graph endpoint with depth and relationships params${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g2.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g2.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?entity=UserService&depth=3&relationships=CALLS,CONTAINS")
-    NODE_COUNT=$(jq '.nodes | length' /tmp/g2.json)
+    NODE_COUNT=$(jq '.nodes | length' "$TMP/g2.json")
 
     if [ "$CODE" = "200" ] && [ "$NODE_COUNT" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: status=$CODE, nodes=$NODE_COUNT"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, nodes=$NODE_COUNT"
-      cat /tmp/g2.json
+      cat "$TMP/g2.json"
       exit 1
     fi
 
     # ── Test G3: Graph endpoint with direction=outgoing ──
     echo -e "\n${CYAN}Test G3: Graph endpoint with direction=outgoing${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g3.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g3.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?entity=UserService&direction=outgoing")
 
-    if [ "$CODE" = "200" ] && jq -e '.nodes | length >= 1' /tmp/g3.json > /dev/null; then
+    if [ "$CODE" = "200" ] && jq -e '.nodes | length >= 1' "$TMP/g3.json" > /dev/null; then
       echo -e "${GREEN}PASS${NC}: status=$CODE"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE"
-      cat /tmp/g3.json
+      cat "$TMP/g3.json"
       exit 1
     fi
 
@@ -388,15 +390,15 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G5: Graph expand endpoint returns data ──
     echo -e "\n${CYAN}Test G5: Graph expand endpoint returns data${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g5.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g5.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph/expand?entity=UserService")
-    NODE_COUNT=$(jq '.nodes | length' /tmp/g5.json)
+    NODE_COUNT=$(jq '.nodes | length' "$TMP/g5.json")
 
     if [ "$CODE" = "200" ] && [ "$NODE_COUNT" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: status=$CODE, nodes=$NODE_COUNT"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, nodes=$NODE_COUNT"
-      cat /tmp/g5.json
+      cat "$TMP/g5.json"
       exit 1
     fi
 
@@ -418,11 +420,11 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G7: Graph viewer HTML is served ──
     echo -e "\n${CYAN}Test G7: Graph viewer HTML is served${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g7.html "http://localhost:${SERVER_PORT}/graph")
-    HAS_DOCTYPE=$(grep -c '<!DOCTYPE html>' /tmp/g7.html || true)
-    HAS_FORCE=$(grep -c 'ForceGraph3D' /tmp/g7.html || true)
-    HAS_HIDDEN_RULE=$(grep -cE '\.hidden[[:space:]]*\{[^}]*display:[[:space:]]*none' /tmp/g7.html || true)
-    HAS_REPO_DEPS=$(grep -c 'repo-deps-toggle' /tmp/g7.html || true)
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g7.html" "http://localhost:${SERVER_PORT}/graph")
+    HAS_DOCTYPE=$(grep -c '<!DOCTYPE html>' "$TMP/g7.html" || true)
+    HAS_FORCE=$(grep -c 'ForceGraph3D' "$TMP/g7.html" || true)
+    HAS_HIDDEN_RULE=$(grep -cE '\.hidden[[:space:]]*\{[^}]*display:[[:space:]]*none' "$TMP/g7.html" || true)
+    HAS_REPO_DEPS=$(grep -c 'repo-deps-toggle' "$TMP/g7.html" || true)
 
     if [ "$CODE" = "200" ] && [ "$HAS_DOCTYPE" -ge 1 ] && [ "$HAS_FORCE" -ge 1 ] && [ "$HAS_HIDDEN_RULE" -ge 1 ] && [ "$HAS_REPO_DEPS" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: HTML viewer served correctly with .hidden CSS rule and repo deps UI"
@@ -433,14 +435,14 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G8: Graph endpoint rejects invalid relationship type ──
     echo -e "\n${CYAN}Test G8: Graph endpoint rejects invalid relationship type${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g8.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g8.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?entity=UserService&relationships=INVALID_REL")
 
-    if [ "$CODE" = "400" ] && jq -e '.error' /tmp/g8.json > /dev/null; then
+    if [ "$CODE" = "400" ] && jq -e '.error' "$TMP/g8.json" > /dev/null; then
       echo -e "${GREEN}PASS${NC}: invalid relationship rejected with 400 Bad Request"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE"
-      cat /tmp/g8.json
+      cat "$TMP/g8.json"
       exit 1
     fi
 
@@ -460,11 +462,11 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G10: Graph overview — all entities without entity param ──
     echo -e "\n${CYAN}Test G10: Graph overview returns all entities (no entity param, default relationships)${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g10.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g10.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph")
-    NODE_COUNT=$(jq '.nodes | length' /tmp/g10.json)
-    EDGE_COUNT=$(jq '.edges | length' /tmp/g10.json)
-    ROOT_ID=$(jq -r '.root_id' /tmp/g10.json)
+    NODE_COUNT=$(jq '.nodes | length' "$TMP/g10.json")
+    EDGE_COUNT=$(jq '.edges | length' "$TMP/g10.json")
+    ROOT_ID=$(jq -r '.root_id' "$TMP/g10.json")
 
     # Default overview uses CALLS,EXTENDS,IMPLEMENTS (no CONTAINS traversal).
     # For a tiny fixture repo, only root entities are returned.
@@ -472,18 +474,18 @@ if [ "$INDEXED_OK" = "true" ]; then
       echo -e "${GREEN}PASS${NC}: status=$CODE, nodes=$NODE_COUNT, edges=$EDGE_COUNT, root_id=null"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, nodes=$NODE_COUNT, edges=$EDGE_COUNT, root_id=$ROOT_ID"
-      cat /tmp/g10.json
+      cat "$TMP/g10.json"
       exit 1
     fi
 
     # ── Test G11: Overview with explicit relationships including CONTAINS ──
     echo -e "\n${CYAN}Test G11: Graph overview with explicit relationships including CONTAINS${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g11.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g11.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=CALLS,CONTAINS")
-    G11_NODES=$(jq '.nodes | length' /tmp/g11.json)
-    G11_EDGES=$(jq '.edges | length' /tmp/g11.json)
-    G10_NODES=$(jq '.nodes | length' /tmp/g10.json)
-    ROOT_ID=$(jq -r '.root_id' /tmp/g11.json)
+    G11_NODES=$(jq '.nodes | length' "$TMP/g11.json")
+    G11_EDGES=$(jq '.edges | length' "$TMP/g11.json")
+    G10_NODES=$(jq '.nodes | length' "$TMP/g10.json")
+    ROOT_ID=$(jq -r '.root_id' "$TMP/g11.json")
 
     # CONTAINS filters which nodes are considered roots (excludes nodes that are
     # contained by something). For a single-file fixture with no CONTAINS edges,
@@ -492,33 +494,33 @@ if [ "$INDEXED_OK" = "true" ]; then
       echo -e "${GREEN}PASS${NC}: CALLS,CONTAINS (nodes=$G11_NODES, edges=$G11_EDGES) returns valid overview"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, CALLS+CONTAINS_nodes=$G11_NODES, default_nodes=$G10_NODES, root_id=$ROOT_ID"
-      cat /tmp/g11.json
+      cat "$TMP/g11.json"
       exit 1
     fi
 
     # ── Test G12: Overview rejects invalid relationship type ──
     echo -e "\n${CYAN}Test G12: Graph overview rejects invalid relationship type${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g12.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g12.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=INVALID,BAD")
 
-    if [ "$CODE" = "400" ] && jq -e '.error' /tmp/g12.json > /dev/null; then
+    if [ "$CODE" = "400" ] && jq -e '.error' "$TMP/g12.json" > /dev/null; then
       echo -e "${GREEN}PASS${NC}: overview invalid relationship rejected with 400"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE"
-      cat /tmp/g12.json
+      cat "$TMP/g12.json"
       exit 1
     fi
 
     # ── Test G13: Expand endpoint rejects invalid relationship type ──
     echo -e "\n${CYAN}Test G13: Graph expand rejects invalid relationship type${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g13.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g13.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph/expand?entity=UserService&relationships=INVALID_REL")
 
-    if [ "$CODE" = "400" ] && jq -e '.error' /tmp/g13.json > /dev/null; then
+    if [ "$CODE" = "400" ] && jq -e '.error' "$TMP/g13.json" > /dev/null; then
       echo -e "${GREEN}PASS${NC}: expand invalid relationship rejected with 400"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE"
-      cat /tmp/g13.json
+      cat "$TMP/g13.json"
       exit 1
     fi
 
@@ -528,16 +530,16 @@ if [ "$INDEXED_OK" = "true" ]; then
     # nodes with OVERRIDES alone, because methods are always CONTAINS-ed by their
     # class and OVERRIDES edges only exist between methods.
     echo -e "\n${CYAN}Test G14: OVERRIDES subgraph focused on a method${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g14.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g14.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?entity=greet&relationships=OVERRIDES&kinds=functions")
-    G14_EDGES=$(jq '.edges | length' /tmp/g14.json)
-    G14_NON_OVERRIDES=$(jq '[.edges[] | select(.type != "OVERRIDES")] | length' /tmp/g14.json)
+    G14_EDGES=$(jq '.edges | length' "$TMP/g14.json")
+    G14_NON_OVERRIDES=$(jq '[.edges[] | select(.type != "OVERRIDES")] | length' "$TMP/g14.json")
 
     if [ "$CODE" = "200" ] && [ "$G14_NON_OVERRIDES" -eq 0 ] && [ "$G14_EDGES" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: OVERRIDES accepted, all ${G14_EDGES} edges have correct type"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, edges=$G14_EDGES, non-OVERRIDES=$G14_NON_OVERRIDES"
-      cat /tmp/g14.json
+      cat "$TMP/g14.json"
       exit 1
     fi
 
@@ -546,15 +548,15 @@ if [ "$INDEXED_OK" = "true" ]; then
     # OVERRIDES edges onto their enclosing classes, so the overview still shows
     # the inheritance link without exposing individual methods.
     echo -e "\n${CYAN}Test G14b: OVERRIDES projected to enclosing classes in overview${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g14b.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g14b.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=OVERRIDES")
-    G14B_OVERRIDES=$(jq '[.edges[] | select(.type == "OVERRIDES")] | length' /tmp/g14b.json)
+    G14B_OVERRIDES=$(jq '[.edges[] | select(.type == "OVERRIDES")] | length' "$TMP/g14b.json")
 
     if [ "$CODE" = "200" ] && [ "$G14B_OVERRIDES" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: ${G14B_OVERRIDES} class-level OVERRIDES edge(s) in overview"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, class-level OVERRIDES edges=$G14B_OVERRIDES"
-      cat /tmp/g14b.json
+      cat "$TMP/g14b.json"
       exit 1
     fi
 
@@ -563,11 +565,11 @@ if [ "$INDEXED_OK" = "true" ]; then
     G15_TARGET_NAMES=$(jq -r '
       .edges[] as $edge |
       .nodes[] | select(.id == $edge.target) | .name
-    ' /tmp/g14.json | sort -u)
+    ' "$TMP/g14.json" | sort -u)
     G15_SOURCE_NAMES=$(jq -r '
       .edges[] as $edge |
       .nodes[] | select(.id == $edge.source) | .name
-    ' /tmp/g14.json | sort -u)
+    ' "$TMP/g14.json" | sort -u)
 
     # Target(s) should be the interface/declared method; source(s) the implementation.
     # Greeter.greet is declared; EnglishGreeter.greet and PoliteEnglishGreeter.greet override.
@@ -575,21 +577,21 @@ if [ "$INDEXED_OK" = "true" ]; then
       echo -e "${GREEN}PASS${NC}: edges point from implementations to declarations"
     else
       echo -e "${RED}FAIL${NC}: source names=$G15_SOURCE_NAMES, target names=$G15_TARGET_NAMES"
-      cat /tmp/g14.json
+      cat "$TMP/g14.json"
       exit 1
     fi
 
     # ── Test G16: Unknown relationship rejected, error message advertises OVERRIDES ──
     echo -e "\n${CYAN}Test G16: Reject unknown relationship, advertise OVERRIDES in error${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g16.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g16.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=OVERRIDE")
-    G16_ERR=$(jq -r '.error // ""' /tmp/g16.json)
+    G16_ERR=$(jq -r '.error // ""' "$TMP/g16.json")
 
     if [ "$CODE" = "400" ] && echo "$G16_ERR" | grep -q "OVERRIDES"; then
       echo -e "${GREEN}PASS${NC}: 400 with OVERRIDES listed in valid types"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, error=\"$G16_ERR\""
-      cat /tmp/g16.json
+      cat "$TMP/g16.json"
       exit 1
     fi
 
@@ -614,7 +616,7 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G18: Default overview contains no OVERRIDES edges (opt-in guard) ──
     echo -e "\n${CYAN}Test G18: Default overview has no OVERRIDES edges${NC}"
-    G18_OVERRIDES=$(jq '[.edges[] | select(.type == "OVERRIDES")] | length' /tmp/g10.json)
+    G18_OVERRIDES=$(jq '[.edges[] | select(.type == "OVERRIDES")] | length' "$TMP/g10.json")
 
     if [ "$G18_OVERRIDES" -eq 0 ]; then
       echo -e "${GREEN}PASS${NC}: no OVERRIDES edges in default overview (opt-in)"
@@ -625,24 +627,24 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G19: Graph overview includes nested declarations ──
     echo -e "\n${CYAN}Test G19: Graph overview includes nested declarations${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g19.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g19.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph")
 
-    INNER_NODE=$(jq '.nodes[] | select(.name == "Inner")' /tmp/g19.json)
+    INNER_NODE=$(jq '.nodes[] | select(.name == "Inner")' "$TMP/g19.json")
     INNER_ID=$(echo "$INNER_NODE" | jq -r '.id // empty')
-    GREETER_NODE=$(jq '.nodes[] | select(.name == "Greeter")' /tmp/g19.json)
+    GREETER_NODE=$(jq '.nodes[] | select(.name == "Greeter")' "$TMP/g19.json")
     GREETER_ID=$(echo "$GREETER_NODE" | jq -r '.id // empty')
 
     # EXTENDS edge Inner -> Greeter; GraphEdgeResponse serializes the edge
     # kind as "type" (same key G14/G18 assert on).
     EDGE_EXISTS=$(jq --arg src "$INNER_ID" --arg tgt "$GREETER_ID" \
-      '[.edges[] | select(.source == $src and .target == $tgt and .type == "EXTENDS")] | length' /tmp/g19.json)
+      '[.edges[] | select(.source == $src and .target == $tgt and .type == "EXTENDS")] | length' "$TMP/g19.json")
 
     if [ "$CODE" = "200" ] && [ -n "$INNER_ID" ] && [ -n "$GREETER_ID" ] && [ "$EDGE_EXISTS" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: Inner class ($INNER_ID) and Greeter ($GREETER_ID) connected by EXTENDS"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, Inner_id=\"$INNER_ID\", Greeter_id=\"$GREETER_ID\", EXTENDS_edge_count=$EDGE_EXISTS"
-      cat /tmp/g19.json
+      cat "$TMP/g19.json"
       exit 1
     fi
 
@@ -661,32 +663,32 @@ if [ "$INDEXED_OK" = "true" ]; then
     # ── Test G20: kinds=endpoints shows HTTP endpoints routed to their handlers ──
     # Fixture: tests/fixtures/http_endpoints/ItemsResource.java (JAX-RS, knot 1.12.0).
     echo -e "\n${CYAN}Test G20: Overview with kinds=endpoints,functions and ROUTES_TO${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g20.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g20.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=ROUTES_TO&kinds=endpoints,functions")
-    G20_GET_ID=$(jq -r '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")][0].id // empty' /tmp/g20.json)
-    G20_POST=$(jq '[.nodes[] | select(.kind == "http_endpoint" and .name == "POST /items")] | length' /tmp/g20.json)
-    G20_READ_ID=$(jq -r '[.nodes[] | select(.name == "read")][0].id // empty' /tmp/g20.json)
+    G20_GET_ID=$(jq -r '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")][0].id // empty' "$TMP/g20.json")
+    G20_POST=$(jq '[.nodes[] | select(.kind == "http_endpoint" and .name == "POST /items")] | length' "$TMP/g20.json")
+    G20_READ_ID=$(jq -r '[.nodes[] | select(.name == "read")][0].id // empty' "$TMP/g20.json")
     G20_ROUTE=$(jq --arg src "$G20_GET_ID" --arg tgt "$G20_READ_ID" \
-      '[.edges[] | select(.source == $src and .target == $tgt and .type == "ROUTES_TO")] | length' /tmp/g20.json)
+      '[.edges[] | select(.source == $src and .target == $tgt and .type == "ROUTES_TO")] | length' "$TMP/g20.json")
 
     if [ "$CODE" = "200" ] && [ -n "$G20_GET_ID" ] && [ "$G20_POST" -ge 1 ] && [ -n "$G20_READ_ID" ] && [ "$G20_ROUTE" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: GET /items/{id} -ROUTES_TO-> read, POST /items present"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, get_id=\"$G20_GET_ID\", post=$G20_POST, read_id=\"$G20_READ_ID\", routes_to_edges=$G20_ROUTE"
-      cat /tmp/g20.json
+      cat "$TMP/g20.json"
       exit 1
     fi
 
     # ── Test G21: endpoints are hidden unless their category is requested ──
     echo -e "\n${CYAN}Test G21: Endpoints are a category of their own${NC}"
-    G21_DEFAULT=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' /tmp/g10.json)
-    curl -s -o /tmp/g21.json \
+    G21_DEFAULT=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' "$TMP/g10.json")
+    curl -s -o "$TMP/g21.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=ROUTES_TO&kinds=functions"
-    G21_FUNCTIONS=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' /tmp/g21.json)
-    curl -s -o /tmp/g21b.json \
+    G21_FUNCTIONS=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' "$TMP/g21.json")
+    curl -s -o "$TMP/g21b.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=ROUTES_TO&kinds=endpoints"
-    G21_FOREIGN=$(jq '[.nodes[] | select(.kind != "http_endpoint" and .kind != "http_client_call")] | length' /tmp/g21b.json)
-    G21_ONLY=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' /tmp/g21b.json)
+    G21_FOREIGN=$(jq '[.nodes[] | select(.kind != "http_endpoint" and .kind != "http_client_call")] | length' "$TMP/g21b.json")
+    G21_ONLY=$(jq '[.nodes[] | select(.kind == "http_endpoint")] | length' "$TMP/g21b.json")
 
     if [ "$G21_DEFAULT" -eq 0 ] && [ "$G21_FUNCTIONS" -eq 0 ] && [ "$G21_FOREIGN" -eq 0 ] && [ "$G21_ONLY" -ge 2 ]; then
       echo -e "${GREEN}PASS${NC}: no endpoints by default or with kinds=functions; kinds=endpoints returns only endpoints and client calls ($G21_ONLY endpoints)"
@@ -697,45 +699,45 @@ if [ "$INDEXED_OK" = "true" ]; then
 
     # ── Test G22: focused graph on a handler reaches its endpoint ──
     echo -e "\n${CYAN}Test G22: Focused ROUTES_TO subgraph on a handler${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g22.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g22.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?entity=read&relationships=ROUTES_TO&kinds=endpoints,functions")
-    G22_ENDPOINT=$(jq '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")] | length' /tmp/g22.json)
-    G22_EDGES=$(jq '[.edges[] | select(.type == "ROUTES_TO")] | length' /tmp/g22.json)
+    G22_ENDPOINT=$(jq '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")] | length' "$TMP/g22.json")
+    G22_EDGES=$(jq '[.edges[] | select(.type == "ROUTES_TO")] | length' "$TMP/g22.json")
 
     if [ "$CODE" = "200" ] && [ "$G22_ENDPOINT" -ge 1 ] && [ "$G22_EDGES" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: handler 'read' reaches GET /items/{id} over ROUTES_TO"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, endpoint_nodes=$G22_ENDPOINT, routes_to_edges=$G22_EDGES"
-      cat /tmp/g22.json
+      cat "$TMP/g22.json"
       exit 1
     fi
 
     # ── Test G23: callers of a handler carry the routes_to bucket ──
     echo -e "\n${CYAN}Test G23: Callers of a handler list its HTTP route${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g23.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g23.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=ItemsResource.read")
-    G23_ROUTES=$(jq '.routes_to | length' /tmp/g23.json 2>/dev/null || echo 0)
+    G23_ROUTES=$(jq '.routes_to | length' "$TMP/g23.json" 2>/dev/null || echo 0)
 
     if [ "$CODE" = "200" ] && [ "$G23_ROUTES" -ge 1 ]; then
       echo -e "${GREEN}PASS${NC}: routes_to bucket has $G23_ROUTES row(s)"
     else
       echo -e "${RED}FAIL${NC}: status=$CODE, routes_to rows=$G23_ROUTES"
-      cat /tmp/g23.json
+      cat "$TMP/g23.json"
       exit 1
     fi
 
     # ── Test G24: an HTTP client call reaches its endpoint over HTTP_CALLS ──
     # Fixture: tests/fixtures/http_endpoints/ItemsClient.java (Feign, knot 1.14).
     echo -e "\n${CYAN}Test G24: HTTP_CALLS links the client call to its endpoint${NC}"
-    CODE=$(curl -s -w "%{http_code}" -o /tmp/g24.json \
+    CODE=$(curl -s -w "%{http_code}" -o "$TMP/g24.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph?relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions")
-    G24_CALL_ID=$(jq -r '[.nodes[] | select(.kind == "http_client_call" and .name == "GET /items/{id}")][0].id // empty' /tmp/g24.json)
-    G24_GET_ID=$(jq -r '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")][0].id // empty' /tmp/g24.json)
+    G24_CALL_ID=$(jq -r '[.nodes[] | select(.kind == "http_client_call" and .name == "GET /items/{id}")][0].id // empty' "$TMP/g24.json")
+    G24_GET_ID=$(jq -r '[.nodes[] | select(.kind == "http_endpoint" and .name == "GET /items/{id}")][0].id // empty' "$TMP/g24.json")
     G24_EDGE=$(jq --arg src "$G24_CALL_ID" --arg tgt "$G24_GET_ID" \
-      '[.edges[] | select(.source == $src and .target == $tgt and .type == "HTTP_CALLS")] | length' /tmp/g24.json)
-    curl -s -o /tmp/g24b.json \
+      '[.edges[] | select(.source == $src and .target == $tgt and .type == "HTTP_CALLS")] | length' "$TMP/g24.json")
+    curl -s -o "$TMP/g24b.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=ItemsResource.read"
-    G24_HTTP_CALLERS=$(jq -r '[.http_calls[]?.name] | join(",")' /tmp/g24b.json)
+    G24_HTTP_CALLERS=$(jq -r '[.http_calls[]?.name] | join(",")' "$TMP/g24b.json")
 
     if [ "$CODE" = "200" ] && [ -n "$G24_CALL_ID" ] && [ -n "$G24_GET_ID" ] && [ "$G24_EDGE" -eq 1 ] \
        && [ "$G24_HTTP_CALLERS" = "GET /items/{id}" ]; then
@@ -748,25 +750,25 @@ if [ "$INDEXED_OK" = "true" ]; then
     # ── Test G25: C# interface-typed parameter calls bind to the declared interface ──
     # Fixture: tests/fixtures/csharp/Store.cs (knot 1.32.0, knot#172, #71).
     echo -e "\n${CYAN}Test G25: C# interface-typed parameter calls bind to their declared interface${NC}"
-    G25_ARCHIVE_CODE=$(curl -s -w "%{http_code}" -o /tmp/g25_archive.json \
+    G25_ARCHIVE_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g25_archive.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=IArchive.Save")
-    G25_ARCHIVE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' /tmp/g25_archive.json)
-    G25_ARCHIVE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' /tmp/g25_archive.json)
-    G25_ARCHIVE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' /tmp/g25_archive.json)
+    G25_ARCHIVE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' "$TMP/g25_archive.json")
+    G25_ARCHIVE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' "$TMP/g25_archive.json")
+    G25_ARCHIVE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' "$TMP/g25_archive.json")
 
-    G25_STORE_CODE=$(curl -s -w "%{http_code}" -o /tmp/g25_store.json \
+    G25_STORE_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g25_store.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=IStore.Save")
-    G25_STORE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' /tmp/g25_store.json)
-    G25_STORE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' /tmp/g25_store.json)
-    G25_STORE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' /tmp/g25_store.json)
+    G25_STORE_CALLS=$(jq -r '[.calls[]?.name] | sort | join(",")' "$TMP/g25_store.json")
+    G25_STORE_DISPATCHED=$(jq -r '[.dispatched_calls[]?.name] | sort | join(",")' "$TMP/g25_store.json")
+    G25_STORE_ALL=$(jq -r '[(.calls[]?, .dispatched_calls[]?) | .name] | unique | sort | join(",")' "$TMP/g25_store.json")
 
     if [ "$G25_ARCHIVE_CODE" = "200" ] && [ "$G25_ARCHIVE_ALL" = "UseArchive" ] \
        && [ "$G25_STORE_CODE" = "200" ] && [ "$G25_STORE_ALL" = "UseStore" ]; then
       echo -e "${GREEN}PASS${NC}: IArchive.Save -> UseArchive only; IStore.Save -> UseStore only (checked calls and dispatched_calls)"
     else
       echo -e "${RED}FAIL${NC}: IArchive.Save (status=$G25_ARCHIVE_CODE, calls=\"$G25_ARCHIVE_CALLS\", dispatched=\"$G25_ARCHIVE_DISPATCHED\"); IStore.Save (status=$G25_STORE_CODE, calls=\"$G25_STORE_CALLS\", dispatched=\"$G25_STORE_DISPATCHED\")"
-      cat /tmp/g25_archive.json
-      cat /tmp/g25_store.json
+      cat "$TMP/g25_archive.json"
+      cat "$TMP/g25_store.json"
       exit 1
     fi
 
@@ -1141,8 +1143,6 @@ else
     exit 1
 fi
 
-cp "$RECOVERY_LOG_R" /tmp/last-recovery-r.log 2>/dev/null || true
-
 # (Do not delete RECOVERY_LOG_R yet — Test S5 still needs to grep it
 # for the stale-state-removal log line. The cleanup trap at the bottom
 # of the script will remove the file on exit.)
@@ -1209,13 +1209,13 @@ for i in $(seq 1 60); do
     elif [ "$STATUS" = "error" ]; then
         echo -e "${RED}FAIL${NC} — local repo indexing failed with error status"
         echo "Server log tail:"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     if [ "$i" -eq 60 ]; then
         echo -e "${RED}FAIL${NC} — local repo indexing did not complete within 60s (status: $STATUS)"
         echo "Server log tail:"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     sleep 1
@@ -1249,33 +1249,33 @@ if [ -n "$HAS_RESULT" ] && [ "$HAS_RESULT" -ge 1 ]; then
 else
     echo -e "${RED}FAIL${NC} — SyncTestService not found in search"
     echo "Search response: $SEARCH"
-    tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+    tail -30 "$SERVER_LOG" 2>/dev/null || true
     exit 1
 fi
 
 # Explore the new file directly
-EXPLORE=$(curl -s -w "%{http_code}" -o /tmp/s2_explore.json \
+EXPLORE=$(curl -s -w "%{http_code}" -o "$TMP/s2_explore.json" \
     "$BASE_URL/api/repos/$LOCAL_REPO_ID/explore?path=SyncTestService.java")
 if [ "$EXPLORE" = "200" ] && \
-   jq -e '[.entities[] | select(.name == "SyncTestService")] | length >= 1' /tmp/s2_explore.json > /dev/null 2>&1; then
+   jq -e '[.entities[] | select(.name == "SyncTestService")] | length >= 1' "$TMP/s2_explore.json" > /dev/null 2>&1; then
     echo -e "${GREEN}PASS${NC} — new class visible in /explore"
 else
     echo -e "${RED}FAIL${NC} — /explore did not return SyncTestService (status: $EXPLORE)"
-    cat /tmp/s2_explore.json
+    cat "$TMP/s2_explore.json"
     exit 1
 fi
 
 # Query /deps endpoint for the single local repo (no build system identity, empty result with diagnostics)
-DEPS=$(curl -s -w "%{http_code}" -o /tmp/s2_deps.json \
+DEPS=$(curl -s -w "%{http_code}" -o "$TMP/s2_deps.json" \
     "$BASE_URL/api/repos/$LOCAL_REPO_ID/deps?max_depth=99")
 if [ "$DEPS" = "200" ] && \
-   jq -e 'type == "object" and (.dependencies | type == "array")' /tmp/s2_deps.json > /dev/null 2>&1 && \
-   jq -e '.diagnostics != null and (.diagnostics.reason | type == "string") and (.diagnostics | has("answerable"))' /tmp/s2_deps.json > /dev/null 2>&1 && \
-   jq -e '.depth.clamped == true and .depth.effective == 10 and .depth.requested == 99' /tmp/s2_deps.json > /dev/null 2>&1; then
+   jq -e 'type == "object" and (.dependencies | type == "array")' "$TMP/s2_deps.json" > /dev/null 2>&1 && \
+   jq -e '.diagnostics != null and (.diagnostics.reason | type == "string") and (.diagnostics | has("answerable"))' "$TMP/s2_deps.json" > /dev/null 2>&1 && \
+   jq -e '.depth.clamped == true and .depth.effective == 10 and .depth.requested == 99' "$TMP/s2_deps.json" > /dev/null 2>&1; then
     echo -e "${GREEN}PASS${NC} — /deps returned object shape, diagnostics explanation, and depth report"
 else
     echo -e "${RED}FAIL${NC} — /deps failed validation (status: $DEPS)"
-    cat /tmp/s2_deps.json
+    cat "$TMP/s2_deps.json"
     exit 1
 fi
 
@@ -1301,7 +1301,7 @@ if echo "$CALLERS" | jq -e '.' > /dev/null 2>&1; then
 else
     echo -e "${RED}FAIL${NC} — /callers did not return valid JSON for uncommittedNewMethod"
     echo "Response: $CALLERS"
-    tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+    tail -30 "$SERVER_LOG" 2>/dev/null || true
     exit 1
 fi
 
@@ -1363,7 +1363,7 @@ echo -e "${GREEN}PASS${NC} — rewritten state file has version=$NEW_VERSION"
 # Also verify the auto-clear log message is present (proves the worker took
 # the intended path, not some accidental recovery). The local-live-repo is
 # processed by the server that was started in the recovery test phase, so
-# its log is RECOVERY_LOG_R, not the original /tmp/knot-server-e2e.log.
+# its log is RECOVERY_LOG_R, not the original SERVER_LOG.
 if grep -q "Removed stale .knot/index_state.json for local repo '$LOCAL_REPO_ID'" "$RECOVERY_LOG_R"; then
     echo -e "${GREEN}PASS${NC} — worker logged stale-state removal"
 else
@@ -1430,12 +1430,12 @@ for i in $(seq 1 60); do
     if [ "$STATUS" = "indexed" ]; then break; fi
     if [ "$STATUS" = "error" ]; then
         echo -e "${RED}FAIL${NC} — indexing error"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     if [ "$i" -eq 60 ]; then
         echo -e "${RED}FAIL${NC} — indexing timed out (status: $STATUS)"
-        tail -30 /tmp/knot-server-e2e.log 2>/dev/null || true
+        tail -30 "$SERVER_LOG" 2>/dev/null || true
         exit 1
     fi
     sleep 1
@@ -1488,7 +1488,7 @@ echo "  Cleaned up artifact live repo"
 curl -s -o /dev/null -X DELETE "$BASE_URL/api/repos/$LOCAL_REPO_ID"
 rm -rf "$LOCAL_LIVE_PATH"
 rm -rf "$LOCAL_SOURCE_ROOT"
-rm -f /tmp/s2_explore.json /tmp/s2_deps.json
+rm -f "$TMP/s2_explore.json" "$TMP/s2_deps.json"
 echo "  Cleaned up local live repo"
 
 # ── Test G13-G17: Repository Dependency Graph endpoint ──
@@ -1497,30 +1497,30 @@ echo -e "\n${CYAN}Test G13-G17: Repository Dependency Graph endpoint${NC}"
 # E2E test for the repo-graph endpoint requires indexing mock repos with dependencies.
 # The endpoint is designed to return a 200 with empty lists if there's no depends-on data,
 # and a 404 for unknown repos, and 400 for bad direction.
-G13_CODE=$(curl -s -w "%{http_code}" -o /tmp/g13.json "$BASE_URL/api/repos/recovery-indexing-bug/graph/repos?direction=outgoing")
-if [ "$G13_CODE" = "200" ] && jq -e '.nodes' /tmp/g13.json > /dev/null; then
+G13_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g13.json" "$BASE_URL/api/repos/recovery-indexing-bug/graph/repos?direction=outgoing")
+if [ "$G13_CODE" = "200" ] && jq -e '.nodes' "$TMP/g13.json" > /dev/null; then
     echo -e "${GREEN}PASS${NC} — G13: Repo graph returned 200 with nodes for registered repo"
 else
     echo -e "${RED}FAIL${NC} — G13: status=$G13_CODE"
-    cat /tmp/g13.json
+    cat "$TMP/g13.json"
     exit 1
 fi
 
-G14_CODE=$(curl -s -w "%{http_code}" -o /tmp/g14.json "$BASE_URL/api/repos/non-existent-repo-12345/graph/repos")
-if [ "$G14_CODE" = "404" ] && jq -e '.error' /tmp/g14.json > /dev/null; then
+G14_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g14.json" "$BASE_URL/api/repos/non-existent-repo-12345/graph/repos")
+if [ "$G14_CODE" = "404" ] && jq -e '.error' "$TMP/g14.json" > /dev/null; then
     echo -e "${GREEN}PASS${NC} — G14: Repo graph returned 404 for non-existent repo"
 else
     echo -e "${RED}FAIL${NC} — G14: status=$G14_CODE"
-    cat /tmp/g14.json
+    cat "$TMP/g14.json"
     exit 1
 fi
 
-G15_CODE=$(curl -s -w "%{http_code}" -o /tmp/g15.json "$BASE_URL/api/repos/recovery-indexing-bug/graph/repos?direction=invalid-dir")
-if [ "$G15_CODE" = "400" ] && jq -e '.error' /tmp/g15.json > /dev/null; then
+G15_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g15.json" "$BASE_URL/api/repos/recovery-indexing-bug/graph/repos?direction=invalid-dir")
+if [ "$G15_CODE" = "400" ] && jq -e '.error' "$TMP/g15.json" > /dev/null; then
     echo -e "${GREEN}PASS${NC} — G15: Repo graph returned 400 for invalid direction"
 else
     echo -e "${RED}FAIL${NC} — G15: status=$G15_CODE"
-    cat /tmp/g15.json
+    cat "$TMP/g15.json"
     exit 1
 fi
 

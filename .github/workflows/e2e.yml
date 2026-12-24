@@ -38,6 +38,8 @@ jobs:
         run: cargo dupes check
       - name: Stale duplication suppressions (informational)
         run: cargo dupes cleanup --dry-run
+      - name: E2E Script Checks
+        run: ./tests/lint_e2e_scripts.sh
 
   test:
     name: Run E2E Integration Tests

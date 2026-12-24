@@ -40,18 +40,18 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 SHARED_WORKSPACE="/tmp/knot-mcp-e2e-$$"
-SERVER_A_PORT=18081
-SERVER_B_PORT=18082
+SERVER_A_PORT=$((KNOT_E2E_SERVER_PORT + 1))
+SERVER_B_PORT=$((KNOT_E2E_SERVER_PORT + 2))
 SERVER_A_PID=""
 SERVER_B_PID=""
 LOG_A="/tmp/knot-mcp-e2e-a-$$.log"
 LOG_B="/tmp/knot-mcp-e2e-b-$$.log"
 TMP=$(mktemp -d)
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 
 PASSED=0
 FAILED=0

@@ -24,14 +24,15 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-metrics-e2e-$$"
-SERVER_PORT=18085
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 5))
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-metrics-e2e-$$.log"
+TMP=$(mktemp -d)
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 BASE_URL="http://localhost:$SERVER_PORT"
 
 PASSED=0
@@ -57,6 +58,7 @@ cleanup() {
     e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
+    rm -rf "$TMP"
 
     echo ""
     if [ "$FAILED" -gt 0 ]; then
@@ -121,7 +123,7 @@ done
 
 # ── Test A: Metrics endpoint returns 200 with correct Content-Type ──
 echo -e "\n${CYAN}Test A: GET /metrics returns 200 with text/plain Content-Type${NC}"
-HTTP_CODE=$(curl -s -w "%{http_code}" -o /tmp/metrics_a.txt "$BASE_URL/metrics")
+HTTP_CODE=$(curl -s -w "%{http_code}" -o "$TMP/metrics_a.txt" "$BASE_URL/metrics")
 CT=$(curl -s -I "$BASE_URL/metrics" | grep -i "^Content-Type:" | tr -d '\r\n' | tr '[:upper:]' '[:lower:]')
 
 if [ "$HTTP_CODE" = "200" ]; then pass "HTTP 200"; else fail "expected 200, got $HTTP_CODE"; fi
@@ -134,17 +136,17 @@ fi
 
 # ── Test B: Metrics body contains knot_build_info ──
 echo -e "\n${CYAN}Test B: Metrics body contains knot_build_info${NC}"
-if grep -q "knot_build_info" /tmp/metrics_a.txt; then
+if grep -q "knot_build_info" "$TMP/metrics_a.txt"; then
     pass "knot_build_info found in metrics output"
 else
     fail "knot_build_info not found in metrics output"
     echo "Metrics output (first 50 lines):"
-    head -50 /tmp/metrics_a.txt
+    head -50 "$TMP/metrics_a.txt"
 fi
 
 # Verify the metric has version labels (a gauge with value 1).
 # Skip HELP/TYPE comment lines — only check the actual metric data line.
-KBI_LINE=$(grep "knot_build_info" /tmp/metrics_a.txt | grep -v '^#' | head -1)
+KBI_LINE=$(grep "knot_build_info" "$TMP/metrics_a.txt" | grep -v '^#' | head -1)
 if [ -z "$KBI_LINE" ]; then
     fail "knot_build_info data line not found"
 else
@@ -166,7 +168,7 @@ echo -e "\n${CYAN}Test C: Other expected metrics are present${NC}"
 
 check_metric() {
     local name="$1"
-    if grep -q "$name" /tmp/metrics_a.txt; then
+    if grep -q "$name" "$TMP/metrics_a.txt"; then
         pass "$name is present"
     else
         fail "$name is missing"
@@ -184,19 +186,19 @@ echo -e "\n${CYAN}Test D: GET /metrics request is tracked in http metrics${NC}"
 # At least one request was made to /metrics (the one we just did).
 # The /metrics route is listed as "unmatched" in the intern table, so it appears
 # under the "unmatched" route label.
-if grep -q 'knot_http_requests_total.*route="unmatched".*200' /tmp/metrics_a.txt; then
+if grep -q 'knot_http_requests_total.*route="unmatched".*200' "$TMP/metrics_a.txt"; then
     pass "metrics request tracked (unmatched route)"
 else
     # The first request may have been handled before the router interned it.
     # Check more broadly — any http request counter counts.
-    if grep -q 'knot_http_requests_total{' /tmp/metrics_a.txt; then
+    if grep -q 'knot_http_requests_total{' "$TMP/metrics_a.txt"; then
         pass "metrics request tracking present"
     else
         fail "no http request metrics found"
     fi
 fi
 
-rm -f /tmp/metrics_a.txt
+rm -f "$TMP/metrics_a.txt"
 
 # ── Summary ──────────────────────────────────────────────────
 echo ""
