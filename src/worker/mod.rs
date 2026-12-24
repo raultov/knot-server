@@ -12,6 +12,7 @@ use crate::cleanup::CleanupScope;
 use crate::jobs::JobSender;
 use crate::locking::{FileLock, acquire_file_lock_with_retry, repo_lock_path};
 use crate::models::{IndexJob, RepoEntry};
+use crate::registry::{CompletedJob, VectorsSeen};
 
 /// Look up a repo entry from the registry, logging and returning `None` on any failure.
 fn take_repo_entry(state: &Arc<crate::models::AppState>, repo_id: &str) -> Option<RepoEntry> {
@@ -641,13 +642,14 @@ fn log_state_source(source: &StateSource, repo_id: &str) {
 }
 
 /// Run the indexing pipeline with progress tracking and clean up the progress
-/// snapshot once the pipeline completes (regardless of outcome).
+/// snapshot once the pipeline completes (regardless of outcome). Returns how
+/// many entities it indexed.
 async fn run_pipeline_with_progress(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     knot_cfg: &knot::config::Config,
     index_state: &mut knot::pipeline::state::IndexState,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let tracker = {
         let mut map = state
             .progress_trackers
@@ -677,9 +679,11 @@ async fn run_pipeline_with_progress(
     }
 
     crate::progress_store::remove_snapshot(&PathBuf::from(&state.workspace_dir), &repo.id);
-    pipeline_result?;
+    let metrics = pipeline_result?;
     tracing::info!("Worker: indexing pipeline complete for '{}'", repo.id);
-    Ok(())
+    Ok(metrics
+        .entities_indexed
+        .load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// This build's knot version, unless `build.rs` could not read it and
@@ -691,23 +695,25 @@ fn known_knot_version() -> Option<&'static str> {
 /// Record the successful job, and enqueue the job requested while it ran.
 /// `rebuilt` says whether it rebuilt the index from scratch, which records
 /// this build's knot version (issue #51). `source_revision` is the source it
-/// indexed (issue #57).
+/// indexed (issue #57), and `vectors` where its vectors are (issue #89).
 fn mark_indexed(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     rebuilt: bool,
     source_revision: Option<&str>,
+    vectors: VectorsSeen,
 ) -> anyhow::Result<()> {
+    let job = CompletedJob {
+        clean_generation: repo.clean_generation,
+        rebuilt_with: rebuilt.then(known_knot_version).flatten(),
+        source_revision,
+        vectors,
+    };
     let pending = state
         .registry
         .lock()
         .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?
-        .complete_job(
-            &repo.id,
-            repo.clean_generation,
-            rebuilt.then(known_knot_version).flatten(),
-            source_revision,
-        )?;
+        .complete_job(&repo.id, job)?;
     crate::metrics::set_last_success(&repo.id);
     match pending {
         Some(kind) => {
@@ -968,13 +974,16 @@ async fn run_locked_job(
         loaded.state
     };
 
-    // 6. Run the indexing pipeline
-    run_pipeline_with_progress(state, repo, &knot_cfg, &mut index_state).await?;
+    // 6. Run the indexing pipeline, and see whether it left vectors
+    let entities = run_pipeline_with_progress(state, repo, &knot_cfg, &mut index_state).await?;
+    let files = index_state.file_hashes.len();
+    let vectors = crate::vector_check::vectors_after_job(state, &repo.id, files, entities).await;
 
     // 7. Mark Indexed. A clean pass deletes the index or fails the job, and a
     //    confirmed wipe leaves no index or saved state behind: either way the
     //    pipeline rebuilt the index from every file.
-    mark_indexed(state, repo, clean || wiped, source_revision.as_deref())?;
+    let rebuilt = clean || wiped;
+    mark_indexed(state, repo, rebuilt, source_revision.as_deref(), vectors)?;
     tracing::info!("Worker: job completed for '{}'", repo.id);
     Ok(())
 }
@@ -1505,6 +1514,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
 
         state
@@ -1635,6 +1645,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -1689,6 +1700,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -1769,6 +1781,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -1921,6 +1934,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -2238,7 +2252,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.pending_job, Some(crate::models::JobKind::Pull));
 
-        mark_indexed(&state, &repo, false, None).unwrap();
+        mark_indexed(&state, &repo, false, None, VectorsSeen::Unknown).unwrap();
         let job = job_rx.try_recv().expect("one Pull after the job");
         assert!(matches!(job, IndexJob::Pull { .. }));
         assert!(job_rx.try_recv().is_err(), "exactly one extra job");
@@ -2281,7 +2295,7 @@ mod tests {
         assert_eq!(entry.status, RepoStatus::Indexing);
         assert_eq!(entry.url, "https://invalid.example/new/moved.git");
 
-        mark_indexed(&state, &repo, false, None).unwrap();
+        mark_indexed(&state, &repo, false, None, VectorsSeen::Unknown).unwrap();
         let job = job_rx.try_recv().expect("the Clone after the job");
         assert!(matches!(job, IndexJob::Clone { .. }));
         assert!(matches!(
@@ -2674,14 +2688,14 @@ mod tests {
             .unwrap();
 
         post_sync(&state, "again", true).await;
-        mark_indexed(&state, &repo, true, None).unwrap();
+        mark_indexed(&state, &repo, true, None, VectorsSeen::Unknown).unwrap();
         let job = job_rx.try_recv().expect("the clean pass after the job");
         assert_eq!(registry_entry(&state, "again").clean_generation, Some(2));
 
         assert!(claim_queued_job(&state, "again", &job).is_some());
         let claimed = registry_entry(&state, "again");
         assert!(clean_pass_plan(&claimed, &job, true).is_some());
-        mark_indexed(&state, &claimed, true, None).unwrap();
+        mark_indexed(&state, &claimed, true, None, VectorsSeen::Unknown).unwrap();
         let entry = registry_entry(&state, "again");
         assert_eq!(entry.clean_generation, None);
         assert_eq!(entry.status, RepoStatus::Indexed);

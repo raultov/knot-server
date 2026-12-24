@@ -105,6 +105,7 @@ pub async fn register_repo_handler(
         last_full_rebuild_knot_version: None,
         source_revision: None,
         keep_index: false,
+        vectors_seen_in: None,
     };
 
     let registration = match registry.register(entry) {
@@ -323,6 +324,7 @@ mod tests {
         create_test_state_with_capacity, create_test_state_with_rx,
     };
     use crate::models::AuthType;
+    use crate::registry::CompletedJob;
     use knot::pipeline::progress::ProgressTracker;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -370,6 +372,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -420,6 +423,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         }
     }
 
@@ -577,7 +581,9 @@ mod tests {
             );
             // Idle again, so that the next registration requests a Clone.
             if succeeds {
-                registry.complete_job("app", None, None, None).unwrap();
+                registry
+                    .complete_job("app", CompletedJob::default())
+                    .unwrap();
             } else {
                 registry.fail_job("app", "failed".into()).unwrap();
             }
@@ -874,6 +880,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry
@@ -923,6 +930,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         state
             .registry

@@ -69,6 +69,11 @@ impl JobSender {
         self.tx.capacity()
     }
 
+    /// How many jobs fit in the queue when it is empty.
+    pub fn max_capacity(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
     fn waiting(&self) -> MutexGuard<'_, HashSet<String>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }

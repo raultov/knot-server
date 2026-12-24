@@ -524,6 +524,7 @@ mod tests {
                 last_full_rebuild_knot_version: None,
                 source_revision: None,
                 keep_index: false,
+                vectors_seen_in: None,
             };
             registry.add_or_replace(repo).unwrap();
         }

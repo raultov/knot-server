@@ -123,6 +123,18 @@ pub struct RepoEntry {
     /// and its saved state, and indexes the new checkout incrementally.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_index: bool,
+    /// Where the repository was last seen with vectors (issue #89). Unset
+    /// when its last job left it none, or nobody has looked: the vector check
+    /// then cannot tell vectors that are gone from those that never were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors_seen_in: Option<VectorLocation>,
+}
+
+/// A Qdrant collection, and the embedding model of the vectors in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VectorLocation {
+    pub collection: String,
+    pub embed_model: String,
 }
 
 /// A repository as returned by `GET /api/repos` and `GET /api/repos/{id}`.
@@ -166,6 +178,16 @@ impl RepoEntry {
         self.webhook_secret
             .as_deref()
             .filter(|secret| !is_blank_secret(secret))
+    }
+
+    /// Whether the repository is `indexed` with the same index as when
+    /// `earlier` was read: no job has succeeded, and no registration has
+    /// changed its URL, since.
+    pub fn has_index_of(&self, earlier: &RepoEntry) -> bool {
+        self.id == earlier.id
+            && self.url == earlier.url
+            && self.last_indexed == earlier.last_indexed
+            && self.status == RepoStatus::Indexed
     }
 }
 
@@ -506,6 +528,16 @@ pub struct AppState {
     pub progress_trackers: Arc<Mutex<HashMap<String, Arc<ProgressTracker>>>>,
 }
 
+impl AppState {
+    /// Where this server writes vectors and searches them.
+    pub fn vector_location(&self) -> VectorLocation {
+        VectorLocation {
+            collection: self.qdrant_collection.clone(),
+            embed_model: self.embed_model.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +719,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -862,6 +895,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

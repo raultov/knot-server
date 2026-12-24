@@ -136,7 +136,7 @@ fn still_changed(state: &AppState, id: &str, current: &str, workspace: &Path) ->
 
 /// Whether `repo` is indexed with nothing queued, pending or running: a
 /// repository with a job ahead gets its source's changes from that job.
-fn is_idle(repo: &RepoEntry, workspace: &Path) -> bool {
+pub(crate) fn is_idle(repo: &RepoEntry, workspace: &Path) -> bool {
     repo.status == RepoStatus::Indexed
         && repo.pending_job.is_none()
         && repo.clean_generation.is_none()
