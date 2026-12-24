@@ -28,14 +28,15 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 CROSS_FIXTURE_DIR="$SCRIPT_DIR/fixtures/cross_repo"
 WORKSPACE_DIR="/tmp/knot-crossrepo-e2e-$$"
-SERVER_PORT=18087
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 7))
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-crossrepo-e2e-$$.log"
+TMP=$(mktemp -d)
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 BASE_URL="http://localhost:$SERVER_PORT"
 
 PASSED=0
@@ -61,6 +62,7 @@ cleanup() {
     e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     rm -f "$SERVER_LOG"
+    rm -rf "$TMP"
 
     echo ""
     if [ "$FAILED" -gt 0 ]; then
@@ -244,32 +246,32 @@ echo -e "\n${CYAN}═══ Group S — /api/search ═══${NC}"
 
 # ── S1: default scope spans every indexed repository ──
 echo -e "\n${CYAN}S1: default scope finds AlphaService in repo A${NC}"
-S1_CODE=$(curl -s -w "%{http_code}" -o /tmp/s1.json "$BASE_URL/api/search?q=AlphaService")
-S1_A_HITS=$(jq '[.[]? | select(.repo_name == "'"$REPO_A_ID"'")] | length' /tmp/s1.json 2>/dev/null || echo "0")
+S1_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s1.json" "$BASE_URL/api/search?q=AlphaService")
+S1_A_HITS=$(jq '[.[]? | select(.repo_name == "'"$REPO_A_ID"'")] | length' "$TMP/s1.json" 2>/dev/null || echo "0")
 if [ "$S1_CODE" = "200" ] && [ "$S1_A_HITS" -ge 1 ]; then
     pass "S1 — status=200, AlphaService found with repo_name=REPO_A"
 else
     fail "S1 — status=$S1_CODE, repo_A hits=$S1_A_HITS"
-    cat /tmp/s1.json
+    cat "$TMP/s1.json"
 fi
 
 # ── S2: the union really is a union ──
 echo -e "\n${CYAN}S2: SharedUtil found in both repos (default scope)${NC}"
-S2_CODE=$(curl -s -w "%{http_code}" -o /tmp/s2.json "$BASE_URL/api/search?q=SharedUtil")
-S2_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s2.json 2>/dev/null || echo "")
+S2_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s2.json" "$BASE_URL/api/search?q=SharedUtil")
+S2_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s2.json" 2>/dev/null || echo "")
 if [ "$S2_CODE" = "200" ] \
    && echo "$S2_NAMES" | grep -q "$REPO_A_ID" \
    && echo "$S2_NAMES" | grep -q "$REPO_B_ID"; then
     pass "S2 — both repo_name values present: $S2_NAMES"
 else
     fail "S2 — status=$S2_CODE, repo_name set: $S2_NAMES"
-    cat /tmp/s2.json
+    cat "$TMP/s2.json"
 fi
 
 # ── S3: explicit sentinel behaves like the default ──
 echo -e "\n${CYAN}S3: repo=all behaves like the default${NC}"
-S3_CODE=$(curl -s -w "%{http_code}" -o /tmp/s3.json "$BASE_URL/api/search?q=SharedUtil&repo=all")
-S3_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s3.json 2>/dev/null || echo "")
+S3_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s3.json" "$BASE_URL/api/search?q=SharedUtil&repo=all")
+S3_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s3.json" 2>/dev/null || echo "")
 if [ "$S3_CODE" = "200" ] && [ "$S3_NAMES" = "$S2_NAMES" ]; then
     pass "S3 — repo=all yields the same repo_name set as the default"
 else
@@ -278,20 +280,20 @@ fi
 
 # ── S4: comma list restricts to the listed repos ──
 echo -e "\n${CYAN}S4: repo=<B> restricts results to repo B (homonym must not leak)${NC}"
-S4_CODE=$(curl -s -w "%{http_code}" -o /tmp/s4.json "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_B_ID")
-S4_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s4.json 2>/dev/null || echo "")
+S4_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s4.json" "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_B_ID")
+S4_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s4.json" 2>/dev/null || echo "")
 if [ "$S4_CODE" = "200" ] \
    && [ "$S4_NAMES" = "$REPO_B_ID" ]; then
     pass "S4 — all entities confined to repo B"
 else
     fail "S4 — status=$S4_CODE, repo_name set: '$S4_NAMES' (expected only '$REPO_B_ID')"
-    cat /tmp/s4.json
+    cat "$TMP/s4.json"
 fi
 
 # ── S5: two-element list returns both ──
 echo -e "\n${CYAN}S5: repo=<A>,<B> returns both repos${NC}"
-S5_CODE=$(curl -s -w "%{http_code}" -o /tmp/s5.json "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID,$REPO_B_ID")
-S5_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s5.json 2>/dev/null || echo "")
+S5_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s5.json" "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID,$REPO_B_ID")
+S5_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s5.json" 2>/dev/null || echo "")
 if [ "$S5_CODE" = "200" ] \
    && echo "$S5_NAMES" | grep -q "$REPO_A_ID" \
    && echo "$S5_NAMES" | grep -q "$REPO_B_ID"; then
@@ -302,9 +304,9 @@ fi
 
 # ── S6: whitespace and duplicates are tolerated ──
 echo -e "\n${CYAN}S6: whitespace/duplicates in repo list are normalised${NC}"
-S6_CODE=$(curl -s -w "%{http_code}" -o /tmp/s6.json --get --data-urlencode "q=SharedUtil" \
+S6_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s6.json" --get --data-urlencode "q=SharedUtil" \
     --data-urlencode "repo= $REPO_A_ID , $REPO_A_ID , $REPO_B_ID " "$BASE_URL/api/search")
-S6_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s6.json 2>/dev/null || echo "")
+S6_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s6.json" 2>/dev/null || echo "")
 if [ "$S6_CODE" = "200" ] \
    && echo "$S6_NAMES" | grep -q "$REPO_A_ID" \
    && echo "$S6_NAMES" | grep -q "$REPO_B_ID"; then
@@ -315,8 +317,8 @@ fi
 
 # ── S7: unknown repository names are rejected loudly ──
 echo -e "\n${CYAN}S7: unknown repo name rejected with 400${NC}"
-S7_CODE=$(curl -s -w "%{http_code}" -o /tmp/s7.json "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID,ghost")
-S7_ERR=$(jq -r '.error // ""' /tmp/s7.json 2>/dev/null || echo "")
+S7_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s7.json" "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID,ghost")
+S7_ERR=$(jq -r '.error // ""' "$TMP/s7.json" 2>/dev/null || echo "")
 if [ "$S7_CODE" = "400" ] && echo "$S7_ERR" | grep -q "ghost"; then
     pass "S7 — 400 mentioning 'ghost': $S7_ERR"
 else
@@ -334,8 +336,8 @@ fi
 
 # ── S9: max_results is clamped, not honored blindly ──
 echo -e "\n${CYAN}S9: max_results=99999 clamped to 100${NC}"
-S9_CODE=$(curl -s -w "%{http_code}" -o /tmp/s9.json "$BASE_URL/api/search?q=SharedUtil&max_results=99999")
-S9_COUNT=$(jq 'if . == null then 0 else length end' /tmp/s9.json 2>/dev/null || echo "999999")
+S9_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s9.json" "$BASE_URL/api/search?q=SharedUtil&max_results=99999")
+S9_COUNT=$(jq 'if . == null then 0 else length end' "$TMP/s9.json" 2>/dev/null || echo "999999")
 if [ "$S9_CODE" = "200" ] && [ "$S9_COUNT" -le 100 ]; then
     pass "S9 — status=200 with $S9_COUNT entities (<= 100)"
 else
@@ -344,8 +346,8 @@ fi
 
 # ── S9b: per-repo route clamps max_results too (parity with /api/search) ──
 echo -e "\n${CYAN}S9b: per-repo max_results=1000 clamped to 100${NC}"
-S9B_CODE=$(curl -s -w "%{http_code}" -o /tmp/s9b.json "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService&max_results=1000")
-S9B_COUNT=$(jq 'if . == null then 0 else length end' /tmp/s9b.json 2>/dev/null || echo "999999")
+S9B_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s9b.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService&max_results=1000")
+S9B_COUNT=$(jq 'if . == null then 0 else length end' "$TMP/s9b.json" 2>/dev/null || echo "999999")
 if [ "$S9B_CODE" = "200" ] && [ "$S9B_COUNT" -le 100 ]; then
     pass "S9b — status=200 with $S9B_COUNT entities (<= 100)"
 else
@@ -356,9 +358,9 @@ fi
 echo -e "\n${CYAN}S9c: per-repo search path filter narrows results${NC}"
 # The fixture repos keep their sources at the root, so exercise the glob
 # form of the filter (`*.java`) — the same matcher knot's `list_files` uses.
-S9C_CODE=$(curl -s -w "%{http_code}" -o /tmp/s9c.json "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService&path=*.java")
+S9C_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s9c.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService&path=*.java")
 if [ "$S9C_CODE" = "200" ]; then
-    S9C_PATHS=$(jq -r '[.[]?.file_path] | unique | join(",")' /tmp/s9c.json 2>/dev/null || echo "")
+    S9C_PATHS=$(jq -r '[.[]?.file_path] | unique | join(",")' "$TMP/s9c.json" 2>/dev/null || echo "")
     if [ -z "$S9C_PATHS" ]; then
         fail "S9c — no hits at all (filter too narrow?)"
     elif echo "$S9C_PATHS" | grep -qv "\.java"; then
@@ -372,8 +374,8 @@ fi
 
 # ── S10 (regression guard): per-repo route untouched ──
 echo -e "\n${CYAN}S10: per-repo search route unchanged${NC}"
-S10_CODE=$(curl -s -w "%{http_code}" -o /tmp/s10.json "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService")
-S10_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s10.json 2>/dev/null || echo "")
+S10_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s10.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService")
+S10_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s10.json" 2>/dev/null || echo "")
 if [ "$S10_CODE" = "200" ] && [ "$S10_NAMES" = "$REPO_A_ID" ]; then
     pass "S10 — per-repo search still works and is confined to repo A"
 else
@@ -382,8 +384,8 @@ fi
 
 # ── S11 (regression guard): repo id never parsed as sentinel ──
 echo -e "\n${CYAN}S11: per-repo search ignores scope sentinels${NC}"
-S11_CODE=$(curl -s -w "%{http_code}" -o /tmp/s11.json "$BASE_URL/api/repos/$REPO_A_ID/search?q=SharedUtil")
-S11_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/s11.json 2>/dev/null || echo "")
+S11_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s11.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=SharedUtil")
+S11_NAMES=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/s11.json" 2>/dev/null || echo "")
 if [ "$S11_CODE" = "200" ] && [ "$S11_NAMES" = "$REPO_A_ID" ]; then
     pass "S11 — per-repo search results confined to repo A"
 else
@@ -399,22 +401,22 @@ CALLERS_ALL_ROWS='[.calls[]?, .extends[]?, .implements[]?, .references[]?, .over
 
 # ── C1: default scope finds callers in every repository ──
 echo -e "\n${CYAN}C1: default scope finds alphaCaller and betaCaller${NC}"
-C1_CODE=$(curl -s -w "%{http_code}" -o /tmp/c1.json "$BASE_URL/api/callers?entity=SharedUtil.work")
-C1_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" /tmp/c1.json 2>/dev/null || echo "")
+C1_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c1.json" "$BASE_URL/api/callers?entity=SharedUtil.work")
+C1_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" "$TMP/c1.json" 2>/dev/null || echo "")
 if [ "$C1_CODE" = "200" ] \
    && echo "$C1_NAMES" | grep -q "alphaCaller" \
    && echo "$C1_NAMES" | grep -q "betaCaller"; then
     pass "C1 — both callers found: $C1_NAMES"
 else
     fail "C1 — status=$C1_CODE, row names: $C1_NAMES"
-    cat /tmp/c1.json
+    cat "$TMP/c1.json"
 fi
 
 # ── C2: every returned row is attributable ──
 echo -e "\n${CYAN}C2: all rows carry repo_name; alphaCaller->A, betaCaller->B${NC}"
-C2_NULL_ROWS=$(jq "$CALLERS_ALL_ROWS | map(select(.repo_name == null)) | length" /tmp/c1.json 2>/dev/null || echo "999")
-C2_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" /tmp/c1.json 2>/dev/null || echo "")
-C2_BETA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"betaCaller\") | .repo_name) | unique | join(\",\")" /tmp/c1.json 2>/dev/null || echo "")
+C2_NULL_ROWS=$(jq "$CALLERS_ALL_ROWS | map(select(.repo_name == null)) | length" "$TMP/c1.json" 2>/dev/null || echo "999")
+C2_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" "$TMP/c1.json" 2>/dev/null || echo "")
+C2_BETA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"betaCaller\") | .repo_name) | unique | join(\",\")" "$TMP/c1.json" 2>/dev/null || echo "")
 if [ "$C2_NULL_ROWS" = "0" ] \
    && echo "$C2_ALPHA_REPO" | grep -q "^$REPO_A_ID$" \
    && echo "$C2_BETA_REPO" | grep -q "^$REPO_B_ID$"; then
@@ -425,21 +427,21 @@ fi
 
 # ── C3: resolution targets are attributable too ──
 echo -e "\n${CYAN}C3: resolution.targets has one target per repository${NC}"
-C3_COUNT=$(jq '.resolution.targets | length' /tmp/c1.json 2>/dev/null || echo "0")
-C3_REPOS=$(jq -r '[.resolution.targets[]? | .repo_name? // empty] | unique | sort | join(",")' /tmp/c1.json 2>/dev/null || echo "")
+C3_COUNT=$(jq '.resolution.targets | length' "$TMP/c1.json" 2>/dev/null || echo "0")
+C3_REPOS=$(jq -r '[.resolution.targets[]? | .repo_name? // empty] | unique | sort | join(",")' "$TMP/c1.json" 2>/dev/null || echo "")
 C3_EXPECTED=$(printf '%s\n%s' "$REPO_A_ID" "$REPO_B_ID" | sort | paste -sd, -)
 if [ "$C3_COUNT" = "2" ] && [ "$C3_REPOS" = "$C3_EXPECTED" ]; then
     pass "C3 — 2 targets with repo_name set {$REPO_A_ID, $REPO_B_ID}"
 else
     fail "C3 — targets=$C3_COUNT, repo_name set='$C3_REPOS' (expected '$C3_EXPECTED')"
-    jq '.resolution' /tmp/c1.json
+    jq '.resolution' "$TMP/c1.json"
 fi
 
 # ── C4: single-repo scope restricts and still labels ──
 echo -e "\n${CYAN}C4: repo=<A> restricts callers to repo A${NC}"
-C4_CODE=$(curl -s -w "%{http_code}" -o /tmp/c4.json "$BASE_URL/api/callers?entity=SharedUtil.work&repo=$REPO_A_ID")
-C4_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" /tmp/c4.json 2>/dev/null || echo "")
-C4_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" /tmp/c4.json 2>/dev/null || echo "")
+C4_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c4.json" "$BASE_URL/api/callers?entity=SharedUtil.work&repo=$REPO_A_ID")
+C4_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" "$TMP/c4.json" 2>/dev/null || echo "")
+C4_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" "$TMP/c4.json" 2>/dev/null || echo "")
 if [ "$C4_CODE" = "200" ] \
    && echo "$C4_NAMES" | grep -q "alphaCaller" \
    && ! echo "$C4_NAMES" | grep -q "betaCaller" \
@@ -451,8 +453,8 @@ fi
 
 # ── C5: comma list unions the listed repos ──
 echo -e "\n${CYAN}C5: repo=<A>,<B> unions callers from both repos${NC}"
-C5_CODE=$(curl -s -w "%{http_code}" -o /tmp/c5.json "$BASE_URL/api/callers?entity=SharedUtil.work&repo=$REPO_A_ID,$REPO_B_ID")
-C5_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" /tmp/c5.json 2>/dev/null || echo "")
+C5_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c5.json" "$BASE_URL/api/callers?entity=SharedUtil.work&repo=$REPO_A_ID,$REPO_B_ID")
+C5_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" "$TMP/c5.json" 2>/dev/null || echo "")
 if [ "$C5_CODE" = "200" ] \
    && echo "$C5_NAMES" | grep -q "alphaCaller" \
    && echo "$C5_NAMES" | grep -q "betaCaller"; then
@@ -463,8 +465,8 @@ fi
 
 # ── C6: unknown repository names are rejected loudly ──
 echo -e "\n${CYAN}C6: unknown repo name rejected with 400${NC}"
-C6_CODE=$(curl -s -w "%{http_code}" -o /tmp/c6.json "$BASE_URL/api/callers?entity=SharedUtil.work&repo=ghost")
-C6_ERR=$(jq -r '.error // ""' /tmp/c6.json 2>/dev/null || echo "")
+C6_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c6.json" "$BASE_URL/api/callers?entity=SharedUtil.work&repo=ghost")
+C6_ERR=$(jq -r '.error // ""' "$TMP/c6.json" 2>/dev/null || echo "")
 if [ "$C6_CODE" = "400" ] && echo "$C6_ERR" | grep -q "ghost"; then
     pass "C6 — 400 mentioning 'ghost': $C6_ERR"
 else
@@ -473,8 +475,8 @@ fi
 
 # ── C7: missing entity ──
 echo -e "\n${CYAN}C7: missing entity rejected with 400${NC}"
-C7_CODE=$(curl -s -w "%{http_code}" -o /tmp/c7.json "$BASE_URL/api/callers")
-C7_ERR=$(jq -r '.error // ""' /tmp/c7.json 2>/dev/null || echo "")
+C7_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c7.json" "$BASE_URL/api/callers")
+C7_ERR=$(jq -r '.error // ""' "$TMP/c7.json" 2>/dev/null || echo "")
 if [ "$C7_CODE" = "400" ] && echo "$C7_ERR" | grep -q "entity"; then
     pass "C7 — 400 mentioning 'entity': $C7_ERR"
 else
@@ -483,22 +485,22 @@ fi
 
 # ── C8: unreferenced entity is an empty object, never null ──
 echo -e "\n${CYAN}C8: BillingService (unreferenced) returns the six buckets${NC}"
-C8_CODE=$(curl -s -w "%{http_code}" -o /tmp/c8.json "$BASE_URL/api/callers?entity=BillingService&repo=$REPO_B_ID")
-C8_IS_OBJ=$(jq 'type == "object"' /tmp/c8.json 2>/dev/null || echo "false")
-C8_BUCKETS=$(jq '[.calls, .extends, .implements, .references, .overridden_by, .overrides] | map(type == "array") | all' /tmp/c8.json 2>/dev/null || echo "false")
-C8_EMPTY_OK=$(jq '[.calls[]?, .extends[]?, .implements[]?, .references[]?, .overridden_by[]?, .overrides[]?] | length == 0' /tmp/c8.json 2>/dev/null || echo "false")
+C8_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c8.json" "$BASE_URL/api/callers?entity=BillingService&repo=$REPO_B_ID")
+C8_IS_OBJ=$(jq 'type == "object"' "$TMP/c8.json" 2>/dev/null || echo "false")
+C8_BUCKETS=$(jq '[.calls, .extends, .implements, .references, .overridden_by, .overrides] | map(type == "array") | all' "$TMP/c8.json" 2>/dev/null || echo "false")
+C8_EMPTY_OK=$(jq '[.calls[]?, .extends[]?, .implements[]?, .references[]?, .overridden_by[]?, .overrides[]?] | length == 0' "$TMP/c8.json" 2>/dev/null || echo "false")
 if [ "$C8_CODE" = "200" ] && [ "$C8_IS_OBJ" = "true" ] && [ "$C8_BUCKETS" = "true" ] && [ "$C8_EMPTY_OK" = "true" ]; then
     pass "C8 — object with six empty buckets (never null)"
 else
     fail "C8 — status=$C8_CODE, is_object=$C8_IS_OBJ, buckets_ok=$C8_BUCKETS, empty_ok=$C8_EMPTY_OK"
-    cat /tmp/c8.json
+    cat "$TMP/c8.json"
 fi
 
 # ── C9 (regression guard): per-repo callers route untouched ──
 echo -e "\n${CYAN}C9: per-repo callers route unchanged (rows self-labeled via knot 1.8.1)${NC}"
-C9_CODE=$(curl -s -w "%{http_code}" -o /tmp/c9.json "$BASE_URL/api/repos/$REPO_A_ID/callers?entity=SharedUtil.work")
-C9_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" /tmp/c9.json 2>/dev/null || echo "")
-C9_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" /tmp/c9.json 2>/dev/null || echo "")
+C9_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c9.json" "$BASE_URL/api/repos/$REPO_A_ID/callers?entity=SharedUtil.work")
+C9_NAMES=$(jq -r "$CALLERS_ROW_NAMES | join(\",\")" "$TMP/c9.json" 2>/dev/null || echo "")
+C9_ALPHA_REPO=$(jq -r "$CALLERS_ALL_ROWS | map(select(.name == \"alphaCaller\") | .repo_name) | unique | join(\",\")" "$TMP/c9.json" 2>/dev/null || echo "")
 if [ "$C9_CODE" = "200" ] \
    && echo "$C9_NAMES" | grep -q "alphaCaller" \
    && ! echo "$C9_NAMES" | grep -q "betaCaller" \
@@ -518,15 +520,15 @@ echo -e "\n${CYAN}C10: max_targets controls truncation; total_targets is the tru
 # notice is what stops a sample being mistaken for the full impact set —
 # max_targets (up to knot's 500 ceiling) is the opt-in path back to the full
 # set.
-C10_TRUNC_CODE=$(curl -s -w "%{http_code}" -o /tmp/c10-trunc.json "$BASE_URL/api/callers?entity=SharedUtil.work&max_targets=1")
-C10_TRUNC_TOTAL=$(jq -r '.resolution.total_targets' /tmp/c10-trunc.json 2>/dev/null || echo "")
-C10_TRUNC_SHOWN=$(jq -r '.resolution.targets | length' /tmp/c10-trunc.json 2>/dev/null || echo "")
-C10_TRUNC_FLAG=$(jq -r '.resolution.truncated' /tmp/c10-trunc.json 2>/dev/null || echo "")
+C10_TRUNC_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c10-trunc.json" "$BASE_URL/api/callers?entity=SharedUtil.work&max_targets=1")
+C10_TRUNC_TOTAL=$(jq -r '.resolution.total_targets' "$TMP/c10-trunc.json" 2>/dev/null || echo "")
+C10_TRUNC_SHOWN=$(jq -r '.resolution.targets | length' "$TMP/c10-trunc.json" 2>/dev/null || echo "")
+C10_TRUNC_FLAG=$(jq -r '.resolution.truncated' "$TMP/c10-trunc.json" 2>/dev/null || echo "")
 
-C10_FULL_CODE=$(curl -s -w "%{http_code}" -o /tmp/c10-full.json "$BASE_URL/api/callers?entity=SharedUtil.work&max_targets=500")
-C10_FULL_TOTAL=$(jq -r '.resolution.total_targets' /tmp/c10-full.json 2>/dev/null || echo "")
-C10_FULL_SHOWN=$(jq -r '.resolution.targets | length' /tmp/c10-full.json 2>/dev/null || echo "")
-C10_FULL_FLAG=$(jq -r '.resolution.truncated' /tmp/c10-full.json 2>/dev/null || echo "")
+C10_FULL_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c10-full.json" "$BASE_URL/api/callers?entity=SharedUtil.work&max_targets=500")
+C10_FULL_TOTAL=$(jq -r '.resolution.total_targets' "$TMP/c10-full.json" 2>/dev/null || echo "")
+C10_FULL_SHOWN=$(jq -r '.resolution.targets | length' "$TMP/c10-full.json" 2>/dev/null || echo "")
+C10_FULL_FLAG=$(jq -r '.resolution.truncated' "$TMP/c10-full.json" 2>/dev/null || echo "")
 
 if [ "$C10_TRUNC_CODE" = "200" ] && [ "$C10_TRUNC_FLAG" = "true" ] \
    && [ "$C10_TRUNC_TOTAL" = "2" ] && [ "$C10_TRUNC_SHOWN" = "1" ] \
@@ -535,21 +537,21 @@ if [ "$C10_TRUNC_CODE" = "200" ] && [ "$C10_TRUNC_FLAG" = "true" ] \
     pass "C10 — max_targets=1 truncates (total=2, shown=1); max_targets=500 completes (shown=2)"
 else
     fail "C10 — trunc: status=$C10_TRUNC_CODE total=$C10_TRUNC_TOTAL shown=$C10_TRUNC_SHOWN flag=$C10_TRUNC_FLAG; full: status=$C10_FULL_CODE total=$C10_FULL_TOTAL shown=$C10_FULL_SHOWN flag=$C10_FULL_FLAG"
-    jq '.resolution' /tmp/c10-trunc.json 2>/dev/null
-    jq '.resolution' /tmp/c10-full.json 2>/dev/null
+    jq '.resolution' "$TMP/c10-trunc.json" 2>/dev/null
+    jq '.resolution' "$TMP/c10-full.json" 2>/dev/null
 fi
 
 # ── C11: per-repo callers honors max_targets + reports the true total ──
 echo -e "\n${CYAN}C11: per-repo callers honors max_targets and the true total${NC}"
-C11_CODE=$(curl -s -w "%{http_code}" -o /tmp/c11.json "$BASE_URL/api/repos/$REPO_A_ID/callers?entity=SharedUtil.work&max_targets=1")
-C11_TOTAL=$(jq -r '.resolution.total_targets' /tmp/c11.json 2>/dev/null || echo "")
-C11_SHOWN=$(jq -r '.resolution.targets | length' /tmp/c11.json 2>/dev/null || echo "")
-C11_FLAG=$(jq -r '.resolution.truncated' /tmp/c11.json 2>/dev/null || echo "")
+C11_CODE=$(curl -s -w "%{http_code}" -o "$TMP/c11.json" "$BASE_URL/api/repos/$REPO_A_ID/callers?entity=SharedUtil.work&max_targets=1")
+C11_TOTAL=$(jq -r '.resolution.total_targets' "$TMP/c11.json" 2>/dev/null || echo "")
+C11_SHOWN=$(jq -r '.resolution.targets | length' "$TMP/c11.json" 2>/dev/null || echo "")
+C11_FLAG=$(jq -r '.resolution.truncated' "$TMP/c11.json" 2>/dev/null || echo "")
 if [ "$C11_CODE" = "200" ] && [ "$C11_TOTAL" = "1" ] && [ "$C11_SHOWN" = "1" ] && [ "$C11_FLAG" = "false" ]; then
     pass "C11 — per-repo max_targets=1 reports total=1, shown=1"
 else
     fail "C11 — status=$C11_CODE total=$C11_TOTAL shown=$C11_SHOWN flag=$C11_FLAG"
-    jq '.resolution' /tmp/c11.json 2>/dev/null
+    jq '.resolution' "$TMP/c11.json" 2>/dev/null
 fi
 
 # ── C12: /mcp and REST agree on the TRUE total for the same entity ──
@@ -562,18 +564,18 @@ C12_MCP_BODY=$(cat <<JSON
 {"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"SharedUtil.work","repo_name":"$REPO_A_ID,$REPO_B_ID","max_targets":1}}}
 JSON
 )
-C12_MCP_STATUS=$(curl -s -o /tmp/c12-mcp.json -w "%{http_code}" -X POST "$BASE_URL/mcp" \
+C12_MCP_STATUS=$(curl -s -o "$TMP/c12-mcp.json" -w "%{http_code}" -X POST "$BASE_URL/mcp" \
     -H "Content-Type: application/json" -H "Accept: application/json" \
     --data-binary "$C12_MCP_BODY")
-C12_MCP_TEXT=$(jq -r '.result.content[0].text' /tmp/c12-mcp.json 2>/dev/null || echo "")
+C12_MCP_TEXT=$(jq -r '.result.content[0].text' "$TMP/c12-mcp.json" 2>/dev/null || echo "")
 C12_MCP_TOTAL=$(echo "$C12_MCP_TEXT" \
     | grep -oE 'cover only the [0-9]+ of [0-9]+ targets shown' \
     | grep -oE '[0-9]+' | tail -1)
 C12_MCP_SHOWN=$(echo "$C12_MCP_TEXT" \
     | grep -oE 'cover only the [0-9]+ of [0-9]+ targets shown' \
     | grep -oE '[0-9]+' | head -1)
-C12_REST_TOTAL=$(jq -r '.resolution.total_targets' /tmp/c10-trunc.json)
-C12_REST_SHOWN=$(jq -r '.resolution.targets | length' /tmp/c10-trunc.json)
+C12_REST_TOTAL=$(jq -r '.resolution.total_targets' "$TMP/c10-trunc.json")
+C12_REST_SHOWN=$(jq -r '.resolution.targets | length' "$TMP/c10-trunc.json")
 if [ "$C12_MCP_STATUS" = "200" ] \
    && [ "$C12_MCP_TOTAL" = "$C12_REST_TOTAL" ] \
    && [ "$C12_MCP_SHOWN" = "$C12_REST_SHOWN" ] \
@@ -620,14 +622,14 @@ fi
 # Precondition: the ghost rows must be retrievable while the repo is
 # still registered, so a G1-G3 red state is attributable to the scope
 # leak and not to a broken fixture.
-GHOST_SANITY_CODE=$(curl -s -w "%{http_code}" -o /tmp/ghost_sanity.json \
+GHOST_SANITY_CODE=$(curl -s -w "%{http_code}" -o "$TMP/ghost_sanity.json" \
     "$BASE_URL/api/search?q=GhostEntity&repo=$REPO_C_ID")
-GHOST_SANITY_HITS=$(jq 'if . == null then 0 else length end' /tmp/ghost_sanity.json 2>/dev/null || echo "0")
+GHOST_SANITY_HITS=$(jq 'if . == null then 0 else length end' "$TMP/ghost_sanity.json" 2>/dev/null || echo "0")
 if [ "$GHOST_SANITY_CODE" = "200" ] && [ "$GHOST_SANITY_HITS" -ge 1 ]; then
     pass "Ghost rows retrievable while registered ($GHOST_SANITY_HITS entities)"
 else
     echo -e "${RED}SETUP FAILED${NC} — GhostEntity not retrievable from registered repo C (status=$GHOST_SANITY_CODE, hits=$GHOST_SANITY_HITS)"
-    cat /tmp/ghost_sanity.json 2>/dev/null; exit 1
+    cat "$TMP/ghost_sanity.json" 2>/dev/null; exit 1
 fi
 
 # ── G0: /mcp scopes a call to an array of repositories (knot#131) ──
@@ -685,21 +687,21 @@ fi
 
 # ── G1: repo=all is confined to registered repositories ──
 echo -e "\n${CYAN}G1: repo=all (and the omitted default) finds no ghost rows${NC}"
-G1_CODE=$(curl -s -w "%{http_code}" -o /tmp/g1.json "$BASE_URL/api/search?q=GhostEntity&max_results=100")
-G1_GHOST=$(jq --arg id "$REPO_C_ID" '[.[]? | select(.repo_name == $id)] | length' /tmp/g1.json 2>/dev/null || echo "999")
+G1_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g1.json" "$BASE_URL/api/search?q=GhostEntity&max_results=100")
+G1_GHOST=$(jq --arg id "$REPO_C_ID" '[.[]? | select(.repo_name == $id)] | length' "$TMP/g1.json" 2>/dev/null || echo "999")
 if [ "$G1_CODE" = "200" ] && [ "$G1_GHOST" = "0" ]; then
     pass "G1 — status=200, no entity from '$REPO_C_ID'"
 else
     fail "G1 — status=$G1_CODE, ghost entities=$G1_GHOST (scope leaked unregistered '$REPO_C_ID')"
-    cat /tmp/g1.json
+    cat "$TMP/g1.json"
 fi
 
 # ── G2: omitting repo behaves identically to repo=all ──
 echo -e "\n${CYAN}G2: omitted repo and repo=all yield the same confined set${NC}"
-G2A_CODE=$(curl -s -w "%{http_code}" -o /tmp/g2a.json "$BASE_URL/api/search?q=GhostEntity&max_results=100")
-G2B_CODE=$(curl -s -w "%{http_code}" -o /tmp/g2b.json "$BASE_URL/api/search?q=GhostEntity&repo=all&max_results=100")
-G2A_SET=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/g2a.json 2>/dev/null || echo "")
-G2B_SET=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" /tmp/g2b.json 2>/dev/null || echo "")
+G2A_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g2a.json" "$BASE_URL/api/search?q=GhostEntity&max_results=100")
+G2B_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g2b.json" "$BASE_URL/api/search?q=GhostEntity&repo=all&max_results=100")
+G2A_SET=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/g2a.json" 2>/dev/null || echo "")
+G2B_SET=$(jq -r "$SEARCH_REPO_NAMES | join(\",\")" "$TMP/g2b.json" 2>/dev/null || echo "")
 if [ "$G2A_CODE" = "200" ] && [ "$G2B_CODE" = "200" ] \
    && [ "$G2A_SET" = "$G2B_SET" ] \
    && ! echo "$G2A_SET" | grep -q "$REPO_C_ID" \
@@ -711,53 +713,53 @@ fi
 
 # ── G3: callers under repo=all is confined too ──
 echo -e "\n${CYAN}G3: callers buckets/targets carry no ghost rows${NC}"
-G3_CODE=$(curl -s -w "%{http_code}" -o /tmp/g3.json "$BASE_URL/api/callers?entity=GhostEntity")
+G3_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g3.json" "$BASE_URL/api/callers?entity=GhostEntity")
 G3_ROW_GHOSTS=$(jq --arg id "$REPO_C_ID" \
     '[.calls[]?, .extends[]?, .implements[]?, .references[]?, .overridden_by[]?, .overrides[]?
       | select((.repo_name? // "") == $id or (.target_repo_name? // "") == $id)] | length' \
-    /tmp/g3.json 2>/dev/null || echo "999")
+    "$TMP/g3.json" 2>/dev/null || echo "999")
 G3_TARGET_GHOSTS=$(jq --arg id "$REPO_C_ID" \
     '[.resolution.targets[]? | select((.repo_name? // "") == $id)] | length' \
-    /tmp/g3.json 2>/dev/null || echo "999")
+    "$TMP/g3.json" 2>/dev/null || echo "999")
 if [ "$G3_CODE" = "200" ] && [ "$G3_ROW_GHOSTS" = "0" ] && [ "$G3_TARGET_GHOSTS" = "0" ]; then
     pass "G3 — status=200, no caller row or resolution target from '$REPO_C_ID'"
 else
     fail "G3 — status=$G3_CODE, ghost caller rows=$G3_ROW_GHOSTS, ghost targets=$G3_TARGET_GHOSTS"
-    jq . /tmp/g3.json
+    jq . "$TMP/g3.json"
 fi
 
 # ── G4: registered repositories are still fully reachable under all ──
 echo -e "\n${CYAN}G4: repo=all still reaches repos A and B${NC}"
-G4_CODE=$(curl -s -w "%{http_code}" -o /tmp/g4.json "$BASE_URL/api/search?q=SharedUtil&repo=all")
-G4_A=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name == $id)] | length' /tmp/g4.json 2>/dev/null || echo "0")
-G4_B=$(jq --arg id "$REPO_B_ID" '[.[]? | select(.repo_name == $id)] | length' /tmp/g4.json 2>/dev/null || echo "0")
+G4_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g4.json" "$BASE_URL/api/search?q=SharedUtil&repo=all")
+G4_A=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name == $id)] | length' "$TMP/g4.json" 2>/dev/null || echo "0")
+G4_B=$(jq --arg id "$REPO_B_ID" '[.[]? | select(.repo_name == $id)] | length' "$TMP/g4.json" 2>/dev/null || echo "0")
 if [ "$G4_CODE" = "200" ] && [ "$G4_A" -ge 1 ] && [ "$G4_B" -ge 1 ]; then
     pass "G4 — SharedUtil found in repo A ($G4_A hits) and repo B ($G4_B hits)"
 else
     fail "G4 — status=$G4_CODE, repo A hits=$G4_A, repo B hits=$G4_B"
-    cat /tmp/g4.json
+    cat "$TMP/g4.json"
 fi
 
 # ── G5 (regression): named scopes and per-repo routes are unchanged ──
 echo -e "\n${CYAN}G5: named scopes and per-repo routes unchanged${NC}"
-G5A_CODE=$(curl -s -w "%{http_code}" -o /tmp/g5a.json "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID")
-G5A_OTHERS=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name != $id)] | length' /tmp/g5a.json 2>/dev/null || echo "999")
+G5A_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g5a.json" "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_A_ID")
+G5A_OTHERS=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name != $id)] | length' "$TMP/g5a.json" 2>/dev/null || echo "999")
 if [ "$G5A_CODE" = "200" ] && [ "$G5A_OTHERS" = "0" ]; then
     pass "G5a — repo=$REPO_A_ID confined to repo A"
 else
     fail "G5a — status=$G5A_CODE, non-repo-A entities=$G5A_OTHERS"
 fi
 
-G5B_CODE=$(curl -s -w "%{http_code}" -o /tmp/g5b.json "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_C_ID")
-G5B_ERR=$(jq -r '.error // ""' /tmp/g5b.json 2>/dev/null || echo "")
+G5B_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g5b.json" "$BASE_URL/api/search?q=SharedUtil&repo=$REPO_C_ID")
+G5B_ERR=$(jq -r '.error // ""' "$TMP/g5b.json" 2>/dev/null || echo "")
 if [ "$G5B_CODE" = "400" ] && echo "$G5B_ERR" | grep -q "$REPO_C_ID"; then
     pass "G5b — 400 mentioning '$REPO_C_ID': $G5B_ERR"
 else
     fail "G5b — status=$G5B_CODE, error: $G5B_ERR"
 fi
 
-G5C_CODE=$(curl -s -w "%{http_code}" -o /tmp/g5c.json "$BASE_URL/api/repos/$REPO_A_ID/search?q=SharedUtil")
-G5C_OTHERS=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name != $id)] | length' /tmp/g5c.json 2>/dev/null || echo "999")
+G5C_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g5c.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=SharedUtil")
+G5C_OTHERS=$(jq --arg id "$REPO_A_ID" '[.[]? | select(.repo_name != $id)] | length' "$TMP/g5c.json" 2>/dev/null || echo "999")
 if [ "$G5C_CODE" = "200" ] && [ "$G5C_OTHERS" = "0" ]; then
     pass "G5c — per-repo search route confined to repo A"
 else
@@ -766,8 +768,8 @@ fi
 
 # Issue #68: the per-repo routes of a repository no longer registered answer
 # 404, although its rows are still in the databases.
-G5D_SEARCH=$(curl -s -w "%{http_code}" -o /tmp/g5d.json "$BASE_URL/api/repos/$REPO_C_ID/search?q=GhostEntity")
-G5D_CALLERS=$(curl -s -w "%{http_code}" -o /tmp/g5d.json "$BASE_URL/api/repos/$REPO_C_ID/callers?entity=GhostEntity")
+G5D_SEARCH=$(curl -s -w "%{http_code}" -o "$TMP/g5d.json" "$BASE_URL/api/repos/$REPO_C_ID/search?q=GhostEntity")
+G5D_CALLERS=$(curl -s -w "%{http_code}" -o "$TMP/g5d.json" "$BASE_URL/api/repos/$REPO_C_ID/callers?entity=GhostEntity")
 if [ "$G5D_SEARCH" = "404" ] && [ "$G5D_CALLERS" = "404" ]; then
     pass "G5d — per-repo search and callers of the unregistered '$REPO_C_ID' answer 404"
 else
@@ -776,9 +778,9 @@ fi
 
 # ── G6: empty-body drift guard for /api/callers ──
 echo -e "\n${CYAN}G6: callers empty-body key sets pinned${NC}"
-G6_CODE=$(curl -s -w "%{http_code}" -o /tmp/g6.json "$BASE_URL/api/callers?entity=NoSuchEntityXyz123")
-G6_KEYS=$(jq -r 'keys | sort | join(",")' /tmp/g6.json 2>/dev/null || echo "")
-G6_RES_KEYS=$(jq -r '.resolution | keys | sort | join(",")' /tmp/g6.json 2>/dev/null || echo "")
+G6_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g6.json" "$BASE_URL/api/callers?entity=NoSuchEntityXyz123")
+G6_KEYS=$(jq -r 'keys | sort | join(",")' "$TMP/g6.json" 2>/dev/null || echo "")
+G6_RES_KEYS=$(jq -r '.resolution | keys | sort | join(",")' "$TMP/g6.json" 2>/dev/null || echo "")
 # knot 1.11.5 added the dispatched_calls bucket, knot 1.12.0 the routes_to bucket,
 # knot 1.14.0 the http_calls bucket (HTTP client calls linked to an endpoint)
 G6_EXPECTED_KEYS="calls,declared_unused,dispatched_calls,extends,http_calls,implements,imports_script,imports_stylesheet,imports_vmod,includes,macro_calls,overridden_by,overrides,references,references_dom,resolution,routes_to,uses_acl,uses_backend,uses_css_class,uses_probe"
@@ -790,7 +792,7 @@ if [ "$G6_CODE" = "200" ] \
     pass "G6 — top-level and resolution key sets match the pinned shape"
 else
     fail "G6 — status=$G6_CODE, top-level keys='$G6_KEYS' (expected '$G6_EXPECTED_KEYS'), resolution keys='$G6_RES_KEYS' (expected '$G6_EXPECTED_RES_KEYS')"
-    cat /tmp/g6.json
+    cat "$TMP/g6.json"
 fi
 
 # ── Summary ──────────────────────────────────────────────────

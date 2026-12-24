@@ -84,6 +84,7 @@ pub(crate) fn make_test_repo(
         last_full_rebuild_knot_version: None,
         source_revision: None,
         keep_index: false,
+        vectors_seen_in: None,
     }
 }
 
@@ -912,6 +913,7 @@ mod tests {
                     last_full_rebuild_knot_version: None,
                     source_revision: None,
                     keep_index: false,
+                    vectors_seen_in: None,
                 })
                 .unwrap();
         }
@@ -967,6 +969,7 @@ mod tests {
                 last_full_rebuild_knot_version: None,
                 source_revision: None,
                 keep_index: false,
+                vectors_seen_in: None,
             })
             .unwrap();
     }

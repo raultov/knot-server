@@ -54,8 +54,8 @@ else
     e2e_db_up || exit 1
     e2e_db_wait || exit 1
     # The stack includes Jaeger: the tracing suite must run, not skip.
-    e2e_wait_port "$E2E_JAEGER_OTLP_PORT" "Jaeger OTLP gRPC" 60 || exit 1
-    e2e_wait_port "$E2E_JAEGER_QUERY_PORT" "Jaeger query API" 60 || exit 1
+    e2e_wait_port "$KNOT_E2E_JAEGER_OTLP_PORT" "Jaeger OTLP gRPC" 60 || exit 1
+    e2e_wait_port "$KNOT_E2E_JAEGER_QUERY_PORT" "Jaeger query API" 60 || exit 1
 fi
 # The suites reuse these databases and empty them at their start.
 export KNOT_E2E_EXTERNAL_DB=1

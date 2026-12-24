@@ -88,7 +88,8 @@ Expect the read tools (`search_hybrid_context`, `find_callers`, `explore_file`,
 `list_files`, `list_endpoints`, `list_repo_dependencies`, `list_repositories`).
 `404` means `KNOT_SERVER_MCP_ENABLED=false`. `GET /mcp` answering `405` is
 correct (the endpoint is stateless). If the tools work but return nothing for a
-repository, check that its status is `indexed` (step 2).
+repository, check that its status is `indexed` (step 2) and that no `Vector check`
+warning names it (step 6).
 
 ## 6. Stuck or slow repositories
 
@@ -111,6 +112,11 @@ The server heals itself; check before intervening:
   `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set (knot-server 0.19.0), an `indexed`
   repository is also synced when its source changed: look for `changed since its
   last sync` and `cannot read the source` in the `scheduler` service's logs.
+- An `indexed` repository whose vectors are gone from Qdrant (its data was lost) is
+  synced at startup or on the next poll (`KNOT_SERVER_POLL_INTERVAL_SECS`, default
+  1 h), one repository at a time per node; versions up to 0.26.0 leave it to the
+  24 h rule. `Vector check` warnings in the `scheduler` service's logs name each
+  repository without vectors and say what brings them back.
 
 If a repository stays in progress: compare `stage_percent` and its counters
 (`entities_ingested`/`total_entities`, `relationships_created`/`total_relationships`)

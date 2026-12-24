@@ -17,6 +17,7 @@ mod scheduler;
 mod startup_guard;
 mod telemetry;
 mod time_utils;
+mod vector_check;
 mod webhook;
 mod worker;
 
@@ -190,6 +191,12 @@ async fn main() -> anyhow::Result<()> {
             cfg.change_check_interval_secs
         );
     }
+
+    tokio::spawn(vector_check::vector_check_loop(
+        state.clone(),
+        poll_interval,
+    ));
+    tracing::info!("Vector check started (every {poll_interval}s)");
 
     tokio::spawn(scheduler::stuck_repo_loop(
         state.clone(),

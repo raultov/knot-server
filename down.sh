@@ -87,13 +87,8 @@ docker compose down --remove-orphans
 if [ "${CLEAN}" = true ]; then
     echo ""
     echo -e "${YELLOW}Deleting Docker volumes...${NC}"
-    docker volume rm \
-        knot-server_knot_workspace \
-        knot-server_qdrant_data \
-        knot-server_neo4j_data \
-        knot-server_fastembed_cache \
-        downloads_knot_workspace \
-        2>/dev/null || true
+    # This stack's only: another one may run here under another project name.
+    docker compose down --volumes
     echo -e "${GREEN}Volumes deleted.${NC}"
 fi
 

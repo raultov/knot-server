@@ -3,7 +3,7 @@
 # reach the index (knot 1.18.0, issue #23; knot 1.20.1, issues #24-#27;
 # knot 1.22.0, issue #36; knot 1.23.0; knot 1.25.0, issue #54), and what the
 # server makes of it (issues #28-#31, #34, #35, #37-#39, #41-#44, #52,
-# #73-#77, #80-#85).
+# #73-#77, #80-#85, #89).
 #
 # Scenario:
 #   A. A cloned repository holding a file symlink to a file outside it: the
@@ -140,6 +140,11 @@
 #      is cloned afresh and checked out (#81), and the queued one indexes the
 #      new URL's content (#82). A sync of a checkout with the index.lock of a
 #      killed git removes it and completes (#83).
+#  AS. A server restarted once Qdrant has lost the vectors of a repository
+#      indexes it again without a /sync request, and syncs neither the one
+#      that kept its vectors nor one with nothing to index. On another
+#      collection it only warns. Restarted once the whole collection is gone,
+#      it indexes both again, one after the other (#89).
 #   S. A cloned Rust crate with two directory links to itself is indexed
 #      within the deadline (knot#87). knot 1.20.1 stalls the worker on it,
 #      so it runs after the others.
@@ -166,7 +171,7 @@ source "$SCRIPT_DIR/lib/e2e_db.sh"
 SUITE_DIR="/tmp/knot-lifecycle-e2e-$$"
 WORKSPACE_DIR="$SUITE_DIR/ws"
 FIXTURE_DIR="/tmp/knot-lifecycle-e2e-fixtures-$$"
-SERVER_PORT=18088
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 8))
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-lifecycle-e2e-$$.log"
 # A second server of Tests W, X and Z.
@@ -174,10 +179,10 @@ SIDE_PID=""
 # The server wait_indexed gives up on when it exits.
 WATCH_PID=""
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_lifecycle_e2e"
 BASE_URL="http://localhost:$SERVER_PORT"
 MAIN_URL="$BASE_URL"
@@ -2348,6 +2353,98 @@ fi
 kill "$STATIC_PID" 2>/dev/null || true
 stop_side_server
 
+# ── Test AS: vectors gone from Qdrant (#89) ──
+echo -e "\n${CYAN}Test AS: a restart indexes again the repositories whose vectors are gone, and no other${NC}"
+VC_WS="$FIXTURE_DIR/ws-vectors"
+mkdir -p "$VC_WS" "$FIXTURE_DIR/vcempty"
+ln -s /tmp/fastembed_cache_shared "$VC_WS/fastembed_cache"
+make_tree "$FIXTURE_DIR/vclost" vc_lost_fn
+make_tree "$FIXTURE_DIR/vckept" vc_kept_fn
+printf 'nothing to index\n' > "$FIXTURE_DIR/vcempty/data.bin"
+MAIN_COLLECTION=$QDRANT_COLLECTION
+VC_COLLECTION="${MAIN_COLLECTION}_vectors"
+# vc_server <collection> <log>: the server on that collection, with the age
+# rule out of reach.
+vc_server() {
+    QDRANT_COLLECTION=$1
+    start_side_server $((SERVER_PORT + 12)) "$FIXTURE_DIR" "$VC_WS" "$SUITE_DIR/$2.log" \
+        KNOT_SERVER_MAX_INDEX_AGE_SECS=864000
+}
+# vc_indexed_at: when each repository was last indexed.
+vc_indexed_at() {
+    echo "$(repo_field vclost last_indexed)|$(repo_field vckept last_indexed)|$(repo_field vcempty last_indexed)"
+}
+# vc_recorded: the collection the registry names for each.
+vc_recorded() {
+    jq -r '[("vclost", "vckept", "vcempty") as $id | .repositories[] | select(.id == $id) |
+        .vectors_seen_in.collection // "none"] | join("|")' "$VC_WS/repos.json"
+}
+# vc_logged <text>: how many lines of the server's log hold it.
+vc_logged() {
+    grep -cF "$1" "$SERVER_LOG" || true
+}
+if vc_server "$VC_COLLECTION" side-vectors; then
+    for VC_ID in vclost vckept vcempty; do
+        register_repo "$FIXTURE_DIR/$VC_ID" >/dev/null
+        wait_indexed "$VC_ID" || fail "$VC_ID is indexed"
+    done
+    expect "$(vc_recorded)" = "$VC_COLLECTION|$VC_COLLECTION|none" "each job records where its vectors are, if it has any"
+    VC_AT=$(vc_indexed_at)
+    stop_side_server
+    curl -sf -o /dev/null -X POST -H 'Content-Type: application/json' \
+        -d '{"filter": {"must": [{"key": "repo_name", "match": {"value": "vclost"}}]}}' \
+        "$E2E_QDRANT_HTTP/collections/$VC_COLLECTION/points/delete?wait=true"
+    expect "$(qdrant_point_count vclost vc_lost_fn)|$(qdrant_point_count vckept vc_kept_fn)" = "0|1" \
+        "the vectors of vclost are deleted"
+    # As an entry of an earlier version, or one an older node rewrote.
+    jq '(.repositories[] | select(.id == "vckept")) |= del(.vectors_seen_in)' "$VC_WS/repos.json" > "$SUITE_DIR/repos.json"
+    cp "$SUITE_DIR/repos.json" "$VC_WS/repos.json"
+    sleep 1 # last_indexed has a 1 s granularity
+
+    if vc_server "$VC_COLLECTION" side-vectors-2 && wait_indexed vclost "${VC_AT%%|*}"; then
+        expect "$(qdrant_point_count vclost vc_lost_fn)" = 1 "a restart brings the vectors of vclost back"
+        expect "$(vc_logged "the vectors of 'vclost' are gone from the Qdrant collection '$VC_COLLECTION'")" = 1 \
+            "the log names the repository and the collection"
+        expect "$(vc_indexed_at | cut -d '|' -f 2-)" = "${VC_AT#*|}" "neither vckept nor vcempty is synced"
+        expect "$(vc_logged "are gone from")|$(vc_logged "enqueuing Pull")" = "1|1" "nor do they wait for a sync"
+        expect "$(vc_recorded)" = "$VC_COLLECTION|$VC_COLLECTION|none" "the vectors seen of vckept are recorded again"
+    else
+        fail "a restart syncs vclost"
+    fi
+    VC_AT=$(vc_indexed_at)
+    stop_side_server
+
+    if vc_server "${VC_COLLECTION}_other" side-vectors-3; then
+        for _ in $(seq 1 60); do
+            [ "$(vc_logged "but had some in '$VC_COLLECTION'")" = 2 ] && break
+            sleep 0.5
+        done
+        expect "$(vc_logged "but had some in '$VC_COLLECTION'")" = 2 "on another collection, a warning names each repository with vectors elsewhere"
+        sleep 3
+        expect "$(vc_logged "enqueuing Pull")|$(vc_indexed_at)" = "0|$VC_AT" "and no sync is enqueued"
+        expect "$(vc_recorded)" = "$VC_COLLECTION|$VC_COLLECTION|none" "the collection recorded stays"
+    else
+        fail "the server starts on another collection"
+    fi
+    stop_side_server
+
+    # As a Qdrant whose volume was recreated: the server creates it empty.
+    curl -sf -o /dev/null -X DELETE "$E2E_QDRANT_HTTP/collections/$VC_COLLECTION"
+    if vc_server "$VC_COLLECTION" side-vectors-4 && wait_indexed vclost "${VC_AT%%|*}" \
+        && wait_indexed vckept "$(cut -d '|' -f 2 <<<"$VC_AT")"; then
+        expect "$(qdrant_point_count vclost vc_lost_fn)|$(qdrant_point_count vckept vc_kept_fn)" = "1|1" \
+            "once the whole collection is gone, a restart brings the vectors of both back"
+        expect "$(grep -F "enqueuing Pull" "$SERVER_LOG" | grep -oE "[0-9]+ more" | tr '\n' ' ')" = "1 more 0 more " \
+            "the second waits for the first"
+    else
+        fail "a restart on an emptied Qdrant syncs both"
+    fi
+else
+    fail "the server for the vector check starts"
+fi
+stop_side_server
+QDRANT_COLLECTION=$MAIN_COLLECTION
+
 # ── Test S: a Rust crate linking to itself twice (knot#87) ──
 echo -e "\n${CYAN}Test S: a cloned Rust crate with two directory links to itself is indexed${NC}"
 RS="$FIXTURE_DIR/rustloop-src"
@@ -2459,6 +2556,7 @@ echo "  - A silent remote, or one asking for credentials, ends in error and stop
 echo "  - A sync links the unchanged files using what it declares, and re-indexes lost vectors"
 echo "  - A failed re-registration keeps the index, and a later sync reads the registered URL"
 echo "  - A clone, a re-registration and a sync cut short by a kill are recovered"
+echo "  - Vectors gone from Qdrant are indexed again after a restart, one repository at a time"
 echo "  - A local library's sync left queued at a restart keeps its consumers' calls"
 echo "  - A registration over an emptied registry is refused and deletes nothing"
 echo "  - SIGTERM stops the server while a log stream client is connected"

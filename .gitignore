@@ -10,6 +10,7 @@ opencode.json
 
 # Test artifacts (suites write .last-*.log next to the script)
 .last-*.log
+/tests/.e2e.lock
 /tmp/
 
 # Local knot workspace for dev

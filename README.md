@@ -177,6 +177,14 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >
 > Upgrade every node of a cluster first: a node on an earlier version drops what the new ones record
 > of a queued job.
+>
+> ⚠️ **Upgrading to v0.26.1 — vectors gone from Qdrant, `down.sh --clean`.**
+> - At startup and on every poll, the server syncs the `indexed` repositories whose vectors are gone
+>   from Qdrant (see [Vector check](#-indexing--webhooks)). It has to have seen the vectors first: a
+>   repository that lost them before the upgrade is only named in a `Vector check` warning, and
+>   `POST /api/repos/{id}/sync` brings them back.
+> - `down.sh --clean` deletes the volumes of its own stack, no longer those of the one called
+>   `knot-server` whichever stack it is run for.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -367,11 +375,16 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
 
   The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
 - **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
-- **Change check** (off by default): with `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set, a node checks at that interval the source of every `indexed` repository with no job queued, pending or running, and enqueues a sync only for those whose source changed since their last successful job. It suits local sources, which have no webhook, and remotes that cannot reach the server.
+- **Change check** (off by default): with `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set, a node checks at that interval the source of every `indexed` repository with no job queued, pending or running, and enqueues a sync only for those whose source changed since their last successful job. It suits local sources, which have no webhook, and remotes that cannot reach the server. It only looks at sources: an index whose vectors are gone is the vector check's, below.
   - **Git remote**: the commit of the tracked branch, or tag, as `git ls-remote` reads it, against the commit the last job checked out. One `ls-remote` per repository per check, four at a time, at most 30 s each, never prompting for credentials.
   - **Local source**: the paths, sizes and modification times of the files a sync mirrors (`.gitignore` and the skipped directories apply), against those read before the last job's mirror. Only file metadata is read, so an edit, a new or deleted file, or a branch switch shows; an edit that keeps a file's size and modification time does not. A file the mirror copies that changes all the time, such as a log or a local database, triggers a sync on every check: add it to `.gitignore`.
   - A source that cannot be read is logged once, under the `scheduler` service, and left to the age rule (`KNOT_SERVER_MAX_INDEX_AGE_SECS`), which still applies to every repository; so is a repository in `error`. A local source whose last successful job ran on 0.18.0 or earlier has no fingerprint recorded, so the first check syncs it; a git repository is compared with its checkout's commit instead.
   - In a cluster, enable it only once every node runs 0.19.0 or later: an older node rewriting the registry drops the recorded sources, and each local source is synced again. Every node with the setting checks every repository: set it on one node to keep one `ls-remote` per repository per check.
+- **Vector check**: at startup and every `KNOT_SERVER_POLL_INTERVAL_SECS`, a node looks up in Qdrant every `indexed` repository with no job queued, pending or running. One whose vectors are gone, because Qdrant lost its volume or went back to an older snapshot, is named in the log and synced, and that sync indexes every file again. Until then search finds nothing in it, although it is still `indexed`.
+  - **One at a time**: a node requests the next of these syncs up to 30 s after the last one has ended, and only while two slots of the job queue are free, so that a manual sync or a webhook still finds one. With `KNOT_SERVER_QUEUE_CAPACITY=1` it only warns. After a full loss of Qdrant every repository is indexed again, which can keep the CPU busy for hours.
+  - **Only a warning**, once per run of the server and under the `scheduler` service, for a repository last seen with vectors in another collection, which its next sync fills, or of another model, which takes a [clean sync](#-clean-sync) or a new registration. The same for one without vectors on record: it has nothing to index, or lost them under 0.26.0 or earlier, which kept no record, and a sync brings them back.
+  - A Qdrant that does not answer, or whose collection is missing, proves no loss: nothing is synced, and the next check looks again. Vectors lost in part, and a Neo4j that lost its data, are not noticed.
+  - After each job and each check, the registry records the collection and model in which the repository has vectors. A node on 0.26.0 or earlier drops the record when it rewrites the registry, and the next check that sees the vectors writes it again.
 - **`POST /api/webhook/:id`**: Endpoint for Git provider webhooks (GitHub, GitLab, Bitbucket). Securely validates payload signatures (HMAC-SHA256) or tokens, triggering a fast, incremental background re-index on a push to the tracked branch. Other signed events (GitHub `ping`, issues, pull requests, pushes to other branches...) answer `200` with a message such as `{"message": "event 'ping' ignored"}` and enqueue nothing. The request body should be the standard JSON webhook payload sent by the Git provider.
 
 ### 🧹 Clean sync
@@ -587,7 +600,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
   | `webhook` | `knot_server::handlers::webhooks` |
   | `mcp` | `knot_server::handlers::mcp` |
   | `worker` | `knot_server::worker*`, `knot_server::git`, `knot_server::locking` |
-  | `scheduler` | `knot_server::scheduler`, `knot_server::change_check` |
+  | `scheduler` | `knot_server::scheduler`, `knot_server::change_check`, `knot_server::vector_check` |
   | `pipeline` | `knot::pipeline::*` |
   | `db` | `knot::db::*` |
   | `other` | anything else |
@@ -596,18 +609,19 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 
   > **Security:** logs include repository URLs, local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
 - **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held.
-- **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently. With the change check on, it also syncs, within minutes, only the repositories whose source changed.
+- **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently. With the change check on, it also syncs, within minutes, only the repositories whose source changed. The [vector check](#-indexing--webhooks) syncs, at startup and on every poll, those whose vectors are gone from Qdrant.
 
 ### 🛠️ Development & Quality Gates
 
 ```bash
-make check                                  # Run all local quality gates (fmt, clippy, test, dupes)
+make check                                  # Run all local quality gates (fmt, clippy, test, dupes, e2e-lint)
 
 # Or run gates individually:
 cargo clippy --all-targets --all-features -- -D warnings  # Must pass
 cargo fmt -- --check                        # Must pass
 cargo test --all-targets --all-features    # Run unit tests
 cargo dupes check                           # Code duplication check
+./tests/lint_e2e_scripts.sh                 # E2E scripts: syntax, no fixed port, container or /tmp file
 ```
 
 #### E2E suites
@@ -619,6 +633,19 @@ suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over
 its HTTP API with `curl` and `jq`; no suite needs `cypher-shell`, `docker exec`
 or `nc`.
 
+**Several runs on one machine.** Each checkout has its own databases: a Compose
+project named after its path, on free ports picked for each run, as are those of
+the servers under test (`tests/lib/e2e_db.sh`). Runs of several checkouts, knot's
+suites and your own databases do not touch each other. Within one checkout, a
+second run stops with an error while the first is in progress, where `flock` is
+installed (macOS does not ship it).
+
+`./tests/e2e_db.sh up` starts the databases by hand and prints their ports as
+`export` lines; `./tests/e2e_db.sh down` removes them, and any that a killed run
+left up. A plain `docker compose -f tests/docker-compose.e2e.yml up` stops with an
+error: the project name and the ports come from these scripts.
+`docker ps --filter name=knot-server-e2e` lists the databases of every checkout.
+
 **Pre-built binary.** `KNOT_SKIP_BUILD=1` tests `target/release/knot-server`
 (under `CARGO_TARGET_DIR` when set) and no suite invokes `cargo`;
 `KNOT_SERVER_BIN=/path/to/knot-server` tests that binary (a published one, or
@@ -629,22 +656,29 @@ and runs the suites with `KNOT_SKIP_BUILD=1`.
 run no Docker command and use the databases on the e2e ports (CI service
 containers, a sandbox, another host forwarded to them):
 
-| Service | Address | Credentials |
-|---------|---------|-------------|
-| Neo4j Bolt | `bolt://localhost:17687` | `neo4j` / `e2e_test_password` |
-| Neo4j HTTP | `http://localhost:17474` | same |
-| Qdrant REST | `http://localhost:16333` | none |
-| Qdrant gRPC | `http://localhost:16334` | none |
-| Jaeger OTLP / query (tracing suite only) | `localhost:24317` / `http://localhost:26686` | none |
+| Service | Address | Variable for another port | Credentials |
+|---------|---------|---------------------------|-------------|
+| Neo4j Bolt | `bolt://localhost:17687` | `KNOT_E2E_NEO4J_BOLT_PORT` | `neo4j` / `e2e_test_password` |
+| Neo4j HTTP | `http://localhost:17474` | `KNOT_E2E_NEO4J_HTTP_PORT` | same |
+| Qdrant REST | `http://localhost:16333` | `KNOT_E2E_QDRANT_REST_PORT` | none |
+| Qdrant gRPC | `http://localhost:16334` | `KNOT_E2E_QDRANT_GRPC_PORT` | none |
+| Jaeger OTLP (tracing suite only) | `localhost:24317` | `KNOT_E2E_JAEGER_OTLP_PORT` | none |
+| Jaeger query (tracing suite only) | `http://localhost:26686` | `KNOT_E2E_JAEGER_QUERY_PORT` | none |
 
 ```bash
 KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e.sh
 KNOT_E2E_EXTERNAL_DB=1 ./tests/run_reindex_recovery_e2e.sh   # one suite
+
+# One suite several times, on databases started once
+eval "$(./tests/e2e_db.sh up)"
+KNOT_E2E_EXTERNAL_DB=1 ./tests/run_mcp_e2e.sh
+./tests/e2e_db.sh down
 ```
 
 Each suite **empties** these databases when it starts (every Neo4j node,
 constraint and index but the built-in LOOKUP ones, every Qdrant collection)
-and leaves them running, so do not point it at data you want to keep. Without
+and leaves them running, so do not point it at data you want to keep, nor share
+them with a run of knot's suites, which have the same default addresses. Without
 a Jaeger on those ports the tracing suite reports itself skipped, which
 `run_all_e2e.sh` lists apart from the passed and failed suites.
 
@@ -1241,7 +1275,7 @@ KNOT_SERVER_PORT=6060 docker compose -f docker-compose.yml -f docker-compose.dev
 | Flag | Effect |
 |------|--------|
 | *(none)* | Stop containers, preserve all data |
-| `--clean` / `-c` | Also delete Docker volumes (Qdrant, Neo4j, workspace, fastembed cache) |
+| `--clean` / `-c` | Also delete this stack's Docker volumes (Qdrant, Neo4j, workspace, fastembed cache) |
 | `--json` / `-j` | Also delete `~/.knot/repos/repos.json` (repository registry) |
 | `--all` / `-a` | Delete volumes AND repos.json |
 
@@ -1341,12 +1375,12 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). Must be at least `1` and at most what a Rayon pool runs (`65535` on 64-bit targets). |
 | `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1` and at most `576460752303423487` (knot's maximum). |
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1` and at most `2305843009213693951` (knot's maximum). |
-| `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler runs. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
+| `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler and the [vector check](#-indexing--webhooks) run. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed. A pass syncs a repository whose index reaches this age within half a poll interval, so each repository is synced on the pass nearest that age. |
 | `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` | `0` (off) | Seconds between the end of one change check and the start of the next: the source of each idle `indexed` repository is checked, a sync being enqueued only when it changed (see [Change check](#-indexing--webhooks)). `60` or more suits most setups. |
 | `KNOT_SERVER_STALE_LOCK_TIMEOUT_SECS` | `3600` (1h) | Timeout before a repository lock file (`<workspace>/.locks/<repo_id>.lock`) is considered orphaned and removed. Only a repository still in `cloning` / `pulling` / `indexing` can have an orphaned lock: its lock file is removed and the repository re-queued. A lock file that a live worker still holds is never removed, however old, and the file every finished job leaves on an idle repository is left alone. |
 | `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS` | `60` | How often the server looks for repositories stuck in `cloning` / `pulling` / `indexing` with no worker holding their lock (left by a crashed node). A repository seen stuck on two consecutive checks is re-enqueued. Must be at least `1`. |
-| `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. Must be at least `1`; a value too large to allocate is refused at startup. |
+| `KNOT_SERVER_QUEUE_CAPACITY` | `16` | Maximum number of jobs in the background indexing queue. Returns `429 Too Many Requests` when full. Must be at least `1`, with which the [vector check](#-indexing--webhooks) syncs nothing by itself; a value too large to allocate is refused at startup. |
 | `RUST_LOG` | `info` | Log level (`debug`, `info`, `warn`, `error`) |
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
@@ -1411,6 +1445,10 @@ knot's guard ladder with three possible outcomes:
    they can be re-indexed. `find_callers` / `explore_file` / `deps` still
    return them.
 
+A Qdrant that lost its data looks like a fresh deployment to this guard. Once the
+server has started, the [vector check](#-indexing--webhooks) finds the repositories
+that had vectors in it and indexes them again.
+
 The default-model upgrade path from `v0.7.0` needs **zero re-index and zero
 configuration change**: the default stays `AllMiniLML6V2`/384 on
 `knot_entities`, and the index state is accepted unchanged. Adopting
@@ -1432,7 +1470,7 @@ mismatches are always explicit.
 
 ### Docker Compose Host Variables
 
-These variables are consumed by `docker compose` itself (not by the server binary) to configure volume mounts.
+These variables are consumed by `docker compose` itself (not by the server binary) to configure volume mounts and published ports.
 Copy `.env.example` to `.env` and set the values there so you do not have to prefix them on every `docker compose up`.
 
 | Variable | Default | Description |
@@ -1440,6 +1478,23 @@ Copy `.env.example` to `.env` and set the values there so you do not have to pre
 | `KNOT_SSH_KEYS_DIR` | `~/.ssh` | Directory of SSH key *files* to make available inside the container. Keys are copied to `/root/.ssh` with correct ownership and permissions at startup. |
 | `SSH_AUTH_SOCK` | *(host socket)* | Path to the host SSH agent socket. Forwarded into the container at `/ssh-agent` so passphrase-protected keys work without re-entering the passphrase. Requires the host `ssh-agent` to be running with the key already loaded (`ssh-add`). |
 | `KNOT_LOCAL_REPOS_DIR` | `~/.knot/empty` | Host directory to mount at the same absolute path inside the container (read-only). Set this to the parent directory of any local repos you want to index by path. |
+| `KNOT_NEO4J_HTTP_PORT` / `KNOT_NEO4J_BOLT_PORT` | `7474` / `7687` | Host ports Neo4j is published on. |
+| `KNOT_QDRANT_REST_PORT` / `KNOT_QDRANT_GRPC_PORT` | `6333` / `6334` | Host ports Qdrant is published on. |
+
+knot's own stack, or that of a second checkout, publishes the same database ports. To
+run both on one machine, give this one its own in `.env`, with a project name too when
+both are in directories of the same name:
+
+```bash
+COMPOSE_PROJECT_NAME=knot-server-2
+KNOT_SERVER_PORT=3001
+KNOT_NEO4J_HTTP_PORT=8474
+KNOT_NEO4J_BOLT_PORT=8687
+KNOT_QDRANT_REST_PORT=8333
+KNOT_QDRANT_GRPC_PORT=8334
+```
+
+`knot-server` reaches its databases inside the stack, so it needs no other change.
 
 ---
 

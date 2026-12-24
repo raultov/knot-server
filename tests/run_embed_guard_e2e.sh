@@ -34,9 +34,9 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-guard-e2e-workspace-$$"
-SERVER_PORT=18081
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 1))
 BASE_URL="http://localhost:$SERVER_PORT"
-SERVER_LOG="/tmp/knot-server-guard-e2e.log"
+SERVER_LOG="/tmp/knot-server-guard-e2e-$$.log"
 SERVER_PID=""
 
 # Pre-flight: a leaked knot-server on the port would make every check pass
@@ -46,11 +46,11 @@ if e2e_port_open "$SERVER_PORT"; then
     exit 1
 fi
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
-QDRANT_HTTP="http://localhost:16333"
+QDRANT_URL="$E2E_QDRANT_URL"
+QDRANT_HTTP="$E2E_QDRANT_HTTP"
 
 fail() {
     echo -e "${RED}FAIL: $1${NC}" >&2
@@ -66,6 +66,7 @@ cleanup() {
     e2e_db_down
     rm -rf "$WORKSPACE_DIR" 2>/dev/null || true
     cp "$SERVER_LOG" "$SCRIPT_DIR/.last-guard-e2e-server.log" 2>/dev/null || true
+    rm -f "$SERVER_LOG"
 }
 trap cleanup EXIT INT TERM
 

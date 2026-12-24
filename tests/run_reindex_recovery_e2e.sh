@@ -43,16 +43,16 @@ source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 FIXTURE_DIR="$SCRIPT_DIR/fixtures"
 WORKSPACE_DIR="/tmp/knot-e2e-recovery-workspace-$$"
-SERVER_PORT=18081
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 1))
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-server-recovery-e2e-$$.log"
 SECOND_LOG="/tmp/knot-server-recovery-e2e-second-$$.log"
 SECOND_PID=""
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 BASE_URL="http://localhost:$SERVER_PORT"
 
 echo -e "${GREEN}==================================================${NC}"

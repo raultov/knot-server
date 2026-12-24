@@ -10,8 +10,8 @@
 # immediately after the request — this is the main source of tracing-e2e
 # flakiness, hence the generous poll windows.
 #
-# With KNOT_E2E_EXTERNAL_DB=1 the suite uses a Jaeger already up on 24317
-# (OTLP) and 26686 (query) and, when none answers, exits 77 (skipped). Its
+# With KNOT_E2E_EXTERNAL_DB=1 the suite uses a Jaeger already up on the ports
+# of tests/lib/e2e_db.sh and, when none answers, exits 77 (skipped). Its
 # assertions only accept spans of this run, so a Jaeger left up by an
 # earlier run cannot make it pass.
 
@@ -31,16 +31,16 @@ source "$SCRIPT_DIR/lib/knot_server_bin.sh"
 # shellcheck source=lib/e2e_db.sh
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 WORKSPACE_DIR="/tmp/knot-tracing-e2e-$$"
-SERVER_PORT=18086
+SERVER_PORT=$((KNOT_E2E_SERVER_PORT + 6))
 SERVER_PID=""
 SERVER_LOG="/tmp/knot-tracing-e2e-$$.log"
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
-OTLP_ENDPOINT="http://localhost:24317"
-JAEGER_QUERY="http://localhost:26686"
+QDRANT_URL="$E2E_QDRANT_URL"
+OTLP_ENDPOINT="$E2E_JAEGER_OTLP"
+JAEGER_QUERY="$E2E_JAEGER_QUERY"
 BASE_URL="http://localhost:$SERVER_PORT"
 
 PASSED=0
@@ -148,15 +148,15 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "\n${YELLOW}[1/3] Starting backends (neo4j, qdrant, jaeger)...${NC}"
 # Databases that are already up may come without a Jaeger: nothing to test.
 if e2e_db_external && ! e2e_jaeger_ready; then
-    echo -e "${YELLOW}SKIPPED${NC} — KNOT_E2E_EXTERNAL_DB=1 and no Jaeger answers on localhost:$E2E_JAEGER_OTLP_PORT (OTLP) and $E2E_JAEGER_QUERY (query API)"
+    echo -e "${YELLOW}SKIPPED${NC} — KNOT_E2E_EXTERNAL_DB=1 and no Jaeger answers on localhost:$KNOT_E2E_JAEGER_OTLP_PORT (OTLP) and $E2E_JAEGER_QUERY (query API)"
     exit "$E2E_SKIPPED"
 fi
 e2e_db_up || exit 1
 
 # ── Step 2: Wait for backends ────────────────────────────────
 echo -e "${YELLOW}[2/3] Waiting for backends...${NC}"
-e2e_wait_port "$E2E_JAEGER_OTLP_PORT" "Jaeger OTLP gRPC" 60 || exit 1
-e2e_wait_port "$E2E_JAEGER_QUERY_PORT" "Jaeger query API" 60 || exit 1
+e2e_wait_port "$KNOT_E2E_JAEGER_OTLP_PORT" "Jaeger OTLP gRPC" 60 || exit 1
+e2e_wait_port "$KNOT_E2E_JAEGER_QUERY_PORT" "Jaeger query API" 60 || exit 1
 e2e_db_ready || exit 1
 
 # ── Step 3: Build + start server, run tracing tests ─────────

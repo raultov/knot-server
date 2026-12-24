@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::locking::acquire_file_lock_waiting;
-use crate::models::{JobKind, RegistryData, RepoEntry, RepoStatus};
+use crate::models::{JobKind, RegistryData, RepoEntry, RepoStatus, VectorLocation};
 
 /// What a job request did to a repository (see [`Registry::request_job`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +41,33 @@ impl JobRequest {
 pub struct Registration {
     pub replaced: bool,
     pub request: JobRequest,
+}
+
+/// What a job that succeeded leaves on its repository
+/// ([`Registry::complete_job`]).
+#[derive(Debug, Default)]
+pub struct CompletedJob<'a> {
+    /// The clean generation the job claimed, if it rebuilt the index from
+    /// scratch: it is cleared unless a clean sync requested meanwhile has
+    /// bumped it.
+    pub clean_generation: Option<u64>,
+    /// The knot version, when the job rebuilt the index from scratch (issue
+    /// #51); an incremental job passes `None` and keeps the one recorded.
+    pub rebuilt_with: Option<&'a str>,
+    /// The source the job indexed (issue #57), `None` when unknown.
+    pub source_revision: Option<&'a str>,
+    /// Where the repository's vectors are (issue #89).
+    pub vectors: VectorsSeen,
+}
+
+/// What Qdrant answered about a repository's vectors.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum VectorsSeen {
+    /// It did not answer: what is recorded stays.
+    #[default]
+    Unknown,
+    Nowhere,
+    In(VectorLocation),
 }
 
 fn request_on_entry(entry: &mut RepoEntry, kind: JobKind) -> JobRequest {
@@ -353,7 +380,8 @@ impl Registry {
     /// `Clone` job (see [`Registry::request_job`]). A replacement keeps
     /// `last_indexed`: the index survives until the worker wipes it, and a job
     /// that fails before the wipe must not treat the repository as never
-    /// indexed. It keeps `last_full_rebuild_knot_version` for the same reason.
+    /// indexed. It keeps `last_full_rebuild_knot_version` and
+    /// `vectors_seen_in` for the same reason.
     /// It also keeps the status of a queued or running job, which would
     /// otherwise drop the new `Clone` as stale. It decides `keep_index`
     /// ([`keeps_index`]); a new entry has no index to keep.
@@ -369,6 +397,7 @@ impl Registry {
                     entry.pending_job = old.pending_job;
                     entry.clean_generation = old.clean_generation;
                     entry.last_full_rebuild_knot_version = old.last_full_rebuild_knot_version;
+                    entry.vectors_seen_in = old.vectors_seen_in;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
                 None => {
@@ -424,29 +453,26 @@ impl Registry {
 
     /// Record a successful job. Returns the job requested while it ran, if
     /// any: the repository is then left `Queued` for it (the caller enqueues
-    /// it), otherwise it becomes `Indexed`. `clean_generation` is the clean
-    /// generation the job claimed, if it rebuilt the index from scratch: it is
-    /// cleared unless a clean sync requested meanwhile has bumped it.
-    /// `rebuilt_with` is the knot version, when the job rebuilt the index from
-    /// scratch (issue #51); an incremental job passes `None` and keeps the
-    /// version recorded. `source_revision` is the source the job indexed
-    /// (issue #57), `None` when unknown.
+    /// it), otherwise it becomes `Indexed`.
     pub fn complete_job(
         &mut self,
         id: &str,
-        clean_generation: Option<u64>,
-        rebuilt_with: Option<&str>,
-        source_revision: Option<&str>,
+        job: CompletedJob<'_>,
     ) -> anyhow::Result<Option<JobKind>> {
         self.mutate_entry(id, |entry| {
             entry.last_indexed = Some(crate::time_utils::chrono_now());
             entry.last_error = None;
-            entry.source_revision = source_revision.map(str::to_string);
-            if clean_generation.is_some() && entry.clean_generation == clean_generation {
+            entry.source_revision = job.source_revision.map(str::to_string);
+            if job.clean_generation.is_some() && entry.clean_generation == job.clean_generation {
                 entry.clean_generation = None;
             }
-            if let Some(version) = rebuilt_with {
+            if let Some(version) = job.rebuilt_with {
                 entry.last_full_rebuild_knot_version = Some(version.to_string());
+            }
+            match job.vectors {
+                VectorsSeen::Unknown => {}
+                VectorsSeen::Nowhere => entry.vectors_seen_in = None,
+                VectorsSeen::In(location) => entry.vectors_seen_in = Some(location),
             }
             // The switch is done, unless a registration made while the job
             // ran awaits its own `Clone`.
@@ -463,6 +489,24 @@ impl Registry {
                     None
                 }
             }
+        })
+    }
+
+    /// Record in one write that the repositories `seen` have vectors in
+    /// `location` (issue #89), but for those whose index has changed since
+    /// they were read: the job that changed it has recorded its own.
+    pub fn record_vectors(
+        &mut self,
+        seen: &[RepoEntry],
+        location: &VectorLocation,
+    ) -> anyhow::Result<()> {
+        self.mutate(|data| {
+            for entry in &mut data.repositories {
+                if seen.iter().any(|earlier| entry.has_index_of(earlier)) {
+                    entry.vectors_seen_in = Some(location.clone());
+                }
+            }
+            Ok(())
         })
     }
 
@@ -532,6 +576,7 @@ mod tests {
             last_full_rebuild_knot_version: None,
             source_revision: None,
             keep_index: false,
+            vectors_seen_in: None,
         }
     }
 
@@ -691,7 +736,12 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.fail_job("r1", "old".into()).unwrap();
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        assert_eq!(registry.complete_job("r1", None, None, None).unwrap(), None);
+        assert_eq!(
+            registry
+                .complete_job("r1", CompletedJob::default())
+                .unwrap(),
+            None
+        );
         let entry = registry.get("r1").unwrap();
         assert_eq!(entry.status, RepoStatus::Indexed);
         assert!(entry.last_indexed.is_some());
@@ -703,7 +753,9 @@ mod tests {
         let (_dir, mut registry) = registry_with(RepoStatus::Indexing);
         registry.request_job("r1", JobKind::Pull).unwrap();
         assert_eq!(
-            registry.complete_job("r1", None, None, None).unwrap(),
+            registry
+                .complete_job("r1", CompletedJob::default())
+                .unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Queued);
@@ -814,20 +866,41 @@ mod tests {
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry.request_clean_sync("r1").unwrap();
         assert_eq!(
-            registry.complete_job("r1", Some(1), None, None).unwrap(),
+            registry
+                .complete_job(
+                    "r1",
+                    CompletedJob {
+                        clean_generation: Some(1),
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
             Some(JobKind::Pull)
         );
         assert_eq!(registry.get("r1").unwrap().clean_generation, Some(2));
 
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        assert_eq!(registry.complete_job("r1", None, None, None).unwrap(), None);
+        assert_eq!(
+            registry
+                .complete_job("r1", CompletedJob::default())
+                .unwrap(),
+            None
+        );
         assert_eq!(
             registry.get("r1").unwrap().clean_generation,
             Some(2),
             "a job that did not claim it leaves it"
         );
         registry.update_status("r1", RepoStatus::Indexing).unwrap();
-        registry.complete_job("r1", Some(2), None, None).unwrap();
+        registry
+            .complete_job(
+                "r1",
+                CompletedJob {
+                    clean_generation: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(registry.get("r1").unwrap().clean_generation, None);
     }
 
@@ -849,13 +922,22 @@ mod tests {
         registry.request_clean_sync("r1").unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry
-            .complete_job("r1", Some(1), Some("1.24.2"), None)
+            .complete_job(
+                "r1",
+                CompletedJob {
+                    clean_generation: Some(1),
+                    rebuilt_with: Some("1.24.2"),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(version(&mut registry).as_deref(), Some("1.24.2"));
 
         registry.request_job("r1", JobKind::Pull).unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        registry.complete_job("r1", None, None, None).unwrap();
+        registry
+            .complete_job("r1", CompletedJob::default())
+            .unwrap();
         assert_eq!(
             version(&mut registry).as_deref(),
             Some("1.24.2"),
@@ -883,7 +965,13 @@ mod tests {
         registry.claim_job("r1", JobKind::Clone).unwrap();
         registry.forget_full_rebuild("r1").unwrap();
         registry
-            .complete_job("r1", None, Some("1.25.0"), None)
+            .complete_job(
+                "r1",
+                CompletedJob {
+                    rebuilt_with: Some("1.25.0"),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(version(&mut registry).as_deref(), Some("1.25.0"));
     }
@@ -924,7 +1012,9 @@ mod tests {
 
         register(&mut registry, &tree_url, true);
         assert!(!keeps(&mut registry), "a new entry has no index to keep");
-        registry.complete_job("app", None, None, None).unwrap();
+        registry
+            .complete_job("app", CompletedJob::default())
+            .unwrap();
         register(&mut registry, &git_url, false);
         assert!(keeps(&mut registry), "the switch to the .git");
         registry.fail_job("app", "failed".into()).unwrap();
@@ -932,11 +1022,15 @@ mod tests {
         assert!(keeps(&mut registry), "a retry of the failed switch");
         registry.claim_job("app", JobKind::Clone).unwrap();
         register(&mut registry, &tree_url, false);
-        registry.complete_job("app", None, None, None).unwrap();
+        registry
+            .complete_job("app", CompletedJob::default())
+            .unwrap();
         assert!(keeps(&mut registry), "the switch back awaits its Clone");
         registry.claim_job("app", JobKind::Clone).unwrap();
         registry.request_job("app", JobKind::Pull).unwrap();
-        registry.complete_job("app", None, None, None).unwrap();
+        registry
+            .complete_job("app", CompletedJob::default())
+            .unwrap();
         assert!(
             !keeps(&mut registry),
             "the switch back succeeded, a sync pending after it"
@@ -958,7 +1052,13 @@ mod tests {
         registry.request_job("r1", JobKind::Pull).unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
         registry
-            .complete_job("r1", None, None, Some("abc"))
+            .complete_job(
+                "r1",
+                CompletedJob {
+                    source_revision: Some("abc"),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(revision(&mut registry).as_deref(), Some("abc"));
 
@@ -969,7 +1069,9 @@ mod tests {
 
         registry.request_job("r1", JobKind::Pull).unwrap();
         registry.claim_job("r1", JobKind::Pull).unwrap();
-        registry.complete_job("r1", None, None, None).unwrap();
+        registry
+            .complete_job("r1", CompletedJob::default())
+            .unwrap();
         assert_eq!(revision(&mut registry), None);
 
         let legacy = r#"{"id":"r1","url":"u","auth_type":"ssh","local_path":"/tmp/r1"}"#;
@@ -981,6 +1083,75 @@ mod tests {
                 .get("source_revision")
                 .is_none()
         );
+    }
+
+    /// Issue #89: a successful job records where its vectors are, or that
+    /// there are none, unless Qdrant did not answer. A failed job, a
+    /// re-registration and an entry written by an older version leave the
+    /// record as it is.
+    #[test]
+    fn test_vectors_seen_in_is_what_the_last_job_saw() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let here = VectorLocation {
+            collection: "c".into(),
+            embed_model: "m".into(),
+        };
+        let recorded =
+            |registry: &mut Registry| registry.get("r1").unwrap().vectors_seen_in.clone();
+        let complete = |registry: &mut Registry, vectors: VectorsSeen| {
+            let job = CompletedJob {
+                vectors,
+                ..Default::default()
+            };
+            registry.complete_job("r1", job).unwrap();
+        };
+        complete(&mut registry, VectorsSeen::In(here.clone()));
+        assert_eq!(recorded(&mut registry).as_ref(), Some(&here));
+        complete(&mut registry, VectorsSeen::Unknown);
+        registry.fail_job("r1", "pull failed".into()).unwrap();
+        registry
+            .register(make_entry("r1", "git@github.com:org/new.git", "/tmp/r1"))
+            .unwrap();
+        assert_eq!(recorded(&mut registry).as_ref(), Some(&here), "kept");
+        complete(&mut registry, VectorsSeen::Nowhere);
+        assert_eq!(recorded(&mut registry), None);
+
+        let legacy = r#"{"id":"r1","url":"u","auth_type":"ssh","local_path":"/tmp/r1"}"#;
+        let entry: RepoEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.vectors_seen_in, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("vectors_seen_in").is_none());
+    }
+
+    /// Issue #89: the vector check records what it saw only where the index
+    /// is still the one it looked up.
+    #[test]
+    fn test_record_vectors_skips_an_index_that_changed() {
+        let dir = TempDir::new().unwrap();
+        let mut registry = Registry::load_or_create(dir.path()).unwrap();
+        let ids = ["same", "synced", "moved", "running", "unseen"];
+        for id in ids {
+            registry.add_or_replace(make_entry(id, id, id)).unwrap();
+        }
+        let seen: Vec<RepoEntry> = registry.list()[..4].to_vec();
+        registry.update_last_indexed("synced").unwrap();
+        registry
+            .add_or_replace(make_entry("moved", "another", "moved"))
+            .unwrap();
+        registry
+            .update_status("running", RepoStatus::Pulling)
+            .unwrap();
+        let here = VectorLocation {
+            collection: "c".into(),
+            embed_model: "m".into(),
+        };
+        registry.record_vectors(&seen, &here).unwrap();
+
+        let mut reloaded = Registry::load_or_create(dir.path()).unwrap();
+        for id in ids {
+            let recorded = reloaded.get(id).unwrap().vectors_seen_in.is_some();
+            assert_eq!(recorded, id == "same", "{id}");
+        }
     }
 
     /// Issue #44: a clean pass that fails keeps its generation for the next
@@ -1091,7 +1262,9 @@ mod tests {
         assert_eq!(stored.pending_job, Some(JobKind::Clone));
 
         assert_eq!(
-            registry.complete_job("r1", None, None, None).unwrap(),
+            registry
+                .complete_job("r1", CompletedJob::default())
+                .unwrap(),
             Some(JobKind::Clone)
         );
         assert_eq!(
