@@ -185,6 +185,23 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   `POST /api/repos/{id}/sync` brings them back.
 > - `down.sh --clean` deletes the volumes of its own stack, no longer those of the one called
 >   `knot-server` whichever stack it is run for.
+>
+> ⚠️ **Upgrading to knot 1.35.1 — Rust, C, C++, JavaScript and TypeScript repos, callers in dependencies.**
+> - A Rust method call follows the written type of its variable (`v.len()` with `v: &Vec<u8>` is no
+>   longer a call to the only `len` of the repository), a call is no longer bound to a homonym in
+>   another language, and a JavaScript or TypeScript file re-indexed alone keeps its edges to renamed
+>   imports. Once every node is upgraded, give the repositories holding Rust, C, C++, JavaScript or
+>   TypeScript a [clean sync](#-clean-sync) (`POST /api/repos/{id}/sync?clean=true`, which needs
+>   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`): until then their wrong edges stay, and a plain sync can
+>   miss calls to the methods of a trait. `last_full_rebuild_knot_version` in `GET /api/repos` shows
+>   which are done. The points below apply at once.
+> - `callers` looks a name the scope does not declare up in the registered repositories it depends
+>   on, which `resolution.in_dependencies_of` tells. An answer can now have targets in a repository
+>   other than the one asked for.
+> - The callers and search routes no longer show references made from repositories that left the
+>   registry and are still in the databases, so their counts can go down.
+> - `/mcp` answers with an error to a `repo_name` its schema forbids (`[]`, `[42]`, `42`), which used
+>   to search every repository. Leave it out, or send `null` or `all`, for that.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
