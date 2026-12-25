@@ -8,6 +8,7 @@ pub mod health;
 pub mod indexing;
 pub mod logs;
 pub mod mcp;
+mod mcp_args;
 pub mod models;
 pub mod progress;
 pub mod repo;

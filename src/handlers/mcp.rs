@@ -12,6 +12,8 @@
 //!   by construction, not by maintenance (D3).
 //! - `repo_name` scope is a pure passthrough to knot; it deliberately does
 //!   not go through knot-server's registry expansion (D4).
+//! - An argument of a type the tool's `inputSchema` does not allow is a tool
+//!   failure: the tools take it for an absent one (issue #92).
 //! - Tool failures are `CallToolResult { isError: true }` inside a `200`,
 //!   never JSON-RPC errors — mirroring the SDK runtime's stdio behavior.
 
@@ -22,12 +24,13 @@ use axum::response::{IntoResponse, Response};
 use rust_mcp_sdk::schema::{
     CallToolRequest, CallToolResult, ClientJsonrpcRequest, ClientMessage, InitializeRequest,
     JsonrpcErrorResponse, ListToolsRequest, ListToolsResult, ProtocolVersion, RequestId,
-    ResultFromServer, RpcError, ServerJsonrpcResponse,
+    ResultFromServer, RpcError, ServerJsonrpcResponse, schema_utils::CallToolError,
 };
 use serde_json::json;
 use std::sync::Arc;
 
 use crate::config::normalize_origin;
+use crate::handlers::mcp_args::check_arguments;
 use crate::handlers::models::ErrorResponse;
 use crate::models::AppState;
 
@@ -252,7 +255,7 @@ fn refuse_invalid_message(value: &serde_json::Value) -> Option<Response> {
         example = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     ),
     responses(
-        (status = 200, description = "JSON-RPC response: a result, or a protocol-level error with code -32601 for an unknown method or -32602 for params that do not fit a supported method (a tool failure is a 200 with result.isError=true, never a JSON-RPC error).", body = serde_json::Value),
+        (status = 200, description = "JSON-RPC response: a result, or a protocol-level error with code -32601 for an unknown method or -32602 for params that do not fit a supported method (a tool failure, such as an argument of a type its inputSchema does not allow, is a 200 with result.isError=true, never a JSON-RPC error).", body = serde_json::Value),
         (status = 202, description = "Notification or client reply acknowledged; empty body."),
         (status = 400, description = "Body is not valid JSON (-32700); is not a JSON-RPC message, e.g. no method or a null id (-32600); is a JSON-RPC batch (-32600, removed from the protocol in 2025-06-18); or the MCP-Protocol-Version header names an unsupported revision (-32000).", body = serde_json::Value),
         (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
@@ -477,12 +480,12 @@ async fn handle_list_tools(req: ListToolsRequest) -> Response {
 
 async fn handle_call_tool(state: &AppState, req: CallToolRequest) -> Response {
     record_method("tools/call");
-    let handler = handler_from_state(state);
     tracing::Span::current().record("mcp.tool", req.params.name.as_str());
-    let result: CallToolResult = handler
-        .dispatch(req.params)
-        .await
-        .unwrap_or_else(|err| err.into());
+    let result: CallToolResult = match check_arguments(&req.params) {
+        Ok(()) => handler_from_state(state).dispatch(req.params).await,
+        Err(message) => Err(CallToolError::from_message(message)),
+    }
+    .unwrap_or_else(|err| err.into());
     ok_response(req.id, ResultFromServer::CallToolResult(result))
 }
 
@@ -973,6 +976,41 @@ mod tests {
             text.contains("no_such_tool"),
             "result text must mention the unknown tool name: {text}"
         );
+    }
+
+    /// Issue #92: the tools take an argument of the wrong type for an absent
+    /// one, so `repo_name: 5` searched every repository. A call that reached the
+    /// databases, which the test state does not have, would fail with another
+    /// message.
+    #[tokio::test]
+    async fn an_argument_of_the_wrong_type_is_a_tool_error_naming_it() {
+        for (tool, arguments, named) in [
+            (
+                "search_hybrid_context",
+                json!({"query": "x", "repo_name": 5}),
+                "repo_name",
+            ),
+            (
+                "find_callers",
+                json!({"entity_name": "x", "repo_name": {}}),
+                "repo_name",
+            ),
+            ("search_hybrid_context", json!({"query": 42}), "query"),
+            ("list_files", json!({"path": 7}), "path"),
+        ] {
+            let call = json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            });
+            let (status, body) = post_json(mcp_app().await, &call).await;
+            assert_eq!(status, StatusCode::OK, "{call}");
+            assert_eq!(body["result"]["isError"], true, "{body}");
+            let text = body["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("Invalid '{named}': expected")),
+                "{text}"
+            );
+        }
     }
 
     // ── Cycle 8: method routing ──────────────────────────────────────

@@ -278,7 +278,7 @@ fn project_forward_diagnostics(
     }
 }
 
-fn json_type_name(value: &serde_json::Value) -> &'static str {
+pub(super) fn json_type_name(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
         serde_json::Value::Bool(_) => "boolean",
