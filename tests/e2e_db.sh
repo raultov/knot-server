@@ -28,7 +28,7 @@ export KNOT_E2E_JAEGER_OTLP_PORT=$KNOT_E2E_JAEGER_OTLP_PORT KNOT_E2E_JAEGER_QUER
 EOF
         ;;
     down)
-        docker compose -f "$E2E_COMPOSE_FILE" down -v >&2
+        e2e_db_down_all >&2 # those of an interrupted run_all_e2e.sh too
         ;;
     *)
         echo "Usage: $0 up|down" >&2

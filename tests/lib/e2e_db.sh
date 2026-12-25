@@ -49,6 +49,11 @@
 #   e2e_db_start         e2e_db_up + e2e_db_ready
 #   e2e_db_down          Docker mode: down -v; external: nothing
 #   e2e_jaeger_ready     true when Jaeger answers on its two ports
+#   e2e_db_lane <n>      switch to another set of databases, for lane <n> of
+#                        run_all_e2e.sh: the project gets the suffix -<n>, and
+#                        the databases and servers free ports
+#   e2e_db_down_all      Docker mode: remove the databases of this checkout,
+#                        every lane's too
 #
 # A suite that cannot run its checks here (run_tracing_e2e.sh without a
 # Jaeger) exits with E2E_SKIPPED (77); run_all_e2e.sh lists it as skipped.
@@ -71,11 +76,13 @@ e2e_port_open() {
 }
 
 # The first of 40 free ports in a row: below those knot's suites pick (20000
-# and up) and those the kernel gives to outgoing connections.
+# and up) and those the kernel gives to outgoing connections. Lane <n> looks at
+# the ports that are its own in each range of 640, so that no two pick the same
+# ones.
 _e2e_free_ports() {
-    local first port
+    local lane="${1:-1}" first port
     while :; do
-        first=$((10000 + RANDOM % 250 * 40))
+        first=$((10000 + RANDOM % 15 * 640 + lane % 16 * 40))
         for ((port = first; port < first + 40; port++)); do
             e2e_port_open "$port" && continue 2
         done
@@ -112,15 +119,19 @@ export KNOT_E2E_QDRANT_REST_PORT KNOT_E2E_QDRANT_GRPC_PORT
 export KNOT_E2E_JAEGER_OTLP_PORT KNOT_E2E_JAEGER_QUERY_PORT
 export KNOT_E2E_SERVER_PORT
 
-E2E_DB_PORTS=(
-    "$KNOT_E2E_NEO4J_BOLT_PORT" "$KNOT_E2E_NEO4J_HTTP_PORT"
-    "$KNOT_E2E_QDRANT_REST_PORT" "$KNOT_E2E_QDRANT_GRPC_PORT"
-)
-E2E_NEO4J_URI="bolt://localhost:$KNOT_E2E_NEO4J_BOLT_PORT"
-E2E_QDRANT_URL="http://localhost:$KNOT_E2E_QDRANT_GRPC_PORT"
-E2E_QDRANT_HTTP="http://localhost:$KNOT_E2E_QDRANT_REST_PORT"
-E2E_JAEGER_OTLP="http://localhost:$KNOT_E2E_JAEGER_OTLP_PORT"
-E2E_JAEGER_QUERY="http://localhost:$KNOT_E2E_JAEGER_QUERY_PORT"
+# The addresses, from the ports.
+_e2e_set_addresses() {
+    E2E_DB_PORTS=(
+        "$KNOT_E2E_NEO4J_BOLT_PORT" "$KNOT_E2E_NEO4J_HTTP_PORT"
+        "$KNOT_E2E_QDRANT_REST_PORT" "$KNOT_E2E_QDRANT_GRPC_PORT"
+    )
+    E2E_NEO4J_URI="bolt://localhost:$KNOT_E2E_NEO4J_BOLT_PORT"
+    E2E_QDRANT_URL="http://localhost:$KNOT_E2E_QDRANT_GRPC_PORT"
+    E2E_QDRANT_HTTP="http://localhost:$KNOT_E2E_QDRANT_REST_PORT"
+    E2E_JAEGER_OTLP="http://localhost:$KNOT_E2E_JAEGER_OTLP_PORT"
+    E2E_JAEGER_QUERY="http://localhost:$KNOT_E2E_JAEGER_QUERY_PORT"
+}
+_e2e_set_addresses
 E2E_SKIPPED=77
 
 _E2E_RED='\033[0;31m'
@@ -148,6 +159,28 @@ e2e_db_up() {
     fi
     docker compose -f "$E2E_COMPOSE_FILE" down -v 2>/dev/null || true
     docker compose -f "$E2E_COMPOSE_FILE" up -d
+}
+
+e2e_db_lane() {
+    local first
+    first=$(_e2e_free_ports "$1")
+    export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-$1"
+    export KNOT_E2E_NEO4J_HTTP_PORT=$first KNOT_E2E_NEO4J_BOLT_PORT=$((first + 1))
+    export KNOT_E2E_QDRANT_REST_PORT=$((first + 2)) KNOT_E2E_QDRANT_GRPC_PORT=$((first + 3))
+    export KNOT_E2E_JAEGER_OTLP_PORT=$((first + 4)) KNOT_E2E_JAEGER_QUERY_PORT=$((first + 5))
+    export KNOT_E2E_SERVER_PORT=$((first + 8))
+    _e2e_set_addresses
+}
+
+e2e_db_down_all() {
+    local project
+    e2e_db_external && return 0
+    for project in $(docker compose ls -aq --filter "name=^$COMPOSE_PROJECT_NAME(-[0-9]+)?\$"); do
+        # Without a grace period (-t 0): their data goes with them.
+        COMPOSE_PROJECT_NAME="$project" docker compose -f "$E2E_COMPOSE_FILE" \
+            down -v --remove-orphans -t 0 &
+    done
+    wait
 }
 
 e2e_db_down() {

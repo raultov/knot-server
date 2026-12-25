@@ -25,13 +25,13 @@ for script in ./*.sh lib/*.sh; do
 done
 
 if fixed=$(grep -nE 'localhost:[0-9]|_PORT=[0-9]|e2e_wait_port [0-9]|container_name: [^$]|- "[0-9]+:[0-9]+"|docker (stop|kill|rm) ' \
-    run_*.sh docker-compose.e2e.yml | grep -v 'Origin: '); then
+    run_*.sh lib/index_suite.sh docker-compose.e2e.yml | grep -v 'Origin: '); then
     echo "✗ Take the ports and containers from tests/lib/e2e_db.sh:" >&2
     echo "$fixed" >&2
     status=1
 fi
 
-if fixed=$(grep -nE '/tmp/' run_*.sh | grep -vE '/tmp/(fastembed_cache_shared|[^ "]*\$\$)'); then
+if fixed=$(grep -nE '/tmp/' run_*.sh lib/index_suite.sh | grep -vE '/tmp/(fastembed_cache_shared|[^ "]*\$\$)'); then
     echo "✗ Another run would write to the same file:" >&2
     echo "$fixed" >&2
     status=1

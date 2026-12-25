@@ -647,12 +647,18 @@ cargo dupes check                           # Code duplication check
 
 #### E2E suites
 
-`./tests/run_all_e2e.sh` (or `make e2e`) runs the ten suites in `tests/`. By
+`./tests/run_all_e2e.sh` (or `make e2e`) runs the thirteen suites in `tests/`. By
 default it builds `target/debug/knot-server`, starts Neo4j, Qdrant and Jaeger
-once with `tests/docker-compose.e2e.yml` and removes them at the end. Each
+with `tests/docker-compose.e2e.yml` and removes them at the end. Each
 suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over
 its HTTP API with `curl` and `jq`; no suite needs `cypher-shell`, `docker exec`
 or `nc`.
+
+**Several suites at a time.** They run in lanes, each with databases, ports and a
+share of the CPUs of its own. One line per suite is printed; the output of each is
+in `tests/.e2e_logs/`. The number of lanes is half that of the CPUs, at most 6 and
+no more than fit in the free memory (3 GB each); `KNOT_E2E_JOBS=2` sets another
+one, and `KNOT_E2E_JOBS=1` runs the suites one after another.
 
 **Several runs on one machine.** Each checkout has its own databases: a Compose
 project named after its path, on free ports picked for each run, as are those of
@@ -674,8 +680,8 @@ a build with `--features ort-load-dynamic`). CI builds the release binary once
 and runs the suites with `KNOT_SKIP_BUILD=1`.
 
 **Databases that are already up.** With `KNOT_E2E_EXTERNAL_DB=1` the suites
-run no Docker command and use the databases on the e2e ports (CI service
-containers, a sandbox, another host forwarded to them):
+run no Docker command, one after another, and use the databases on the e2e ports
+(CI service containers, a sandbox, another host forwarded to them):
 
 | Service | Address | Variable for another port | Credentials |
 |---------|---------|---------------------------|-------------|
