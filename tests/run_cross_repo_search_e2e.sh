@@ -882,7 +882,7 @@ done
 
 # ── D4: a consumer out of the registry is out of the answers ──
 # The library is registered again, and its consumer no longer is.
-echo -e "\n${CYAN}D4: callers of the library say nothing of an unregistered consumer${NC}"
+echo -e "\n${CYAN}D4: callers and search of the library say nothing of an unregistered consumer${NC}"
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
 jq --arg id "$REPO_C_ID" --arg app "$REPO_APP_ID" \
@@ -898,6 +898,17 @@ D4_EXPECTED="1 $REPO_LIB_ID - $REPO_LIB_ID:selfCheck"
 for ROUTE in "$BASE_URL/api/repos/$REPO_LIB_ID/callers?entity=TokenVerifier.verifyToken" \
     "$BASE_URL/api/callers?entity=TokenVerifier.verifyToken"; do
     D4_GOT=$(dependency_callers "$ROUTE")
+    if [ "$D4_GOT" = "$D4_EXPECTED" ]; then
+        pass "D4 — ${ROUTE#"$BASE_URL"}: $D4_GOT"
+    else
+        fail "D4 — ${ROUTE#"$BASE_URL"}: '$D4_GOT' (expected '$D4_EXPECTED')"
+    fi
+done
+D4_EXPECTED='1 selfCheck in BaseFlow.java'
+for ROUTE in "$BASE_URL/api/repos/$REPO_LIB_ID/search?q=verifyToken" \
+    "$BASE_URL/api/search?q=verifyToken"; do
+    D4_GOT=$(curl -s "$ROUTE" | jq -r '.[] | select(.name == "verifyToken")
+        | "\(.caller_count) \(.caller_samples | join(","))"' 2>/dev/null)
     if [ "$D4_GOT" = "$D4_EXPECTED" ]; then
         pass "D4 — ${ROUTE#"$BASE_URL"}: $D4_GOT"
     else

@@ -148,40 +148,57 @@ pub async fn search_handler(
         return response;
     }
 
-    let embedder = match &state.embedder {
-        Some(e) => e,
-        None => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding model not initialized",
-            );
-        }
-    };
-
-    match knot::cli_tools::run_search_hybrid_context(
+    let filters = search_filters(params.kinds.as_deref(), params.path.as_deref());
+    search_response(
+        &state,
         query,
-        max_results,
         &knot::models::RepoScope::One(id.clone()),
-        knot::cli_tools::SearchFilters {
-            kinds: params
-                .kinds
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty()),
-            path: params
-                .path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty()),
-        },
-        &knot::cli_tools::SearchContext {
-            vector_db: &state.vector_db,
-            graph_db: &state.graph_db,
-            embedder,
-        },
+        max_results,
+        filters,
     )
     .await
-    {
+}
+
+/// The filters of a search, a blank one being none.
+fn search_filters<'a>(
+    kinds: Option<&'a str>,
+    path: Option<&'a str>,
+) -> knot::cli_tools::SearchFilters<'a> {
+    let given = |value: Option<&'a str>| value.map(str::trim).filter(|v| !v.is_empty());
+    knot::cli_tools::SearchFilters {
+        kinds: given(kinds),
+        path: given(path),
+    }
+}
+
+/// What `query` finds within `scope`, as knot answers it. The callers,
+/// subclasses and usages shown with a result are those in registered
+/// repositories, as in [`callers_response`].
+async fn search_response(
+    state: &AppState,
+    query: &str,
+    scope: &knot::models::RepoScope,
+    max_results: usize,
+    filters: knot::cli_tools::SearchFilters<'_>,
+) -> Response {
+    let Some(embedder) = &state.embedder else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Embedding model not initialized",
+        );
+    };
+    let registered = registered_ids(state);
+    let options = knot::cli_tools::SearchOptions {
+        max_results: Some(max_results),
+        filters,
+        allowed_repos: Some(&registered),
+    };
+    let context = knot::cli_tools::SearchContext {
+        vector_db: &state.vector_db,
+        graph_db: &state.graph_db,
+        embedder,
+    };
+    match knot::cli_tools::run_search_hybrid_context_with(query, scope, options, &context).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -347,46 +364,8 @@ pub async fn search_all_handler(
         ResolvedScope::NoRepositories => return empty_search_response(),
     };
 
-    let embedder = match &state.embedder {
-        Some(e) => e,
-        None => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding model not initialized",
-            );
-        }
-    };
-
-    match knot::cli_tools::run_search_hybrid_context(
-        query,
-        max_results,
-        &scope,
-        knot::cli_tools::SearchFilters {
-            kinds: params
-                .kinds
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty()),
-            path: params
-                .path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty()),
-        },
-        &knot::cli_tools::SearchContext {
-            vector_db: &state.vector_db,
-            graph_db: &state.graph_db,
-            embedder,
-        },
-    )
-    .await
-    {
-        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Search failed: {e}"),
-        ),
-    }
+    let filters = search_filters(params.kinds.as_deref(), params.path.as_deref());
+    search_response(&state, query, &scope, max_results, filters).await
 }
 
 #[utoipa::path(

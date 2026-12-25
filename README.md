@@ -495,7 +495,8 @@ Caveats:
 - `repo=all` — and an omitted `repo` — are confined to the registry: the sentinel expands
   to the registered repository ids, so rows from repositories that were deleted from the
   registry are never returned (previously the query ran unfiltered against the databases).
-  The callers routes, the per-repo one included, leave out the references made from them too.
+  The callers and search routes, the per-repo ones included, leave out the references made
+  from them too.
   With an empty registry both spellings return an empty result with `200` without querying.
 
 ### 🧬 Graph Visualization (Web UI)
