@@ -125,7 +125,7 @@ pub struct GraphParams {
     pub entity: Option<String>,
     /// Entity UUID to center the graph on (optional; alternative to entity name)
     pub entity_id: Option<String>,
-    /// Graph traversal depth (1-5, default 2)
+    /// Graph traversal depth (1-5, default 2); no effect on the overview
     #[param(example = 2)]
     pub depth: Option<u32>,
     /// Comma-separated relationship types to include. Default:

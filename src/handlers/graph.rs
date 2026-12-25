@@ -25,7 +25,7 @@ use std::sync::Arc;
         (status = 404, description = "Repository or entity not found", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
-    description = "Query entity relationship graph. Without entity/entity_id returns an overview; with one returns a subgraph centered on that entity.",
+    description = "Query entity relationship graph. Without entity/entity_id returns an overview, the entities of the repository that kinds selects and the edges between them; with one returns a subgraph centered on that entity.",
 )]
 #[tracing::instrument(
     name = "graph",
@@ -60,7 +60,6 @@ pub async fn graph_handler(
             Ok((StatusCode::OK, Json(response)).into_response())
         }
         None => {
-            let depth = params.depth.unwrap_or(2).clamp(1, 5);
             let rels_str = params
                 .relationships
                 .as_deref()
@@ -82,7 +81,6 @@ pub async fn graph_handler(
                 visible_kinds.iter().copied().collect();
             let spec = GraphQuerySpec {
                 repo_id: &id,
-                depth,
                 rel_filter: &rel_filter,
                 visible_kinds: &visible_kinds,
                 visible_set: &visible_set,

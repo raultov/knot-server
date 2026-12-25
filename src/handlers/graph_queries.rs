@@ -5,40 +5,23 @@ use std::collections::{HashMap, HashSet};
 use crate::handlers::models::*;
 use crate::models::AppState;
 
-/// Neo4j query shape shared by the node, edge and overview queries.
+/// Neo4j query shape shared by the node and edge queries of the overview.
 ///
 /// `visible_set` is a `HashSet` view over `visible_kinds`, kept alongside it so
 /// the per-row membership checks in `fetch_nodes`/`fetch_edges` stay O(1)
 /// without rebuilding the set per call.
 pub struct GraphQuerySpec<'a> {
     pub repo_id: &'a str,
-    pub depth: u32,
     pub rel_filter: &'a str,
     pub visible_kinds: &'a [&'a str],
     pub visible_set: &'a HashSet<&'a str>,
     pub include_other: bool,
 }
 
-/// Builds the overview node query: roots (no incoming CONTAINS) expanded by the
-/// user-selected relationship filter up to `depth`. `$repo_name` stays a bound
-/// parameter — never interpolated.
-fn build_overview_node_query(rel_filter: &str, depth: u32) -> String {
-    format!(
-        "MATCH (root:Entity {{repo_name: $repo_name}})
-         WHERE NOT ()-[:CONTAINS]->(root)
-         MATCH (root)-[:{rel_filter}*0..{depth}]->(e:Entity)
-         RETURN DISTINCT e.uuid, e.name, e.kind, e.fqn, e.signature, e.file_path, e.start_line",
-        rel_filter = rel_filter,
-        depth = depth,
-    )
-}
-
-/// One-hop query for entities that are contained by any other entity — the
-/// nested declarations the root closure cannot reach.
-fn build_nested_node_query() -> &'static str {
-    "MATCH ()-[:CONTAINS]->(e:Entity {repo_name: $repo_name})
-     RETURN DISTINCT e.uuid, e.name, e.kind, e.fqn, e.signature, e.file_path, e.start_line"
-}
+/// Every entity of the repository. It follows no relationship: that could only
+/// add entities of the repositories it depends on (issue #90).
+const NODE_QUERY: &str = "MATCH (e:Entity {repo_name: $repo_name})
+     RETURN e.uuid, e.name, e.kind, e.fqn, e.signature, e.file_path, e.start_line";
 
 /// Every `rel_filter` edge of the repository (the `other` kind is shown).
 fn build_all_edge_query(rel_filter: &str) -> String {
@@ -168,68 +151,19 @@ fn keep_displayed_edges(
         .collect()
 }
 
-/// Fetches graph nodes from Neo4j starting from the root repository node.
+/// Fetches the entities of the repository that the kind filter shows.
 pub async fn fetch_nodes(
     graph: &Graph,
     spec: &GraphQuerySpec<'_>,
 ) -> anyhow::Result<Vec<GraphNodeResponse>> {
-    let node_q_str = build_overview_node_query(spec.rel_filter, spec.depth);
-    let node_q = query(&node_q_str).param("repo_name", spec.repo_id);
-
-    let mut rows = graph
-        .execute(node_q)
-        .await
-        .context("Neo4j node query failed")?;
-
-    let nested_q_str = build_nested_node_query();
-    let nested_q = query(nested_q_str).param("repo_name", spec.repo_id);
-
-    let mut nested_rows = graph
-        .execute(nested_q)
-        .await
-        .context("Neo4j nested-node query failed")?;
-
-    let mut nodes = Vec::new();
-    let mut seen_uuids = HashSet::new();
-
-    let mut process_row = |row: neo4rs::Row| {
-        let uuid = row.get::<String>("e.uuid").unwrap_or_default();
-        let name = row.get::<String>("e.name").unwrap_or_default();
-        if uuid.is_empty() || name.is_empty() {
-            return;
-        }
-        if !seen_uuids.insert(uuid.clone()) {
-            return;
-        }
-        let kind: Option<String> = row.get::<String>("e.kind").ok();
-        if let Some(ref k) = kind
-            && !spec.include_other
-            && !spec.visible_set.contains(k.as_str())
-        {
-            return;
-        }
-        let language = kind
-            .as_ref()
-            .and_then(|k| k.split('_').next().map(|s| s.to_string()));
-        nodes.push(GraphNodeResponse {
-            id: uuid,
-            name,
-            kind,
-            language,
-            fqn: row.get::<String>("e.fqn").ok(),
-            signature: row.get::<String>("e.signature").ok(),
-            file_path: row.get::<String>("e.file_path").ok(),
-            start_line: row.get::<i64>("e.start_line").ok(),
-        });
-    };
-
-    while let Ok(Some(row)) = rows.next().await {
-        process_row(row);
-    }
-    while let Ok(Some(row)) = nested_rows.next().await {
-        process_row(row);
-    }
-
+    let mut nodes = query_rows(graph, NODE_QUERY, spec.repo_id, "entities", node_from_row).await?;
+    nodes.retain(|node| {
+        spec.include_other
+            || node
+                .kind
+                .as_deref()
+                .is_none_or(|kind| spec.visible_set.contains(kind))
+    });
     Ok(nodes)
 }
 
@@ -293,6 +227,25 @@ async fn query_rows<T>(
     Ok(parsed)
 }
 
+/// `None`, which skips the node, without a UUID or a name.
+fn node_from_row(row: &neo4rs::Row) -> Option<GraphNodeResponse> {
+    let text = |column: &str| row.get::<String>(column).ok();
+    let kind = text("e.kind");
+    let language = kind
+        .as_ref()
+        .and_then(|k| k.split('_').next().map(str::to_string));
+    Some(GraphNodeResponse {
+        id: text("e.uuid").filter(|uuid| !uuid.is_empty())?,
+        name: text("e.name").filter(|name| !name.is_empty())?,
+        kind,
+        language,
+        fqn: text("e.fqn"),
+        signature: text("e.signature"),
+        file_path: text("e.file_path"),
+        start_line: row.get::<i64>("e.start_line").ok(),
+    })
+}
+
 fn edge_from_row(row: &neo4rs::Row) -> Option<GraphEdgeResponse> {
     Some(GraphEdgeResponse {
         source: row.get("source").ok()?,
@@ -349,25 +302,12 @@ pub async fn fetch_all_entities(
 mod tests {
     use super::*;
 
+    /// Issue #90: a path to another repository brought its entities in.
     #[test]
-    fn test_build_overview_node_query_contains_root_predicate() {
-        let q = build_overview_node_query("CALLS", 2);
-        assert!(q.contains("WHERE NOT ()-[:CONTAINS]->(root)"));
-    }
-
-    #[test]
-    fn test_build_overview_node_query_interpolates_rel_filter_and_depth() {
-        let q = build_overview_node_query("CALLS|EXTENDS", 3);
-        assert!(q.contains("-[:CALLS|EXTENDS*0..3]->"));
-        // Assert $repo_name is not interpolated (stays a parameter)
-        assert!(q.contains("{repo_name: $repo_name}"));
-        assert!(!q.contains("{repo_name: \""));
-    }
-
-    #[test]
-    fn test_build_overview_node_query_no_limit() {
-        let q = build_overview_node_query("CALLS", 2);
-        assert!(!q.to_uppercase().contains("LIMIT"));
+    fn test_node_query_reads_one_repository_and_follows_no_relationship() {
+        assert!(NODE_QUERY.starts_with("MATCH (e:Entity {repo_name: $repo_name})\n"));
+        assert!(!NODE_QUERY.contains("]-"), "{NODE_QUERY}");
+        assert!(!NODE_QUERY.to_uppercase().contains("LIMIT"));
     }
 
     #[test]
@@ -530,17 +470,5 @@ mod tests {
             .map(|e| (e.source.as_str(), e.target.as_str(), e.edge_type.as_str()))
             .collect();
         assert_eq!(kept, [("a", "b", "CALLS"), ("a", "b", "EXTENDS")]);
-    }
-
-    #[test]
-    fn test_build_nested_node_query_is_one_hop() {
-        let q = build_nested_node_query();
-        assert!(q.contains("MATCH ()-[:CONTAINS]->(e:Entity {repo_name: $repo_name})"));
-        assert!(!q.contains("*0.."));
-        assert!(!q.contains("*1.."));
-        // Projection columns check
-        assert!(q.contains(
-            "RETURN DISTINCT e.uuid, e.name, e.kind, e.fqn, e.signature, e.file_path, e.start_line"
-        ));
     }
 }
