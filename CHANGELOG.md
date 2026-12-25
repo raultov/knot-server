@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.27.0] - 2026-12-25
+
+### Changed
+- **knot 1.35.1**, from 1.34.0 ([#94](https://github.com/raultov/knot-server/issues/94); release notes of [1.35.0](https://github.com/raultov/knot/releases/tag/v1.35.0) and [1.35.1](https://github.com/raultov/knot/releases/tag/v1.35.1)):
+  - knot#206, knot#219 (Rust): the written type of a variable decides which method a call reaches, and a trait is followed through `pub use`.
+  - knot#205: a call is no longer bound to a homonym in another language.
+  - knot#204, knot#212: a JavaScript or TypeScript file indexed again alone keeps its edges to renamed imports, and a C `static` function reached through several `#include "x.c"` gets its `CALLS` edge.
+  - knot#207: `callers` looks a name the scope does not declare up in the repositories it depends on, up to three levels away, and names it in `resolution.in_dependencies_of`. Only registered repositories are looked in, or crossed.
+  - knot#208, knot#209: the `path` of a search filters the lookups instead of their results, which could leave none, and same-named entities at the same line of two files are no longer merged.
+  - knot#210, knot#214: a file put back after a failed sync no longer stays out of the index, and deleting the last file while switching Qdrant collection leaves nothing in Neo4j.
+
+  What concerns callers and search applies at once. Repositories holding Rust, C, C++, JavaScript or TypeScript need a clean sync, once every node of a cluster is upgraded: until then their wrong edges stay, and a plain sync can miss calls to the methods of a trait.
+
+### Fixed
+- **The callers and search routes showed references made from repositories out of the registry** ([#94](https://github.com/raultov/knot-server/issues/94)). A repository no longer registered whose data was still in Neo4j was listed among the callers of a registered one, and counted with its search results. `total_targets`, `truncated` and `caller_count` now leave it out.
+- **The graph overview of a repository included entities of other ones** ([#90](https://github.com/raultov/knot-server/issues/90)): a class or interface it extends came back as a node without an edge, and was counted. `depth` has no effect on the overview, and a failed read is an error instead of a partial graph.
+- **The tooltip of the `/graph` viewer ran the markup in file paths, names and versions** ([#91](https://github.com/raultov/knot-server/issues/91)), on the origin of the API. They are escaped, as is the kind in the details panel.
+- **`/mcp` took an argument of the wrong type for an absent one** ([#92](https://github.com/raultov/knot-server/issues/92)): `repo_name: 5` searched every repository. An argument that the `inputSchema` of its tool does not allow (`[]`, `[42]`, `"ten"` for `max_results`) is now a tool error naming it, and the tool does not run.
+
+### Docs
+- The README and `down.sh --help` say that `--all` deletes the cloned repositories, and describe `--repos`, which deletes `repos.json` too ([#93](https://github.com/raultov/knot-server/issues/93)).
+- The callers routes describe the lookup in dependencies in the README, OpenAPI and Postman.
+
+### Tests
+- **`run_all_e2e.sh` runs several suites at a time**, each lane with databases, ports and a share of the CPUs of its own: 1 min 30 s instead of 7 min on 16 cores. `KNOT_E2E_JOBS` sets the number of lanes, and `KNOT_E2E_JOBS=1` runs the suites one after another. It prints one line per suite, with the output in `tests/.e2e_logs/`, and stops the databases and servers when it is interrupted. A suite that hangs fails after 20 minutes.
+- The index lifecycle suite is now four (`run_index_*_e2e.sh`, with `tests/lib/index_suite.sh`), with the same tests.
+- The databases of the suites are kept in memory, and need no `cypher-shell`.
+- Cross-repo Tests D1 to D4 cover overviews, callers and search across a library and its consumer, with either of them out of the registry. The MCP suite covers arguments of a wrong type.
+
 ## [0.26.1] - 2026-12-24
 
 ### Added

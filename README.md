@@ -186,7 +186,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - `down.sh --clean` deletes the volumes of its own stack, no longer those of the one called
 >   `knot-server` whichever stack it is run for.
 >
-> ⚠️ **Upgrading to knot 1.35.1 — Rust, C, C++, JavaScript and TypeScript repos, callers in dependencies.**
+> ⚠️ **Upgrading to v0.27.0 (knot 1.35.1) — Rust, C, C++, JavaScript and TypeScript repos, callers in dependencies.**
 > - A Rust method call follows the written type of its variable (`v.len()` with `v: &Vec<u8>` is no
 >   longer a call to the only `len` of the repository), a call is no longer bound to a homonym in
 >   another language, and a JavaScript or TypeScript file re-indexed alone keeps its edges to renamed
@@ -200,8 +200,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   other than the one asked for.
 > - The callers and search routes no longer show references made from repositories that left the
 >   registry and are still in the databases, so their counts can go down.
-> - `/mcp` answers with an error to a `repo_name` its schema forbids (`[]`, `[42]`, `42`), which used
->   to search every repository. Leave it out, or send `null` or `all`, for that.
+> - `/mcp` answers with an error to an argument of a type its tool does not allow, such as
+>   `repo_name: 5`, `[]` or `[42]`, which used to search every repository. Leave `repo_name` out, or
+>   send `null` or `"all"`, for that.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -1026,9 +1027,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.26.1`):
+For a specific version, use the release tag in the URL (e.g. `v0.27.0`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.26.1/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.27.0/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
