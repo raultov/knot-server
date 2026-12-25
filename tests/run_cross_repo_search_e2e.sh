@@ -10,8 +10,8 @@
 # Group G — repo=all registry-confinement scenarios (ghost repository), and
 #           an /mcp repo_name array scoped to two of three repositories
 # Group D — a library and a consumer that depends on it: what the overview of
-#           the consumer lists, and callers of what only the library declares
-#           once the library is out of the registry
+#           the consumer lists, and callers of what only the library declares,
+#           before and after the library leaves the registry
 # Regression guards pin the per-repo routes as unchanged.
 
 set -e
@@ -711,6 +711,18 @@ D_ROUTES=(
     "$BASE_URL/api/callers?repo=$REPO_APP_ID&entity=TokenVerifier.verifyToken"
 )
 
+# ── D2: callers of a method only the library declares (knot#207) ──
+echo -e "\n${CYAN}D2: callers scoped to the consumer resolve the library's method${NC}"
+D2_EXPECTED="1 $REPO_LIB_ID $REPO_APP_ID $REPO_APP_ID:login"
+for ROUTE in "${D_ROUTES[@]}"; do
+    D2_GOT=$(dependency_callers "$ROUTE")
+    if [ "$D2_GOT" = "$D2_EXPECTED" ]; then
+        pass "D2 — ${ROUTE#"$BASE_URL"}: $D2_GOT"
+    else
+        fail "D2 — ${ROUTE#"$BASE_URL"}: '$D2_GOT' (expected '$D2_EXPECTED')"
+    fi
+done
+
 echo -n "  Stopping knot-server..."
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
@@ -854,16 +866,16 @@ else
     cat "$TMP/g6.json"
 fi
 
-# ── D2: a library out of the registry is out of the answers ──
+# ── D3: a library out of the registry is out of the answers ──
 # knot 1.35.0 looks a name the scope does not declare up in the repositories it
-# depends on, registered or not (#94): this must hold before that version is in.
-echo -e "\n${CYAN}D2: callers of the consumer say nothing of the unregistered library${NC}"
+# depends on, registered or not (#94): it needs a list of the allowed ones.
+echo -e "\n${CYAN}D3: callers of the consumer say nothing of the unregistered library${NC}"
 for ROUTE in "${D_ROUTES[@]}" "$BASE_URL/api/callers?entity=TokenVerifier.verifyToken"; do
-    D2_GOT=$(dependency_callers "$ROUTE")
-    if [ "$D2_GOT" = "0 - - -" ]; then
-        pass "D2 — ${ROUTE#"$BASE_URL"}: no target, no caller"
+    D3_GOT=$(dependency_callers "$ROUTE")
+    if [ "$D3_GOT" = "0 - - -" ]; then
+        pass "D3 — ${ROUTE#"$BASE_URL"}: no target, no caller"
     else
-        fail "D2 — ${ROUTE#"$BASE_URL"}: '$D2_GOT' (expected '0 - - -')"
+        fail "D3 — ${ROUTE#"$BASE_URL"}: '$D3_GOT' (expected '0 - - -')"
     fi
 done
 

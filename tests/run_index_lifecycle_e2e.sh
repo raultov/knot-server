@@ -1849,7 +1849,7 @@ if [ "$(register_repo "$AN")" = annotcallers ] && wait_indexed annotcallers; the
     AN_METHODS=$(curl -sf --max-time 60 "$BASE_URL/api/repos/annotcallers/callers?entity=%40CacheEvict" |
         jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')
     expect "$AN_METHODS" = annotatedEvict "callers of @CacheEvict list the annotated method, not the control"
-    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = 1.34.0 "knot 1.34.0 built the index"
+    expect "$(repo_field annotcallers last_full_rebuild_knot_version)" = "$(knot_lib_version)" "the knot in Cargo.lock built the index"
 else
     fail "the repository with an annotation is indexed"
 fi
