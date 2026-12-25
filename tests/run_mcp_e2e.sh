@@ -16,6 +16,8 @@
 #   M7 — explicit truncation: max_targets is forwarded and both surfaces
 #        report the same TRUE total / shown count / truncated flag; an
 #        integral float or a huge integer limit is honoured (knot#130)
+#   M8 — Origin, MCP-Protocol-Version and invalid JSON-RPC messages
+#   M9 — an argument the tool's inputSchema does not allow is an error (#92)
 #
 # The statelessness invariant (D2: no Mcp-Session-Id) is asserted on EVERY
 # response captured by this suite — both nodes, including the restarted node
@@ -597,6 +599,36 @@ invalid_message no-method '{"jsonrpc":"2.0","id":1}' 400 -32600 1
 invalid_message call-no-params '{"jsonrpc":"2.0","id":2,"method":"tools/call"}' 200 -32602 2
 invalid_message null-id '{"jsonrpc":"2.0","id":null,"method":"tools/list"}' 400 -32600 null
 
+# ── M9: arguments the inputSchema does not allow ─────────────────
+echo -e "\n${YELLOW}[M9] An argument of the wrong type is an error, not an absent one (#92)${NC}"
+
+# M9_TEXT: the text of the answer to a call. M9_GOT: its status and isError.
+m9_call() {
+    printf '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"%s","arguments":%s}}' \
+        "$1" "$2" > "$TMP/m9.json"
+    M9_GOT=$(mcp_post "$BASE_A" "$TMP/m9.json" "m9")
+    M9_GOT="$M9_GOT $(jq -r '.result.isError // false' "$TMP/m9-resp.json")"
+    M9_TEXT=$(jq -r '.result.content[0].text' "$TMP/m9-resp.json")
+}
+# m9_refused <argument> <tool> <arguments>
+m9_refused() {
+    m9_call "$2" "$3"
+    assert_eq "$M9_GOT ${M9_TEXT%%:*}" "200 true Invalid '$1'" "M9: $2 $3 is refused"
+    assert_not_contains "$M9_TEXT" "Greeter" "M9: $2 $3 reads nothing"
+}
+for SCOPE in 5 '{}' '[]' '[42]' '[{}]'; do
+    m9_refused repo_name search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"
+done
+m9_refused repo_name find_callers '{"entity_name":"greet","repo_name":{}}'
+m9_refused max_results search_hybrid_context '{"query":"greeting","max_results":"ten"}'
+m9_refused path list_files '{"path":7}'
+m9_refused query search_hybrid_context '{"query":42}'
+for SCOPE in null '["mcp-fixture"]'; do
+    m9_call search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"
+    assert_eq "$M9_GOT" "200 false" "M9: repo_name $SCOPE is served"
+    assert_contains "$M9_TEXT" "Greeter" "M9: repo_name $SCOPE finds the fixture"
+done
+
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -616,6 +648,7 @@ echo "  - MCP/REST parity across nodes + identical output per node (M6)"
 echo "  - max_targets forwarding + same true total/truncation on both surfaces (M7)"
 echo "  - repo_name forms in tools/list, websiteUrl, integral-float and huge limits (M1/M2/M7)"
 echo "  - Origin check, MCP-Protocol-Version check and JSON-RPC error codes (M8)"
+echo "  - Arguments the inputSchema does not allow are refused by name (M9)"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

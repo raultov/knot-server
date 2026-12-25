@@ -9,6 +9,9 @@
 # Group C — cross-repo callers scenarios
 # Group G — repo=all registry-confinement scenarios (ghost repository), and
 #           an /mcp repo_name array scoped to two of three repositories
+# Group D — a library and a consumer that depends on it: what the overview of
+#           the consumer lists, and callers of what only the library declares
+#           once the library is out of the registry
 # Regression guards pin the per-repo routes as unchanged.
 
 set -e
@@ -113,6 +116,7 @@ create_fixture_bare_repo() {
     git clone -q "$bare_path" "$work_path"
 
     cp "$src_dir"/*.java "$work_path/"
+    [ ! -f "$src_dir/pom.xml" ] || cp "$src_dir/pom.xml" "$work_path/"
     echo "# Cross-Repo E2E Fixture ($bare_name)" > "$work_path/README.md"
 
     git -C "$work_path" add .
@@ -654,6 +658,59 @@ else
     fail "G0 — [A, B] answered from '$G0_PAIR' (expected '$G0_EXPECTED_PAIR'), [A, B, C] from '$G0_ALL' (expected '$G0_EXPECTED_ALL')"
 fi
 
+# ═════════════════════════════════════════════════════════════
+echo -e "\n${CYAN}═══ Group D — a consumer and the library it depends on ═══${NC}"
+
+# register_fixture <source_dir> <bare_name>: registers it, waits until it is
+# indexed and leaves its id in REGISTERED_ID.
+register_fixture() {
+    local bare code
+    bare=$(create_fixture_bare_repo "$CROSS_FIXTURE_DIR/$1" "$2")
+    code=$(curl -s -w "%{http_code}" -o "$TMP/register.json" -X POST "$BASE_URL/api/repos" \
+        -H "Content-Type: application/json" -d "{\"url\": \"$bare\", \"auth_type\": \"ssh\"}")
+    REGISTERED_ID=$(jq -r '.id' "$TMP/register.json")
+    if [ "$code" != "202" ] || ! wait_indexed "$REGISTERED_ID"; then
+        echo -e "${RED}SETUP FAILED${NC} — register $2 returned $code"
+        cat "$TMP/register.json"; exit 1
+    fi
+}
+# The library first: a consumer is linked to what is indexed already.
+register_fixture repo_lib cross-repo-lib
+REPO_LIB_ID="$REGISTERED_ID"
+register_fixture repo_app cross-repo-app
+REPO_APP_ID="$REGISTERED_ID"
+pass "Library '$REPO_LIB_ID' and consumer '$REPO_APP_ID' indexed"
+
+# ── D1: the overview lists the entities of its repository only (#90) ──
+echo -e "\n${CYAN}D1: overview of a consumer has no node of its library${NC}"
+D1_LIB_NODES=$(curl -s "$BASE_URL/api/repos/$REPO_LIB_ID/graph" | jq -r '[.nodes[].name] | sort | join(",")')
+D1_NODES=$(curl -s "$BASE_URL/api/repos/$REPO_APP_ID/graph" \
+    | jq -r '([.nodes[].name] | sort | join(",")) + " " + (.total_nodes_found | tostring)')
+D1_DEEP=$(curl -s "$BASE_URL/api/repos/$REPO_APP_ID/graph?relationships=CONTAINS,CALLS,EXTENDS&kinds=classes,functions&depth=3" \
+    | jq -r '[.nodes[].name] | sort | join(",")')
+if [ "$D1_LIB_NODES" = "BaseFlow,TokenVerifier" ] && [ "$D1_NODES" = "LoginFlow 1" ] \
+   && [ "$D1_DEEP" = "<module>,LoginFlow,login" ]; then
+    pass "D1 — default '$D1_NODES', CONTAINS,CALLS,EXTENDS at depth 3 '$D1_DEEP'"
+else
+    fail "D1 — library '$D1_LIB_NODES', default '$D1_NODES', depth 3 '$D1_DEEP'"
+fi
+
+# dependency_callers <url>: what an answer says of a target its scope does not
+# declare, as "<total_targets> <target repos> <in_dependencies_of> <callers>".
+dependency_callers() {
+    curl -s "$1" | jq -r '[
+        (.resolution.total_targets | tostring),
+        ([.resolution.targets[].repo_name] | unique | join(",")),
+        (.resolution.in_dependencies_of // [] | join(",")),
+        ([to_entries[] | select(.value | type == "array") | .value[]
+            | "\(.repo_name):\(.name)"] | unique | join(","))
+    ] | map(if . == "" then "-" else . end) | join(" ")'
+}
+D_ROUTES=(
+    "$BASE_URL/api/repos/$REPO_APP_ID/callers?entity=TokenVerifier.verifyToken"
+    "$BASE_URL/api/callers?repo=$REPO_APP_ID&entity=TokenVerifier.verifyToken"
+)
+
 echo -n "  Stopping knot-server..."
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
@@ -663,15 +720,17 @@ if [ ! -f "$WORKSPACE_DIR/repos.json" ]; then
     echo -e "${RED}SETUP FAILED${NC} — $WORKSPACE_DIR/repos.json not found"
     exit 1
 fi
-jq --arg id "$REPO_C_ID" '.repositories |= map(select(.id != $id))' \
+jq --arg id "$REPO_C_ID" --arg lib "$REPO_LIB_ID" \
+    '.repositories |= map(select(.id != $id and .id != $lib))' \
     "$WORKSPACE_DIR/repos.json" > "$WORKSPACE_DIR/repos.json.g.tmp"
 mv "$WORKSPACE_DIR/repos.json.g.tmp" "$WORKSPACE_DIR/repos.json"
-GHOST_LEFT=$(jq --arg id "$REPO_C_ID" '[.repositories[]? | select(.id == $id)] | length' \
+GHOST_LEFT=$(jq --arg id "$REPO_C_ID" --arg lib "$REPO_LIB_ID" \
+    '[.repositories[]? | select(.id == $id or .id == $lib)] | length' \
     "$WORKSPACE_DIR/repos.json" 2>/dev/null || echo "999")
 if [ "$GHOST_LEFT" = "0" ]; then
-    pass "Removed '$REPO_C_ID' from repos.json (DB rows left behind)"
+    pass "Removed '$REPO_C_ID' and '$REPO_LIB_ID' from repos.json (DB rows left behind)"
 else
-    echo -e "${RED}SETUP FAILED${NC} — '$REPO_C_ID' still present in repos.json"
+    echo -e "${RED}SETUP FAILED${NC} — '$REPO_C_ID' or '$REPO_LIB_ID' still present in repos.json"
     exit 1
 fi
 
@@ -794,6 +853,19 @@ else
     fail "G6 — status=$G6_CODE, top-level keys='$G6_KEYS' (expected '$G6_EXPECTED_KEYS'), resolution keys='$G6_RES_KEYS' (expected '$G6_EXPECTED_RES_KEYS')"
     cat "$TMP/g6.json"
 fi
+
+# ── D2: a library out of the registry is out of the answers ──
+# knot 1.35.0 looks a name the scope does not declare up in the repositories it
+# depends on, registered or not (#94): this must hold before that version is in.
+echo -e "\n${CYAN}D2: callers of the consumer say nothing of the unregistered library${NC}"
+for ROUTE in "${D_ROUTES[@]}" "$BASE_URL/api/callers?entity=TokenVerifier.verifyToken"; do
+    D2_GOT=$(dependency_callers "$ROUTE")
+    if [ "$D2_GOT" = "0 - - -" ]; then
+        pass "D2 — ${ROUTE#"$BASE_URL"}: no target, no caller"
+    else
+        fail "D2 — ${ROUTE#"$BASE_URL"}: '$D2_GOT' (expected '0 - - -')"
+    fi
+done
 
 # ── Summary ──────────────────────────────────────────────────
 echo ""
