@@ -48,3 +48,34 @@ pub async fn docs_handler() -> Response {
     });
     axum::response::Html(DOCS_HTML.as_str()).into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #91: 3d-force-graph renders the tooltip as HTML, and a file name
+    /// or a version may hold markup.
+    #[test]
+    fn graph_viewer_escapes_every_value_of_the_tooltip() {
+        let callback = GRAPH_VIEWER_HTML
+            .split_once(".nodeLabel(")
+            .and_then(|(_, rest)| rest.split_once(".nodeColor("))
+            .map(|(callback, _)| callback)
+            .expect("the viewer sets a tooltip");
+        for value in [
+            "n.fqn || n.name",
+            "n.kind",
+            "n.filePath",
+            "n.startLine || '?'",
+            "n.buildSystem",
+            "n.version",
+        ] {
+            assert!(
+                callback.contains(&format!("escapeHtml({value})")),
+                "{value}"
+            );
+        }
+        assert!(!callback.contains("+ n."), "{callback}");
+        assert!(!callback.contains("+ (n.fqn"), "{callback}");
+    }
+}

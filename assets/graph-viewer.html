@@ -837,12 +837,12 @@
         .graphData(state.graphData)
         .nodeLabel(function(n) {
           var label = '<div style="background: rgba(0,0,0,0.8); padding: 4px 8px; border-radius: 4px; border: 1px solid #444;">';
-          label += '<strong style="color: #fff;">' + (n.fqn || n.name) + '</strong>';
-          label += '<div style="font-size: 11px; color: #aaa;">' + n.kind + '</div>';
+          label += '<strong style="color: #fff;">' + escapeHtml(n.fqn || n.name) + '</strong>';
+          label += '<div style="font-size: 11px; color: #aaa;">' + escapeHtml(n.kind) + '</div>';
           if (n.filePath) {
-             label += '<div style="font-size: 10px; color: #888;">' + n.filePath + ':' + (n.startLine || '?') + '</div>';
+             label += '<div style="font-size: 10px; color: #888;">' + escapeHtml(n.filePath) + ':' + escapeHtml(n.startLine || '?') + '</div>';
           } else if (n.buildSystem) {
-             label += '<div style="font-size: 10px; color: #888;">' + n.buildSystem + (n.version ? ' v' + n.version : '') + '</div>';
+             label += '<div style="font-size: 10px; color: #888;">' + escapeHtml(n.buildSystem) + (n.version ? ' v' + escapeHtml(n.version) : '') + '</div>';
           }
           label += '</div>';
           return label;
@@ -957,7 +957,7 @@
       }
 
       var isSynthetic = node.signature && node.signature.indexOf('<synthetic') !== -1;
-      var kindHtml = 'Kind: ' + node.kind;
+      var kindHtml = 'Kind: ' + escapeHtml(node.kind);
       if (isSynthetic) {
         kindHtml += ' <span class="synthetic-badge">synthetic</span>';
       }
