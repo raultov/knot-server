@@ -501,7 +501,7 @@ Caveats:
   - **Node Interaction**: 
     - **Click**: Automatically discover and expand neighbors.
     - **Focus on Entity**: Isolate a specific entity and its deep relationship subgraph.
-    - **Back to Overview**: Return to the global entry-points view.
+    - **Back to Overview**: Return to the view of the whole repository.
   - **High-Contrast Selection**: The currently selected node is highlighted in white for maximum visibility.
   - **Performance Optimized**: Default overview mode excludes noisy child relationships (`CONTAINS`), while focused mode uses physical hierarchy edges to maintain connectivity. Nested declarations (inner classes, C# nested records/enums) are included in the default overview.
   - **Smart Tooltips**: Hover over nodes to see Fully Qualified Names (FQN), kind, file path, and line numbers.
@@ -527,7 +527,7 @@ Caveats:
   | Parameter | Type | Default | Description |
   |-----------|------|---------|-------------|
   | `entity` | String | *optional* | Name or FQN of the root entity. If omitted, returns a repository overview (including nested declarations like inner classes, C# nested records/enums). |
-  | `depth` | u32 | `2` | Traversal depth (1–5) |
+  | `depth` | u32 | `2` | Traversal depth (1–5). No effect on the overview. |
   | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` without `entity` (overview); `CALLS,REFERENCES,CONTAINS` with one | Edge types to follow. |
   | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
   | `kinds` | CSV | `classes,interfaces` | Entity categories to include: `classes`, `interfaces`, `functions`, `endpoints` (HTTP endpoints, `http_endpoint`, and HTTP client calls, `http_client_call`), `other` (turns the kind filter off). Use `relationships=ROUTES_TO&kinds=endpoints,functions` for the endpoint → handler map, and `relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions` to follow HTTP client calls to the handlers they reach. |
@@ -557,7 +557,7 @@ Caveats:
   }
   ```
 
-  **Note on Overview Mode:** When no `entity` is provided, the server identifies "entry points" (entities not contained by others) and traverses from them using the selected relationship types. Disconnected nodes are automatically pruned in focused views. With a kind filter, a call between two hidden members (e.g. methods with `kinds=classes`) is shown between their classes. A member's class is the one knot links to it with `CONTAINS`, and the call is not shown when that one is hidden by `kinds`; without that link, the one class of the repository with the member's enclosing class name. When several classes share that name, the call is not shown rather than drawn to each of them.
+  **Note on Overview Mode:** When no `entity` is provided, the server returns every entity of the repository that `kinds` selects, and the edges of the selected relationship types between them. Entities of other repositories are never included. Disconnected nodes are automatically pruned in focused views. With a kind filter, a call between two hidden members (e.g. methods with `kinds=classes`) is shown between their classes. A member's class is the one knot links to it with `CONTAINS`, and the call is not shown when that one is hidden by `kinds`; without that link, the one class of the repository with the member's enclosing class name. When several classes share that name, the call is not shown rather than drawn to each of them.
 
   **Response** (`200 OK`):
   ```json
@@ -832,6 +832,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `400` + `code -32000` | The `MCP-Protocol-Version` header names a revision the server does not support; the message lists the supported ones. `initialize` is exempt: it negotiates the revision in its body. |
 | `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The seven tools live under `tools/*`. |
 | `200` + `error.code -32602` | A supported method with params that do not fit it, e.g. `tools/call` without `params.name`. |
+| `200` + `result.isError: true`, `Invalid 'repo_name': expected …` | An argument whose type the tool's `inputSchema` does not allow, e.g. a number or `[]` for `repo_name`, or `"ten"` for `max_results`. The tool did not run. |
 | `404` on `/mcp` | `KNOT_SERVER_MCP_ENABLED=false` (the route is not mounted). |
 
 ### Statelessness — no sticky sessions required
@@ -1268,7 +1269,10 @@ KNOT_SERVER_PORT=6060 docker compose -f docker-compose.yml -f docker-compose.dev
 # Stop and delete only repos.json (keep DB volumes)
 ./down.sh --json
 
-# Stop and delete EVERYTHING (volumes + repos.json)
+# Stop and delete the cloned repositories and repos.json (keep DB volumes)
+./down.sh --repos
+
+# Stop and delete EVERYTHING (volumes + repos.json + cloned repositories)
 ./down.sh --all
 ```
 
@@ -1277,7 +1281,8 @@ KNOT_SERVER_PORT=6060 docker compose -f docker-compose.yml -f docker-compose.dev
 | *(none)* | Stop containers, preserve all data |
 | `--clean` / `-c` | Also delete this stack's Docker volumes (Qdrant, Neo4j, workspace, fastembed cache) |
 | `--json` / `-j` | Also delete `~/.knot/repos/repos.json` (repository registry) |
-| `--all` / `-a` | Delete volumes AND repos.json |
+| `--repos` / `-r` | Also delete everything else in `~/.knot/repos/`: the cloned repositories and `repos.json`. Only `.knot/` and `fastembed_cache/` are kept |
+| `--all` / `-a` | All of the above (`-c -j -r`): volumes, `repos.json` and the cloned repositories |
 
 ---
 

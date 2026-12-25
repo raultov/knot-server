@@ -28,7 +28,8 @@ Options
   -j, --json      Delete ~/.knot/repos/repos.json and its lock file.
                   This removes the repository registry; the server will forget
                   all registered repos.
-  -r, --repos     Delete all cloned repositories under ~/.knot/repos/.
+  -r, --repos     Delete all cloned repositories under ~/.knot/repos/, and
+                  repos.json with them.
                   The .knot/ metadata directory and fastembed_cache/ are kept.
                   You will need to re-register and re-clone repos on next start.
   -a, --all       Shorthand for -c -j -r. Full factory reset.
