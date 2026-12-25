@@ -127,23 +127,21 @@ pub fn clamp_max_targets(requested: Option<usize>) -> usize {
     )
 }
 
+/// The ids of the registered repositories.
+pub(crate) fn registered_ids(state: &AppState) -> Vec<String> {
+    let mut registry = state.registry.lock().unwrap();
+    registry.list().iter().map(|r| r.id.clone()).collect()
+}
+
 /// Snapshot the registry ids and resolve the scope. On failure, returns the
 /// unknown repository names (sorted and deduped) for the caller to render
 /// via [`unknown_repos_error`]. Shared verbatim by both cross-repo handlers
 /// so their error shape is byte-identical (CROSS_REPO_SEARCH_PLAN §4.4).
-///
-/// The registry snapshot happens inside a block that ends before the first
-/// `.await` in the caller — a `std::sync::MutexGuard` is not `Send` and
-/// would not compile across an await point.
 pub(crate) fn scope_or_error(
     state: &AppState,
     raw: Option<&str>,
 ) -> Result<ResolvedScope, Vec<String>> {
-    let known: Vec<String> = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.list().iter().map(|r| r.id.clone()).collect()
-    };
-    resolve_scope(raw, &known)
+    resolve_scope(raw, &registered_ids(state))
 }
 
 /// Render the 400 response for unknown repository names:

@@ -11,7 +11,7 @@
 #           an /mcp repo_name array scoped to two of three repositories
 # Group D — a library and a consumer that depends on it: what the overview of
 #           the consumer lists, and callers of what only the library declares,
-#           before and after the library leaves the registry
+#           before and after the library, then the consumer, leaves the registry
 # Regression guards pin the per-repo routes as unchanged.
 
 set -e
@@ -732,6 +732,7 @@ if [ ! -f "$WORKSPACE_DIR/repos.json" ]; then
     echo -e "${RED}SETUP FAILED${NC} — $WORKSPACE_DIR/repos.json not found"
     exit 1
 fi
+cp "$WORKSPACE_DIR/repos.json" "$TMP/repos-full.json"
 jq --arg id "$REPO_C_ID" --arg lib "$REPO_LIB_ID" \
     '.repositories |= map(select(.id != $id and .id != $lib))' \
     "$WORKSPACE_DIR/repos.json" > "$WORKSPACE_DIR/repos.json.g.tmp"
@@ -867,8 +868,8 @@ else
 fi
 
 # ── D3: a library out of the registry is out of the answers ──
-# knot 1.35.0 looks a name the scope does not declare up in the repositories it
-# depends on, registered or not (#94): it needs a list of the allowed ones.
+# knot looks a name the scope does not declare up in the repositories it depends
+# on (D2): only in those the server allows, the registered ones (#94).
 echo -e "\n${CYAN}D3: callers of the consumer say nothing of the unregistered library${NC}"
 for ROUTE in "${D_ROUTES[@]}" "$BASE_URL/api/callers?entity=TokenVerifier.verifyToken"; do
     D3_GOT=$(dependency_callers "$ROUTE")
@@ -876,6 +877,31 @@ for ROUTE in "${D_ROUTES[@]}" "$BASE_URL/api/callers?entity=TokenVerifier.verify
         pass "D3 — ${ROUTE#"$BASE_URL"}: no target, no caller"
     else
         fail "D3 — ${ROUTE#"$BASE_URL"}: '$D3_GOT' (expected '0 - - -')"
+    fi
+done
+
+# ── D4: a consumer out of the registry is out of the answers ──
+# The library is registered again, and its consumer no longer is.
+echo -e "\n${CYAN}D4: callers of the library say nothing of an unregistered consumer${NC}"
+kill "$SERVER_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+jq --arg id "$REPO_C_ID" --arg app "$REPO_APP_ID" \
+    '.repositories |= map(select(.id != $id and .id != $app))' \
+    "$TMP/repos-full.json" > "$WORKSPACE_DIR/repos.json"
+start_knot_server
+if ! wait_server_up 90; then
+    echo -e "${RED}SETUP FAILED${NC} — knot-server did not restart"
+    tail -50 "$SERVER_LOG"
+    exit 1
+fi
+D4_EXPECTED="1 $REPO_LIB_ID - $REPO_LIB_ID:selfCheck"
+for ROUTE in "$BASE_URL/api/repos/$REPO_LIB_ID/callers?entity=TokenVerifier.verifyToken" \
+    "$BASE_URL/api/callers?entity=TokenVerifier.verifyToken"; do
+    D4_GOT=$(dependency_callers "$ROUTE")
+    if [ "$D4_GOT" = "$D4_EXPECTED" ]; then
+        pass "D4 — ${ROUTE#"$BASE_URL"}: $D4_GOT"
+    else
+        fail "D4 — ${ROUTE#"$BASE_URL"}: '$D4_GOT' (expected '$D4_EXPECTED')"
     fi
 done
 

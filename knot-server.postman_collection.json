@@ -485,7 +485,8 @@
           "query": [
             {
               "key": "entity",
-              "value": "run_indexing_pipeline"
+              "value": "run_indexing_pipeline",
+              "description": "Name or FQN. One the repository does not declare is looked up in the registered repositories it depends on: resolution.in_dependencies_of then names this repository."
             },
             {
               "key": "max_targets",
@@ -517,7 +518,8 @@
           "query": [
             {
               "key": "q",
-              "value": "run_indexing_pipeline"
+              "value": "run_indexing_pipeline",
+              "description": "Name or FQN. One the scope does not declare is looked up in the registered repositories it depends on: resolution.in_dependencies_of then names those of the scope."
             },
             {
               "key": "repo",

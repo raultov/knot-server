@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::handlers::models::*;
 use crate::handlers::scope::{
-    ResolvedScope, clamp_max_results, clamp_max_targets, scope_fields, scope_or_error,
-    unknown_repos_error,
+    ResolvedScope, clamp_max_results, clamp_max_targets, registered_ids, scope_fields,
+    scope_or_error, unknown_repos_error,
 };
 use crate::models::AppState;
 
@@ -190,6 +190,35 @@ pub async fn search_handler(
     }
 }
 
+/// The callers of `entity_name` within `scope`, as knot answers them, from
+/// the registered repositories only, whatever the graph still holds (issue
+/// #94): those the callers are in, and those the scope depends on, where a
+/// name it does not declare is looked up.
+async fn callers_response(
+    state: &AppState,
+    entity_name: &str,
+    scope: &knot::models::RepoScope,
+    max_targets: usize,
+) -> Response {
+    let registered = registered_ids(state);
+    let options = knot::cli_tools::ReferenceOptions {
+        max_targets: Some(max_targets),
+        allowed_repos: Some(&registered),
+        ..Default::default()
+    };
+    match knot::cli_tools::run_find_callers_with(entity_name, scope, &state.graph_db, options).await
+    {
+        Ok(value) => {
+            record_callers_truncation(&value);
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Find callers failed: {e}"),
+        ),
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/repos/{id}/callers",
@@ -208,7 +237,10 @@ pub async fn search_handler(
                    `resolution.total_targets` is the true pre-truncation target count and \
                    `resolution.truncated` says whether `resolution.targets[]` (and therefore the \
                    per-bucket counts) is a sample; raise `max_targets` (default 25, max 500) for the \
-                   full set.",
+                   full set. An entity the repository does not declare is looked up in the registered \
+                   repositories it depends on, up to three levels away: `resolution.targets[]` then \
+                   belongs to them, only the references made from this repository are listed, and \
+                   `resolution.in_dependencies_of` names it.",
 )]
 #[tracing::instrument(
     name = "callers",
@@ -245,24 +277,13 @@ pub async fn callers_handler(
         return response;
     }
 
-    match knot::cli_tools::run_find_callers(
+    callers_response(
+        &state,
         entity_name,
         &knot::models::RepoScope::One(id.clone()),
-        &state.graph_db,
-        Some(max_targets),
-        None,
+        max_targets,
     )
     .await
-    {
-        Ok(value) => {
-            record_callers_truncation(&value);
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Find callers failed: {e}"),
-        ),
-    }
 }
 
 #[utoipa::path(
@@ -386,6 +407,9 @@ pub async fn search_all_handler(
                    `resolution.targets[]` is labeled too. `resolution.total_targets` is the true \
                    pre-truncation target count and `resolution.truncated` says whether the bucket \
                    counts are a sample; raise `max_targets` (default 25, max 500) for the full set. \
+                   An entity no repository of the scope declares is looked up in the registered ones \
+                   they depend on, up to three levels away: only the references made from the scope \
+                   are listed, and `resolution.in_dependencies_of` names its repositories. \
                    There is no `max_results` here.",
 )]
 #[tracing::instrument(
@@ -433,24 +457,7 @@ pub async fn callers_all_handler(
     let max_targets = clamp_max_targets(params.max_targets);
     span.record("max_targets", max_targets);
 
-    match knot::cli_tools::run_find_callers(
-        entity_name,
-        &scope,
-        &state.graph_db,
-        Some(max_targets),
-        None,
-    )
-    .await
-    {
-        Ok(value) => {
-            record_callers_truncation(&value);
-            (StatusCode::OK, Json(value)).into_response()
-        }
-        Err(e) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Find callers failed: {e}"),
-        ),
-    }
+    callers_response(&state, entity_name, &scope, max_targets).await
 }
 
 #[utoipa::path(
