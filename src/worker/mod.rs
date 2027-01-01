@@ -171,6 +171,10 @@ pub async fn worker_loop(
         let result = process_repository(&repo, &state, &job)
             .instrument(job_span.clone())
             .await;
+        if matches!(result, Ok(JobOutcome::Deferred)) {
+            job_span.record("result", "deferred");
+            continue;
+        }
         let ok = result.is_ok();
         job_span.record("result", if ok { "ok" } else { "err" });
         if let Err(e) = &result {
@@ -870,11 +874,18 @@ async fn remove_deleted_repository(
     }
 }
 
+#[derive(Debug)]
+enum JobOutcome {
+    Completed,
+    /// The repository lock was busy. The job hasn't run yet.
+    Deferred,
+}
+
 async fn process_repository(
     repo: &RepoEntry,
     state: &Arc<crate::models::AppState>,
     job: &IndexJob,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<JobOutcome> {
     // 0. Every step below may wipe the local directory (issues #34, #37).
     crate::models::validate_repo_dir(&state.workspace_dir, repo)
         .map_err(|reason| refusal(repo, &reason))?;
@@ -882,7 +893,7 @@ async fn process_repository(
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
     let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await? else {
-        return Ok(());
+        return Ok(JobOutcome::Deferred);
     };
     // A repository deleted before the lock was taken is not fetched at all.
     let result = if deleted_meanwhile(state, &repo.id) {
@@ -894,9 +905,9 @@ async fn process_repository(
     // its pipeline kept writing after the DELETE cleaned up (issue #52).
     if deleted_meanwhile(state, &repo.id) {
         remove_deleted_repository(state, repo, &lock_path, result.err()).await;
-        return Ok(());
+        return Ok(JobOutcome::Completed);
     }
-    result
+    result.map(|()| JobOutcome::Completed)
 }
 
 /// The steps of a job that run under the repository lock.
@@ -2401,6 +2412,37 @@ mod tests {
         let entry = registry_entry(&state, "broken");
         assert_eq!(entry.status, RepoStatus::Error);
         assert_eq!(entry.last_error.as_deref(), Some("source unreachable"));
+    }
+
+    /// Issue #134: lock contention puts the job back in the queue. Neither
+    /// its count nor its duration belongs to an indexing attempt yet.
+    #[tokio::test(start_paused = true)]
+    async fn test_worker_does_not_count_a_deferred_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (state, mut rx) = create_test_state_with_rx(&workspace).await;
+        let repo = make_test_repo("alpha", &workspace.join("alpha"), RepoStatus::Queued);
+        state.registry.lock().unwrap().add_or_replace(repo).unwrap();
+        let _held = acquire_file_lock(&repo_lock_path(&workspace, "alpha")).unwrap();
+        state.job_tx.try_send(pull("alpha")).unwrap();
+        rx.close(); // Drain just this attempt.
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        worker_loop(rx, state.clone()).await;
+
+        assert_eq!(registry_entry(&state, "alpha").status, RepoStatus::Queued);
+        let metrics = recorder.snapshotter().snapshot().into_hashmap();
+        for key in metrics.keys() {
+            assert!(
+                !matches!(
+                    key.key().name(),
+                    "knot_indexing_jobs_total" | "knot_indexing_duration_seconds"
+                ),
+                "recorded {key:?} before the job ran"
+            );
+        }
     }
 
     /// Issue #43: a job whose repository lock another process holds goes
