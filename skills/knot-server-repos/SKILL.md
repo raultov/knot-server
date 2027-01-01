@@ -209,6 +209,7 @@ Read `last_error` first. Common causes:
 | `cannot read the checkout` | The workspace's storage failed, or the checkout is damaged. A previously indexed repo keeps its index. Sync again, and if that fails too, re-register the repository to clone it again. |
 | `cannot lock` | The server cannot write `<workspace>/.locks/` (permissions, storage), or the name of the lock file is too long: then delete the repository and register it from a directory with a shorter name. |
 | `local source path ... does not exist` | The local path was moved or is not mounted in the container. |
+| `panicked` | A bug, in knot as a rule, with the source of this repository; the jobs of the others go on. The server's stderr (`docker logs`) tells where: report it in https://github.com/raultov/knot/issues, and sync again with a version that fixes it. |
 | an embedding model / dimension mismatch | The index was built with another model; see the `knot-server-ops` skill. |
 
 After fixing the cause, run a sync (same configuration) or re-register (new URL,

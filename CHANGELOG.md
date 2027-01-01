@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [Unreleased]
+
+### Changed
+- **knot 1.41.1**, from 1.40.0 ([#135](https://github.com/raultov/knot-server/issues/135); release notes of [1.41.0](https://github.com/raultov/knot/releases/tag/v1.41.0) and [1.41.1](https://github.com/raultov/knot/releases/tag/v1.41.1)):
+  - With the default settings, indexing takes 0.3 of the time, and 1.3 to 1.4 GiB of memory instead of 8 to 10. The embedding model runs at most 16 entities at a time, those of like length together (knot#306), and gives the same vectors. Medians of five clean syncs on 4 cores: 85 s → 26 s for the `src/` of this repository, 144 s → 42 s for moshi and 139 s → 44 s for FluentValidation. With the settings that the README gave for little memory (`2`/`16`/`1`), memory and time stay as they were, but for moshi, which takes 10% longer with 3% more entities.
+  - More consumers are linked to their libraries: to a Gradle build in Kotlin (`build.gradle.kts`, knot#309), to one whose `group` is in `gradle.properties` alone (knot#310), through the version catalog `gradle/libs.versions.toml`, and to a module of a Maven, Gradle, npm, Cargo or NuGet repository (knot#296), such as `nacos-client` of Nacos.
+  - A dependency that only a test fixture or an example declares is no longer one of the repository (knot#311): `/deps` and `/graph/repos` leave it out, and `list_repo_dependencies` names it in a line of its own. A repository of examples alone keeps theirs. The calls of the fixture into the library are still linked, so `POST /api/sync/outdated` still rebuilds the library first.
+  - Rust: a plain sync follows the edit of an `impl` block (knot#308) or of a `pub use` (knot#303) in the files that use it. A call of `main.rs` to its own function no longer goes to the one of `lib.rs` with its name (knot#297).
+  - C#: a constant named in a pattern (`x is Limit`) has its reference (knot#307), and a `using static` inside a namespace is read from there (knot#298).
+  - Search finds an identifier as the query writes it, beside other words: `HTTPServer2`, `refund_order` (knot#299). It looks for the fifth word by name too (knot#300).
+
+  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
+- The `remedy` of an empty `/deps` says that the dependencies of tests, fixtures and examples do not count, and names `build.gradle.kts` among the manifests.
+
+### Fixed
+- **A panic of knot on one repository stopped the indexing of all of them.** It ended the worker of the node: the other repositories stayed `pending` or `queued`, also after a restart, which met the same source again. It ends the job of its repository alone now: it goes to `error`, with the message in `last_error`, and the jobs of the others go on. One C# file was enough, with an alias of a type that its outer type does not declare, as when a generator writes the rest of it, and a call on it (`using Deep = Qa.Outer.Missing.Deep;`, `Deep.Make().Go()`). knot 1.41.1 indexes that file.
+- **A sync that found the lock of its repository held was counted and timed as an ok job before it had run** ([#134](https://github.com/raultov/knot-server/issues/134)), and again once it ran. `knot_indexing_jobs_total` and `knot_indexing_duration_seconds` get it once, when it has run: the extra samples, of a tenth of a second, lowered the P95 of the durations. In the traces, the span of a job that waits has `result="deferred"`. Fixed by [@Pybsama](https://github.com/Pybsama) in [#136](https://github.com/raultov/knot-server/pull/136).
+- **The settings that the README gave for little memory took more than the 1 GiB it promised.** With `KNOT_SERVER_BATCH_SIZE=16` the server takes 1.3 GiB while it indexes, in 0.28.6 too, so a Pod of the Kubernetes example, limited to 1 GiB, was killed. They have `4` now, which takes 0.7 GiB at most in the repositories measured. A batch of 16 to 64 no longer saves memory against the default of 128, and is slower: the README has the figures.
+- **An `.ignore` file above the workspace, such as `~/.ignore`, left files of the repositories out of the index** (knot 1.41.0, knot#295). The next sync brings them back.
+
+### Tests
+- Unit: a file that an exception brings back inside a re-included directory of a local source ([#133](https://github.com/raultov/knot-server/pull/133), by [@Pybsama](https://github.com/Pybsama)).
+- E2e: metrics Test F covers the job of #134. Index updates Test BT covers the Gradle builds and the modules, BU the dependencies of fixtures and examples, BX their place in the plan of a rebuild, BV the Rust calls, and BW the C# patterns and the alias. Lifecycle Test W has an `.ignore` above the workspace.
+
 ## [0.28.6] - 2026-12-31
 
 ### Changed

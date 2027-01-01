@@ -7,8 +7,8 @@
 
 See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
-> ⚠️ **Upgrading to v0.28.6 (knot 1.40.0) — classes that several modules declare, C#, and constants in Java and Kotlin routes.**
-> - Upgrade every node of a cluster first: one still on 0.28.5 writes the old edges and routes.
+> ⚠️ **Upgrading to v0.29.0 (knot 1.41.1) — Gradle, C#, Rust, and dependencies on a module.**
+> - Upgrade every node of a cluster first: one still on 0.28.6 writes the old edges.
 >   Then clean-sync the outdated repositories, on a node running with
 >   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
 >   again.
@@ -20,23 +20,27 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   ```
 > - One that the plan gives as `skipped` for another `reason` than being up to date is still
 >   outdated: if others depend on it, register it again before you start. Once the run has ended, look
->   at the `failed` and `blocked` ones.
+>   at the `failed` and `blocked` ones, and clean-sync the consumers in
+>   [`possible_follow_ups`](#clean-sync-every-outdated-repository): this version finds libraries that
+>   the order of the run could not know.
 > - To rebuild less, choose the ids by hand:
->   - every repository with C#: [`extensions`](#clean-sync-every-outdated-repository) in the plan
->     tells which have it;
->   - one with several modules in Java, Kotlin or Groovy, if two of them declare a class of the same
->     package and name. In the usual layout, this lists them:
->     `git ls-files '*.java' '*.kt' '*.groovy' | sed -n 's,.*src/[^/]*/[^/]*/,,p' | sort | uniq -d`;
->   - one in Java or Kotlin whose routes or HTTP clients are built from constants
->     (`@GetMapping(Paths.ITEMS)`).
+>   - every repository with a Gradle build, and every one in C# or Rust:
+>     [`extensions`](#clean-sync-every-outdated-repository) in the plan tells which they are. Add one
+>     that got its first Gradle build after its last index;
+>   - one that calls into a module of another repository (Maven, Gradle, npm, Cargo or NuGet), such
+>     as `nacos-client` of Nacos, after that one;
+>   - one in Java with a class of its own named like one it takes from a library through
+>     `import static` (`Assert` beside `org.junit.Assert.*`);
+>   - one that declares a name of more than 2,000 bytes.
 >
->   One that skipped the rebuild of v0.28.5 or of an earlier version still needs it: the note of
->   v0.28.5 is in its [README](https://github.com/raultov/knot-server/blob/v0.28.5/README.md), which
+>   One that skipped the rebuild of v0.28.6 or of an earlier version still needs it: the note of
+>   v0.28.6 is in its [README](https://github.com/raultov/knot-server/blob/v0.28.6/README.md), which
 >   links to the earlier ones.
-> - Some callers go, and that is right: they were calls to the class of the same name in another
->   module.
-> - `file:///srv/my%20app` now names `/srv/my app`. If the name of a directory has the `%20` itself,
->   register it again by its path.
+> - Some dependencies go from `/deps` and `/graph/repos`, and that is right: only a test fixture or
+>   an example declares them.
+> - If you set `KNOT_SERVER_BATCH_SIZE` from `16` to `64` to save memory, as this README advised, set
+>   it to `4`, or remove it: those values [no longer save any](#batch-size-memory-and-time), and are
+>   slower than the default.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -203,7 +207,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
 - **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository. Both endpoints return, for each repository:
   - `url`: the URL as it was registered, with `***` for any credentials in it;
   - `has_webhook_secret`: whether a webhook secret is configured (the secret itself is never returned);
-  - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
+  - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds. One that says `panicked` is a bug, of knot as a rule, and the server's stderr tells where; the jobs of the other repositories go on;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
   - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.28.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
@@ -323,18 +327,21 @@ with its `state`:
 To rebuild only the repositories an upgrade note concerns, pick their ids from the plan.
 `extensions` counts the files of the last index by extension, such as `{"java": 120, "ts": 34}`,
 or is `null` when unknown: the repository is not `indexed`, a job is queued or running, or its
-saved state cannot be read. This gives the ids of those that hold C#, or may:
+saved state cannot be read. This gives the ids of those with a Gradle build or in C# or Rust, or
+that may be:
 
 ```bash
 curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq -r '
   [.repositories[] | select(.state != "skipped")
-   | select(.extensions == null or any(.extensions | keys[]; IN("cs"))) | .id] | join(",")'
+   | select(.extensions == null or any(.extensions | keys[]; IN("cs", "gradle", "kts", "rs"))) | .id]
+  | join(",")'
 ```
 
 - The counts are those of the last index, not of the source now. Extensions are in lower case, and
   files without one, or that this knot version did not index yet, are not counted. A repository left
   out stays outdated: a later request with `repo=all` rebuilds it.
-- The order comes from the dependencies declared in the manifests (`DEPENDS_ON`), also through
+- The order comes from the dependencies declared in the manifests, those of test fixtures and
+  examples included (`DEPENDS_ON` and `FIXTURES_DEPEND_ON`), also through
   registered repositories that were not asked for. Without Neo4j to read them, it answers `503`.
   A repository the graph does not know (never indexed, or wiped by a job that did not end) goes
   first, as the library it may be.
@@ -372,7 +379,7 @@ syncs complete before rolling back.
 - **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary; `.` is the whole repository) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
 - **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. A query starting with `@` (`@CacheEvict`) resolves the name after it, and the methods an annotation or a TypeScript/JavaScript decorator is written on are listed in `references` (knot 1.30.0). Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused. An `http_calls` bucket lists the HTTP client calls (Feign, RestTemplate, WebClient, …; heuristic) that hit those endpoints. An entity the repository does not declare, such as a method of a library, is looked up in the **registered** repositories it depends on, up to three levels away and never through one that is not registered. `resolution.targets[]` then belongs to them, only the references made from `:id` are listed, and `resolution.in_dependencies_of` names it.
 - **`GET /api/repos/:id/explore?path=...`**: File anatomy inspection. Quickly see all classes, interfaces, methods, and functions in a specific file.
-- **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [{"repo_name": "lib", "depth": 2, "via": "mid"}, {"repo_name": "mid", "depth": 1, "via": null}], "diagnostics": {...} | null, "depth": {...}}`. The `dependencies` field is a flat array listing each reachable repository once on its shortest path, with `depth` (hops from the queried repository, starting at 1) and `via` (`null` for direct dependencies, or the parent repository on the shortest path for transitive ones; knot 1.32.0). In MCP `list_repo_dependencies`, transitive dependencies render nested under the repository they come through. When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with `list_repo_dependencies`. Depth clamping is surfaced explicitly in `depth`.
+- **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [{"repo_name": "lib", "depth": 2, "via": "mid"}, {"repo_name": "mid", "depth": 1, "via": null}], "diagnostics": {...} | null, "depth": {...}}`. The `dependencies` field is a flat array listing each reachable repository once on its shortest path, with `depth` (hops from the queried repository, starting at 1) and `via` (`null` for direct dependencies, or the parent repository on the shortest path for transitive ones; knot 1.32.0). In MCP `list_repo_dependencies`, transitive dependencies render nested under the repository they come through. A dependency on a module of a repository (Maven, Gradle, npm, Cargo or NuGet) is one on that repository (knot 1.41.0). One that only the tests, fixtures and examples of a repository declare is left out, and `list_repo_dependencies` names it in a line of its own; a repository of examples alone keeps theirs (knot 1.41.1). When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with `list_repo_dependencies`. Depth clamping is surfaced explicitly in `depth`.
 
 These per-repo routes, `deps` aside, answer `404` for an id that is not registered, even
 when entities of it are still in the databases (a job that ran on after a `DELETE`).
@@ -468,7 +475,7 @@ Caveats:
   | `direction` | String | `both` | `outgoing`, `incoming`, or `both`, in any letter case; anything else answers `400`. No effect on the overview. |
   | `kinds` | CSV | `classes,interfaces` | Entity categories to include: `classes`, `interfaces`, `functions`, `endpoints` (HTTP endpoints, `http_endpoint`, and HTTP client calls, `http_client_call`), `other` (turns the kind filter off). Use `relationships=ROUTES_TO&kinds=endpoints,functions` for the endpoint → handler map, and `relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions` to follow HTTP client calls to the handlers they reach. |
 
-- **`GET /api/repos/:id/graph/repos`**: Query repository-level dependency graph (DEPENDS_ON relations). Returns nodes and edges in JSON format for repository-level cross-dependency tracking.
+- **`GET /api/repos/:id/graph/repos`**: Query repository-level dependency graph (DEPENDS_ON relations). Returns nodes and edges in JSON format for repository-level cross-dependency tracking. As in `/deps`, a dependency that only tests, fixtures and examples declare is left out.
 
   | Parameter | Type | Default | Description |
   |-----------|------|---------|-------------|
@@ -1321,7 +1328,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_EMBED_MODEL` | `AllMiniLML6V2` | Embedding model used for **both** indexing and query embedding, owned by `knot`. The supported set is closed to exactly two models: `AllMiniLML6V2` (384, default) and `BGEBaseENV15` (768). The vector **dimension** and the default collection are derived from the model; changing the model requires a full re-index. |
 | `KNOT_SERVER_EMBED_DIM` | *(deprecated)* | **Deprecated.** The dimension is derived from `KNOT_EMBED_MODEL`. An agreeing value still parses and warns; a contradicting one aborts. Removed in the next major. |
 | `KNOT_SERVER_RAYON_THREADS`| *(all cores)* | Number of threads for parallel source code parsing. Reduces CPU usage when set to a low value (e.g. `2`). Must be at least `1` and at most what a Rayon pool runs (`65535` on 64-bit targets). |
-| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Lower values reduce RAM usage. Must be at least `1` and at most `576460752303423487` (knot's maximum). |
+| `KNOT_SERVER_BATCH_SIZE` | `128` | Number of code entities buffered in memory per indexing batch. Only values under `16` reduce RAM usage (see [Batch size, memory and time](#batch-size-memory-and-time)). Must be at least `1` and at most `576460752303423487` (knot's maximum). |
 | `KNOT_SERVER_INGEST_CONCURRENCY` | `4` | Number of concurrent async tasks for embedding computation and database ingestion. Lower values reduce RAM and CPU usage. Must be at least `1` and at most `2305843009213693951` (knot's maximum). |
 | `KNOT_SERVER_POLL_INTERVAL_SECS` | `3600` (1h) | How often the background scheduler and the [vector check](#-indexing--webhooks) run. The first pass runs at startup, and the interval is wall-clock time, so a suspended host does not push the next pass back. Must be at least `1`. |
 | `KNOT_SERVER_MAX_INDEX_AGE_SECS` | `86400` (24h) | Age before a repository is automatically re-indexed. A pass syncs a repository whose index reaches this age within half a poll interval, so each repository is synced on the pass nearest that age. |
@@ -1454,7 +1461,7 @@ usage during indexing. Three environment variables control resource consumption:
 | Variable | Controls | Default | Effect of lowering |
 |----------|----------|---------|-------------------|
 | `KNOT_SERVER_RAYON_THREADS` | CPU (parsing only) | all cores | Fewer parallel parsers → lower CPU while parsing, slightly slower |
-| `KNOT_SERVER_BATCH_SIZE` | RAM | `128` | Fewer entities buffered in memory → lower RAM |
+| `KNOT_SERVER_BATCH_SIZE` | RAM | `128` | Under `16`, fewer entities in the embedding model at a time → lower RAM. From `16` to `64`, slower and no less RAM |
 | `KNOT_SERVER_INGEST_CONCURRENCY` | RAM + CPU | `4` | Fewer concurrent embedding + DB writes → lower RAM and CPU |
 
 > **Embedding threads follow the CPU limit, not `KNOT_SERVER_RAYON_THREADS`.**
@@ -1470,25 +1477,50 @@ usage during indexing. Three environment variables control resource consumption:
 
 | Profile | RAYON_THREADS | BATCH_SIZE | INGEST_CONCURRENCY | Expected RAM | Expected CPU |
 |---------|---------------|------------|--------------------|--------------|--------------|
-| **Kubernetes / Low memory** | `2` | `16` | `1` | < 1 GiB | ~200% |
-| **Balanced** | `4` | `32` | `2` | ~2 GiB | ~400% |
-| **Maximum throughput** (default) | all cores | `128` | `4` | ~5 GiB | all cores |
+| **Kubernetes / Low memory** | `2` | `4` | `1` | ~0.7 GiB | ~200% |
+| **Balanced** | `4` | `128` | `2` | ~1.3 GiB | ~400% |
+| **Maximum throughput** (default) | all cores | `128` | `4` | ~1.4 GiB | all cores |
+
+### Batch size, memory and time
+
+The embedding model pads the entities it runs together to the longest of them.
+Since knot 1.41.0 it runs at most 16 at a time, and a batch of 128 is sorted by
+length first, so that little of its work is padding. A batch of 16 to 64 gains
+less from the sort or nothing, and takes as much memory. Only under `16` does
+the model run fewer entities at a time, which takes less.
+
+Clean syncs of 1,731 entities by knot-server 0.29.0 with `AllMiniLML6V2`, on 2
+cores of an AMD Ryzen 9 7950X (`KNOT_SERVER_RAYON_THREADS=2`,
+`KNOT_SERVER_INGEST_CONCURRENCY=1`):
+
+| `KNOT_SERVER_BATCH_SIZE` | Peak memory of knot-server | Time |
+|--------------------------|----------------------------|------|
+| `128` (default) | 1.2 GiB | 39 s |
+| `64` | 1.2 GiB | 46 s |
+| `32` | 1.4 GiB | 51 s |
+| `16` | 1.3 GiB | 67 s |
+| `8` | 0.8 GiB | 49 s |
+| `4` | 0.6 GiB | 39 s |
+| `1` | 0.4 GiB | 27 s |
+
+- Memory depends little on the size of the repository. With 10,085 entities in
+  529 files, the server took 1.3 GiB with a batch of `128`, 0.65 GiB with `4`
+  and 0.5 GiB with `1`.
+- Each batch is a write to both databases, which ran on the same host here.
+  With `1`, slow or remote ones can take longer than the model.
+- On 4 cores, with the other two variables at their defaults, `4` took 0.6 GiB
+  and up to 8% longer than `128`.
+- Size the container limit for the batch. With `16`, which this README advised
+  for little memory until v0.28.6, a container limited to 1 GiB is killed as
+  soon as it indexes.
 
 ### Measured on a small shared host
 
 knot-server 0.9.8 with `AllMiniLML6V2` on a 4-core Intel Celeron J3455 with
 7.6 GiB of RAM shared with other services (`cpus: 3`,
-`KNOT_SERVER_RAYON_THREADS=3`, `KNOT_SERVER_INGEST_CONCURRENCY=4`):
+`KNOT_SERVER_RAYON_THREADS=3`, `KNOT_SERVER_BATCH_SIZE=32`,
+`KNOT_SERVER_INGEST_CONCURRENCY=4`) indexed ~3 entities/s:
 
-| `KNOT_SERVER_BATCH_SIZE` | knot-server memory while indexing | Throughput |
-|--------------------------|-----------------------------------|------------|
-| `128` (default) | ~2.3 GiB | ~4.9 entities/s |
-| `32` | ~0.85–0.93 GiB | ~3 entities/s |
-
-- `KNOT_SERVER_BATCH_SIZE` is the main memory lever: it is also the embedding
-  batch size, and the memory of the embedding model grows with it. Memory
-  depends little on the size of the repository (840 MiB for 80 files, 930 MiB
-  for 405 files at batch size 32), so size the container limit for the batch.
 - Indexing runs one repository at a time, so registering many repositories at
   once queues them instead of multiplying the load. The queue survives a
   restart: unfinished repositories are re-enqueued on startup, a registration
@@ -1516,7 +1548,7 @@ knot-server 0.9.8 with `AllMiniLML6V2` on a 4-core Intel Celeron J3455 with
     cpu_shares: 32
     environment:
       - KNOT_SERVER_RAYON_THREADS=2
-      - KNOT_SERVER_BATCH_SIZE=32
+      - KNOT_SERVER_BATCH_SIZE=4
   neo4j:
     mem_limit: 1536m
     cpus: 1
@@ -1542,7 +1574,7 @@ databases off the network.
 docker run --network host \
   -v ${HOME}/.ssh:/tmp/ssh_keys:ro \
   -e KNOT_SERVER_RAYON_THREADS=2 \
-  -e KNOT_SERVER_BATCH_SIZE=16 \
+  -e KNOT_SERVER_BATCH_SIZE=4 \
   -e KNOT_SERVER_INGEST_CONCURRENCY=1 \
   raultov/knot-server:latest \
   --neo4j-password <your-password> \
@@ -1564,7 +1596,7 @@ services:
       - KNOT_SERVER_NEO4J_USER=neo4j
       - KNOT_NEO4J_PASSWORD=knotsecret
       - KNOT_SERVER_RAYON_THREADS=2
-      - KNOT_SERVER_BATCH_SIZE=16
+      - KNOT_SERVER_BATCH_SIZE=4
       - KNOT_SERVER_INGEST_CONCURRENCY=1
     volumes:
       - knot_workspace:/var/lib/knot/repos
@@ -1854,7 +1886,7 @@ services:
       - KNOT_NEO4J_PASSWORD=your-secure-password
       # Performance tuning (see Performance Tuning section)
       # - KNOT_SERVER_RAYON_THREADS=2
-      # - KNOT_SERVER_BATCH_SIZE=16
+      # - KNOT_SERVER_BATCH_SIZE=4
       # - KNOT_SERVER_INGEST_CONCURRENCY=1
     volumes:
       - knot_shared_workspace:/var/lib/knot/repos
@@ -1948,7 +1980,7 @@ spec:
             - name: KNOT_SERVER_RAYON_THREADS
               value: "2"
             - name: KNOT_SERVER_BATCH_SIZE
-              value: "16"
+              value: "4"
             - name: KNOT_SERVER_INGEST_CONCURRENCY
               value: "1"
           resources:
