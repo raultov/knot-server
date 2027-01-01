@@ -69,6 +69,16 @@
 #      to an optional npm dependency, and to a Gradle project with a task that
 #      has a group of its own. A Maven plugin without a groupId is one of
 #      org.apache.maven.plugins (knot 1.39.2, #125).
+#  BT. A consumer is linked, over REST and /mcp, through its version catalog to
+#      a Gradle build in Kotlin whose group is in gradle.properties, with its
+#      call, and to a module of a Maven library. A plain sync after an edit of
+#      gradle.properties alone moves the link to the consumer of the new group
+#      (knot 1.41.0 and 1.41.1, knot#296, knot#309, knot#310, #135).
+#  BU. A dependency that only a test fixture declares is in no /deps and in no
+#      /graph/repos, also through another repository, and /deps does not advise
+#      to index again. /mcp names it in a line of its own, the call of the
+#      fixture has its edge, and a repository of examples alone keeps their
+#      dependencies (knot 1.41.1, knot#311, #135).
 #  AN. A file deleted by one sync and restored by a later one gets back the
 #      CALLS of the unchanged file that uses it (knot 1.33.0, knot#182).
 #  AV. A TypeScript function exported as default and imported under another
@@ -94,6 +104,14 @@
 #      subclass of a partial class still overrides that of the superclass,
 #      which another part than the first names, once a sync indexes the
 #      subclass alone (knot 1.40.0, #132).
+#  BV. A Rust call on a value whose type comes to implement another trait goes
+#      to that one's method after a plain sync, and a call of main.rs to its
+#      own function is not one to that of lib.rs (knot 1.41.0 and 1.41.1,
+#      knot#297, knot#308, #135).
+#  BW. A C# constant named in a pattern has its reference, a repository with an
+#      alias of a type that nothing declares is indexed, and a using static
+#      inside a namespace is read from there (knot 1.41.0 and 1.41.1,
+#      knot#298, knot#307, #135).
 #  BE. In Python, a decorator read from an object is not a call to a function
 #      of that name, calls on the `as` name of a `with` and on what a method
 #      annotated Self returns have their caller, a function keeps its imports
@@ -102,6 +120,8 @@
 #  BF. On the server of AW, a run that rebuilds a consumer before a library it
 #      is newly linked to names both, and the consumer's missing call is back
 #      after a clean sync of it (#121). The run of AW names none.
+#  BX. On the server of AW, a dry run gives a library before the repository
+#      whose fixture alone depends on it, which /deps leaves out (#135).
 #  AY. On the server of AW, a dry run gives the file extensions of each
 #      repository, a file without declarations included, and starts nothing
 #      (#104).
@@ -855,7 +875,7 @@ if [ "$(register_repo "$FIXTURE_DIR/depschain-lib")" = depschain-lib ] && wait_i
         = "0|reverse|no_declaring_consumers" \
         "REST reverse empty deps carries no_declaring_consumers diagnostics"
     AM_EMPTY_REV_MCP=$(mcp_list_deps_text depschain-app 2 true)
-    if grep -qF "no indexed repository declares it" <<< "$AM_EMPTY_REV_MCP"; then
+    if grep -qF "no indexed repository declares a build dependency on it or on a module of it" <<< "$AM_EMPTY_REV_MCP"; then
         pass "MCP reverse empty deps explains no declaring consumers"
     else
         fail "MCP reverse empty deps explains no declaring consumers (got: $AM_EMPTY_REV_MCP)"
@@ -958,6 +978,97 @@ if [ "$BH_INDEXED" = true ]; then
         = org.apache.maven.plugins:maven-surefire-plugin:3.2.5 "the plugin without a groupId is one of Maven's own"
 else
     fail "the libraries and the consumer are indexed"
+fi
+
+# ── Test BT: Gradle builds in Kotlin, and a module of a library (knot 1.41.0 and 1.41.1, knot#296, knot#309, knot#310, #135) ──
+echo -e "\n${CYAN}Test BT: a consumer is linked through a version catalog to a Gradle build in Kotlin and to a module of a library${NC}"
+# The libraries. The first has its group in gradle.properties alone.
+bd_file btlib/settings.gradle.kts 'rootProject.name = "btlib"'
+bd_file btlib/build.gradle.kts 'plugins { `java-library` }'
+bd_file btlib/gradle.properties 'group=com.bt' 'version=1.0'
+bd_file btlib/src/main/java/bt/Greeter.java 'package bt; public class Greeter { public static int greet() { return 1; } }'
+bd_file btmods/pom.xml '<project><modelVersion>4.0.0</modelVersion><groupId>com.bt</groupId><artifactId>btmods</artifactId>' \
+    '<version>1.0</version><packaging>pom</packaging><modules><module>client</module></modules></project>'
+bd_file btmods/client/pom.xml '<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.bt</groupId>' \
+    '<artifactId>btmods</artifactId><version>1.0</version></parent><artifactId>client</artifactId></project>'
+# The consumer, and that of the group the library gets below.
+bd_file btshop/gradle/libs.versions.toml '[versions]' 'bt = "1.0"' '' '[libraries]' \
+    'bt-lib = { module = "com.bt:btlib", version.ref = "bt" }' 'bt-client = "com.bt:client:1.0"'
+bd_file btshop/build.gradle.kts 'group = "com.btshop"' '' 'dependencies {' '    implementation(libs.bt.lib)' \
+    '    implementation(libs.bt.client)' '}'
+bd_file btshop/src/main/java/shop/Main.java 'package shop; import bt.Greeter; public class Main { int run() { return Greeter.greet(); } }'
+bd_file btnext/build.gradle.kts 'dependencies {' '    implementation("com.bt.next:btlib:1.0")' '}'
+BT_INDEXED=true
+for BT_REPO in btlib btmods btshop btnext; do
+    register_repo "$FIXTURE_DIR/$BT_REPO" > /dev/null && wait_indexed "$BT_REPO" || BT_INDEXED=false
+done
+if [ "$BT_INDEXED" = true ]; then
+    expect "$(bd_deps btshop)" = btlib,btmods "the consumer depends on both libraries of its catalog"
+    for BT_REPO in btlib btmods; do
+        expect "$(bd_deps "$BT_REPO" '&reverse=true')" = btshop "$BT_REPO has its consumer"
+    done
+    expect "$(mcp_list_deps_text btshop 1 false | grep -o 'bt[a-z]*' | grep -v btshop | sort -u | paste -sd,)" \
+        = btlib,btmods "/mcp lists the same ones"
+    expect "$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=bt.Greeter.greet" |
+        jq -r '[.calls[]? | "\(.name)@\(.repo_name)"] | join(",")')" = run@btshop "the library has the consumer's call"
+    bd_file btlib/gradle.properties 'group=com.bt.next' 'version=1.0'
+    sync_and_wait btlib || fail "the sync of the library's gradle.properties completes"
+    expect "$(bd_deps btlib '&reverse=true')" = btnext "an edit of gradle.properties alone links the consumer of its new group"
+    expect "$(bd_deps btshop)" = btmods "and no longer that of the old one"
+else
+    fail "the Gradle and Maven libraries and their consumers are indexed"
+fi
+
+# ── Test BU: what only fixtures and examples depend on (knot 1.41.1, knot#311, #135) ──
+echo -e "\n${CYAN}Test BU: a dependency that only a test fixture declares is not the repository's${NC}"
+bd_file bulib/package.json '{ "name": "bu-lib", "version": "1.0.0" }'
+bd_file bulib/index.ts 'export function drawChart() {}'
+bd_file bushop/package.json '{ "name": "bu-shop", "version": "1.0.0" }'
+bd_file bushop/index.ts 'export function openShop() {}'
+bd_file bushop/tests/fixtures/site/package.json \
+    '{ "name": "site", "version": "1.0.0", "dependencies": { "bu-lib": "^1.0.0" } }'
+bd_file bushop/tests/fixtures/site/main.ts 'import { drawChart } from "bu-lib";' 'export function renderSite() { drawChart(); }'
+bd_file buapp/package.json '{ "name": "bu-app", "version": "1.0.0", "dependencies": { "bu-shop": "^1.0.0" } }'
+bd_file budemos/examples/basic/package.json \
+    '{ "name": "basic", "version": "1.0.0", "dependencies": { "bu-lib": "^1.0.0" } }'
+# bu_graph <repo>: the repositories and the edges of its /graph/repos at depth 2.
+bu_graph() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/graph/repos?depth=2" |
+        jq -r '[([.nodes[].name] | sort | join(",")), ([.edges[] | "\(.source)>\(.target)"] | sort | join(","))] | join("|")'
+}
+# bu_empty <repo> <reverse>: why its /deps is empty, and whether it advises to index again.
+bu_empty() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/deps?reverse=$2" |
+        jq -r '"\(.dependencies | length) \(.diagnostics.reason) \(.diagnostics.remedy | test("re-index"; "i"))"'
+}
+BU_INDEXED=true
+for BU_REPO in bulib bushop buapp; do
+    register_repo "$FIXTURE_DIR/$BU_REPO" > /dev/null && wait_indexed "$BU_REPO" || BU_INDEXED=false
+done
+if [ "$BU_INDEXED" = true ]; then
+    expect "$(bu_empty bushop false)" = "0 no_declared_dependencies false" "the repository of the fixture depends on nothing"
+    expect "$(bu_empty bulib true)" = "0 no_declaring_consumers false" "nothing depends on the library"
+    expect "$(curl -sf --max-time 60 "$BASE_URL/api/repos/buapp/deps?max_depth=2" |
+        jq -c '[.dependencies[] | [.repo_name, .depth]]')" = '[["bushop",1]]' \
+        "a repository that depends on that of the fixture does not get the library from it"
+    expect "$(bu_graph buapp)" = "buapp,bushop|buapp>bushop" "nor does /graph/repos show it"
+    expect "$(bu_graph bulib)" = "bulib|" "which shows nothing around the library either"
+    # shellcheck disable=SC2016 # the backquotes are knot's
+    expect "$(mcp_list_deps_text bushop 1 false | grep '^Only')" \
+        = 'Only its tests, fixtures and examples declare a build dependency on: `bulib`' "/mcp tells it in a line of its own"
+    # shellcheck disable=SC2016
+    expect "$(mcp_list_deps_text bulib 1 true | grep '^Only')" \
+        = 'Only the tests, fixtures and examples of these declare a build dependency on it: `bushop`' "in reverse too"
+    expect "$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=drawChart" |
+        jq -r '[.calls[]? | "\(.name)@\(.repo_name)"] | join(",")')" = renderSite@bushop "the library has the call of the fixture"
+    if register_repo "$FIXTURE_DIR/budemos" > /dev/null && wait_indexed budemos; then
+        expect "$(bd_deps budemos)" = bulib "a repository of examples alone depends on what they do"
+        expect "$(bu_graph bulib)" = "budemos,bulib|budemos>bulib" "and /graph/repos shows it"
+    else
+        fail "the repository of examples is indexed"
+    fi
+else
+    fail "the repository of the fixture, its library and its consumer are indexed"
 fi
 
 # ── Test AN: a deleted file restored by a later sync (knot 1.33.0, knot#182) ──
@@ -1108,6 +1219,55 @@ if [ "$(register_repo "$BR")" = csparts ] && wait_indexed csparts; then
     expect "$(br_overrides)" = "BigCart.cs>Basket.cs" "and still does once the subclass is indexed alone"
 else
     fail "the C# repository is indexed"
+fi
+
+# ── Test BV: a Rust type that changes its trait, and a binary beside its library (knot 1.41.0 and 1.41.1, knot#297, knot#308, #135) ──
+echo -e "\n${CYAN}Test BV: Rust calls follow the trait their type implements, and those of a binary stay in it${NC}"
+BV="$FIXTURE_DIR/rstraits"
+mkdir -p "$BV/src"
+printf '[package]\nname = "rstraits"\nversion = "0.1.0"\nedition = "2021"\n' > "$BV/Cargo.toml"
+printf 'pub mod ops;\npub mod run;\npub mod store;\n\npub fn setup() {}\n' > "$BV/src/lib.rs"
+printf 'fn setup() {}\n\nfn main() {\n    setup();\n}\n' > "$BV/src/main.rs"
+printf 'pub trait Load {\n    fn fetch(&self) {}\n}\n\npub trait Save {\n    fn fetch(&self) {}\n}\n' > "$BV/src/ops.rs"
+# It names neither the type of its value nor the trait.
+printf 'use crate::ops::*;\n\npub fn run() {\n    let disk = crate::store::open();\n    disk.fetch();\n}\n' > "$BV/src/run.rs"
+bv_disk() {
+    printf 'pub struct Disk;\n\npub fn open() -> Disk {\n    Disk\n}\n\nimpl crate::ops::%s for Disk {}\n' "$1" > "$BV/src/store.rs"
+}
+bv_disk Load
+if [ "$(register_repo "$BV")" = rstraits ] && wait_indexed rstraits; then
+    expect "$(calls_to rstraits fetch)" = "run>src/ops.rs:2" "the call goes to Load::fetch"
+    expect "$(calls_to rstraits setup)" = "main>src/main.rs:1" "that of the binary goes to its own function, not to the library's"
+    bv_disk Save
+    sync_and_wait rstraits || fail "the sync of the impl block completes"
+    expect "$(calls_to rstraits fetch)" = "run>src/ops.rs:6" "a plain sync takes the call to Save::fetch once the type implements Save"
+else
+    fail "the Rust repository is indexed"
+fi
+
+# ── Test BW: C# constants in patterns, an alias of a type that is not there, a using static in a namespace (knot 1.41.0 and 1.41.1, knot#298, knot#307, #135) ──
+echo -e "\n${CYAN}Test BW: a C# constant in a pattern has its reference, and an alias of an undeclared type stops nothing${NC}"
+BW="$FIXTURE_DIR/cspatterns"
+mkdir -p "$BW"
+printf 'namespace Qa.Shared;\npublic static class Limits { public const int Limit = 5; }\n' > "$BW/Limits.cs"
+printf 'namespace Qa.Billing;\npublic class Limit { }\n' > "$BW/Billing.cs"
+printf 'using static Qa.Shared.Limits;\nnamespace Qa.App;\npublic class Gate { public bool Full(int n) { return n is Limit; } }\n' > "$BW/Gate.cs"
+printf 'namespace Qa;\npublic partial class Outer { }\n' > "$BW/Outer.cs"
+printf 'using Deep = Qa.Outer.Missing.Deep;\nnamespace Qa.App;\npublic class Diver { public void Dive() { Deep.Make().Go(); } }\n' > "$BW/Diver.cs"
+for PART in Other Qa.Orders; do
+    printf 'namespace %s.Topology;\npublic static class Helpers { public static void Link() { } }\n' "$PART" > "$BW/$PART.cs"
+done
+printf 'namespace Qa.Orders.Setup;\n\nusing static Topology.Helpers;\n\npublic class Wiring { public void Wire() { Link(); } }\n' > "$BW/Wiring.cs"
+bw_references() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/cspatterns/callers?entity=$1" | jq -r '"[" + ([.references[]?.name] | sort | join(",")) + "]"'
+}
+if [ "$(register_repo "$BW")" = cspatterns ] && wait_indexed cspatterns; then
+    pass "the repository with the alias is indexed"
+    expect "$(bw_references Qa.Shared.Limits.Limit)" = "[Full,Gate]" "the constant has the references of the pattern's method and class"
+    expect "$(bw_references Qa.Billing.Limit)" = "[]" "and the class of its name has none"
+    expect "$(calls_to cspatterns Link)" = "Wire>Qa.Orders.cs:2" "a using static is read from its namespace"
+else
+    fail "the repository with the alias is indexed"
 fi
 
 # ── Test BE: what a Python call is made on (knot 1.39.1, knot#262, knot#267 to knot#269, #120) ──
@@ -1278,6 +1438,22 @@ if start_side_server $((SERVER_PORT + 15)) "$FIXTURE_DIR" "$AW_WS" "$SUITE_DIR/s
     wait_indexed bfapp "$BEFORE" || fail "the clean sync of the consumer completes"
     expect "$(aw_callers NewLib.libNew)" = appRun@bfapp "a clean sync of the consumer brings it back"
 
+    # ── Test BX: a library that only fixtures depend on (#135) ──
+    echo -e "\n${CYAN}Test BX: a dry run gives a library before the repository whose fixture calls it${NC}"
+    aw_tree bxapp '' 'package bx.app; public class Plain { public int plainRun() { return 1; } }'
+    bd_file bxapp/tests/fixtures/site/pom.xml '<project><modelVersion>4.0.0</modelVersion><groupId>com.aw</groupId>' \
+        '<artifactId>site</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.aw</groupId>' \
+        '<artifactId>bxlib</artifactId><version>1.0.0</version></dependency></dependencies></project>'
+    aw_tree bxlib '' 'package bx.lib; public class Kit { public static int kitRun() { return 1; } }'
+    for BX_REPO in bxapp bxlib; do
+        register_repo "$FIXTURE_DIR/$BX_REPO" > /dev/null
+        wait_indexed "$BX_REPO" || fail "$BX_REPO is indexed"
+        set_rebuild_version "$BX_REPO" 1.0.0 "$AW_WS"
+    done
+    expect "$(bd_deps bxlib '&reverse=true')." = . "/deps gives the library no consumer"
+    expect "$(curl -s -X POST "$BASE_URL/api/sync/outdated?repo=bxapp,bxlib&dry_run=true" | aw_states)" \
+        = "bxlib:waiting bxapp:waiting" "the plan puts the library first"
+
     # ── Test AY: the file extensions of each repository in a dry run (#104) ──
     echo -e "\n${CYAN}Test AY: a dry run gives the file extensions of each repository${NC}"
     mkdir -p "$FIXTURE_DIR/aymixed/web" "$FIXTURE_DIR/ayjava"
@@ -1322,6 +1498,8 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
   - A renamed, inherited or commented dependency links a consumer to the right repository, or to none
   - So does one written with an expression, for some targets or as optional, or on a Gradle project with a task
+  - So does one from a version catalog, on a Gradle build in Kotlin or on a module, and it follows gradle.properties
+  - A dependency that only fixtures declare is left out, and that of a repository of examples is not
   - A file restored by a later sync gets its unchanged callers back
   - A TypeScript call goes to the method of the value it is made on
   - A call or a type is not bound to a homonym of another language or object
@@ -1329,8 +1507,11 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Methods of a file with the same name keep their callers when they change places
   - A call goes to the class of its own module, not to that of another with its name
   - A C# using is read from its namespace, and every part of a partial class counts
+  - Rust calls follow the trait a type implements, and a binary calls its own functions
+  - A C# constant in a pattern has its reference, and an alias of an undeclared type stops no run
   - Python calls go to what a decorator, a with, a Self method or a local import names
   - One request clean-syncs the outdated repositories, libraries before their consumers
   - A run names the consumers it rebuilt before a library newly linked to them
+  - A dry run gives a library before a repository whose fixtures alone call it
   - A dry run gives the file extensions of each repository
 VALIDATED

@@ -99,7 +99,8 @@
 #      file paths are repo-relative and explore finds them (#42), and a blank
 #      webhook secret left in its registry by an earlier version counts as
 #      none (#38). The .gitignore of that source leaves out no file of another
-#      repository, registered or synced (#128).
+#      repository, registered or synced (#128), nor does its .ignore one of a
+#      clone (knot 1.41.0, knot#295, #135).
 #   X. A third server, whose KNOT_WORKSPACE_DIR is reached through a symlink:
 #      file paths are repo-relative and explore finds them (#42).
 #   Z. A fourth server: a file nested 20,000 levels deep is skipped with a
@@ -1132,6 +1133,14 @@ if start_side_server $((SERVER_PORT + 2)) "$HOLDER" ws "$SUITE_DIR/side-holder.l
         printf '\n\ndef guest_edit():\n    return 2\n' >> "$FIXTURE_DIR/guest/lib/util.py"
         sync_and_wait guest || fail "#128: a sync of it completes"
         expect "$(neo4j_entity_count guest guest_edit)" = 1 "#128: nor in a sync"
+        printf 'lib/\n' > "$HOLDER/.ignore"
+        (cd "$FIXTURE_DIR/guest" && git add -A && $GIT commit -qm lib)
+        git clone -q --bare "$FIXTURE_DIR/guest" "$FIXTURE_DIR/guestclone.git"
+        if [ "$(register_repo "$FIXTURE_DIR/guestclone.git")" = guestclone ] && wait_indexed guestclone; then
+            expect "$(neo4j_entity_count guestclone guest_lib)" = 1 "#135: nor does its .ignore one of a clone"
+        else
+            fail "#135: a clone in the workspace inside another repository is indexed"
+        fi
     else
         fail "#128: a repository in the workspace inside another one is indexed"
     fi
