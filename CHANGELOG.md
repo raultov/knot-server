@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.29.0] - 2027-01-01
 
 ### Changed
 - **knot 1.41.1**, from 1.40.0 ([#135](https://github.com/raultov/knot-server/issues/135); release notes of [1.41.0](https://github.com/raultov/knot/releases/tag/v1.41.0) and [1.41.1](https://github.com/raultov/knot/releases/tag/v1.41.1)):
