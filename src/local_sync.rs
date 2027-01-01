@@ -317,7 +317,7 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
 /// each sync removes it.
 ///
 /// Without a repository above, the indexer reads no ignore file from outside
-/// the mirror. A `.git` would have it read the `.ignore` files there.
+/// the mirror, which then needs none.
 fn set_apart(dst: &Path) -> anyhow::Result<()> {
     let mirror = fs::canonicalize(dst)?;
     let is_repository = |dir: &Path| dir.join(".git").exists() || dir.join(".jj").exists();
@@ -1949,9 +1949,10 @@ mod tests {
     }
 
     /// Issue #128: the `.gitignore` of a repository that holds the workspace
-    /// leaves no file of a mirror out of the index, and those of the source
-    /// still apply. Each sync keeps it so, and a workspace that no repository
-    /// holds gets a mirror without a `.git`.
+    /// leaves no file of a mirror out of the index, nor does its `.ignore`
+    /// (knot#295), and those of the source still apply. Each sync keeps it
+    /// so, and a workspace that no repository holds gets a mirror without a
+    /// `.git`.
     #[test]
     fn test_sync_sets_the_mirror_apart_from_a_repository_above() {
         let dir = TempDir::new().unwrap();
@@ -1971,7 +1972,9 @@ mod tests {
 
         fs::create_dir(holder.join(".git")).unwrap();
         for ignored in ["lib/", "*"] {
-            fs::write(holder.join(".gitignore"), format!("{ignored}\n")).unwrap();
+            for file in [".gitignore", ".ignore"] {
+                fs::write(holder.join(file), format!("{ignored}\n")).unwrap();
+            }
             for _ in 0..2 {
                 sync().unwrap();
                 assert_eq!(indexable(&dst), ["util.py", "main.py"], "{ignored}");
