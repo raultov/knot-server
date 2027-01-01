@@ -16,7 +16,7 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::handlers::repo_graph::{depends_on_edges, repositories_with_node};
+use crate::handlers::repo_graph::{ALL_DEPENDENCIES, depends_on_edges, repositories_with_node};
 use crate::handlers::scope::registered_ids;
 use crate::jobs::{JobOutcome, request_clean_sync, request_job};
 use crate::locking::{FileLock, LOCKS_DIR, try_file_lock};
@@ -162,7 +162,8 @@ impl LastRun {
 /// repositories.
 #[derive(Debug, Default)]
 pub struct RepoDependencies {
-    /// From a repository to one it depends on.
+    /// From a repository to one it depends on, if only in its tests, fixtures
+    /// and examples: their calls into it are linked too.
     pub edges: Vec<(String, String)>,
     /// The repositories without a `:Repository` node, which holds the edges:
     /// never indexed, or wiped by a job that did not end. That they have no
@@ -177,7 +178,7 @@ pub async fn registered_dependencies(state: &AppState) -> Result<RepoDependencie
         .map_err(|e| e.to_string())?;
     let ids = registered_ids(state);
     let read = async {
-        let edges = depends_on_edges(&graph, ids.clone()).await?;
+        let edges = depends_on_edges(&graph, ALL_DEPENDENCIES, ids.clone()).await?;
         let known = repositories_with_node(&graph, ids.clone()).await?;
         let unknown = ids.into_iter().filter(|id| !known.contains(id)).collect();
         Ok::<_, neo4rs::Error>(RepoDependencies { edges, unknown })

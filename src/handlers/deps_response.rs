@@ -128,7 +128,7 @@ fn project_reverse_diagnostics(
     match &diag.direction {
         knot::cli_tools::DepsDirection::Reverse(Some(consumers)) => {
             let remedy = if consumers.is_empty() {
-                "No action needed: no indexed repository declares this repository as a build dependency.".to_string()
+                "No action needed: no indexed repository declares a build dependency on this one or on a module of it. Those that only tests, fixtures and examples declare do not count.".to_string()
             } else {
                 "The graph is stale: re-index either side to create the edge(s) (`knot-indexer --repo-path <path>`).".to_string()
             };
@@ -165,7 +165,7 @@ fn project_reverse_diagnostics(
                 "repository_not_indexed"
             };
             let remedy = if repo_indexed {
-                "Re-index the repository with a build manifest (pom.xml, build.gradle, Cargo.toml, package.json, or .csproj) so its identity can be matched.".to_string()
+                "Re-index the repository with a build manifest (pom.xml, build.gradle, build.gradle.kts, Cargo.toml, package.json, or .csproj) so its identity can be matched.".to_string()
             } else {
                 "Run `knot-indexer --repo-path <path>` first, then retry.".to_string()
             };
@@ -235,7 +235,7 @@ fn project_forward_diagnostics(
             };
 
             let remedy = if declared.is_empty() {
-                "No action needed: repository declares no build dependencies.".to_string()
+                "No action needed: the repository declares no build dependency on another project. Those that only its tests, fixtures and examples declare do not count.".to_string()
             } else if resolved_count == 0 {
                 "Index the dependency's own repository with `knot-indexer --repo-path <path>` — the DEPENDS_ON edge is created by that run.".to_string()
             } else {
@@ -523,6 +523,7 @@ mod tests {
         let dto1 = resp_unanswerable.diagnostics.unwrap();
         assert!(!dto1.answerable);
         assert_eq!(dto1.reason, "no_matchable_build_identity");
+        assert!(dto1.remedy.contains("build.gradle.kts"), "{}", dto1.remedy);
         assert!(dto1.declaring_consumers.is_none());
 
         // Reverse(Some([])) - answerable, zero consumers
@@ -543,6 +544,34 @@ mod tests {
         assert_eq!(json2["answerable"], true);
         assert!(json1.get("declaring_consumers").is_none());
         assert_eq!(json2["declaring_consumers"], json!([]));
+    }
+
+    /// Issue #135: knot leaves the dependencies that only tests, fixtures and
+    /// examples declare out of its diagnostics. To index again would not
+    /// make them count, so nothing advises it.
+    #[test]
+    fn test_dependencies_of_fixtures_alone_need_no_new_index() {
+        for (direction, reverse, reason) in [
+            (
+                DepsDirection::Forward(vec![]),
+                false,
+                "no_declared_dependencies",
+            ),
+            (
+                DepsDirection::Reverse(Some(vec![])),
+                true,
+                "no_declaring_consumers",
+            ),
+        ] {
+            let diag = DepsDiagnostics {
+                identity: Some(sample_identity()),
+                direction,
+            };
+            let dto = project_diagnostics(&diag, reverse);
+            assert_eq!(dto.reason, reason);
+            assert!(dto.remedy.starts_with("No action needed"), "{}", dto.remedy);
+            assert!(dto.remedy.contains("fixtures"), "{}", dto.remedy);
+        }
     }
 
     #[test]

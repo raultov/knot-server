@@ -512,7 +512,7 @@ pub async fn explore_handler(
         (status = 404, description = "The id is not UTF-8 (that of an unknown repository answers 200, with `diagnostics`)", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
-    description = "Cross-repository dependency lookup. Returns an object with a flat dependencies array (each row carries `repo_name`, `depth`, and `via` — `null` when direct), depth report, and diagnostic details when empty.",
+    description = "Cross-repository dependency lookup. Returns an object with a flat dependencies array (each row carries `repo_name`, `depth`, and `via` — `null` when direct), depth report, and diagnostic details when empty. A dependency that only tests, fixtures and examples declare is left out.",
 )]
 #[tracing::instrument(
     name = "deps",

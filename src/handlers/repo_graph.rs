@@ -46,6 +46,13 @@ pub fn clamp_repo_depth(depth: Option<u32>) -> u32 {
 /// backwards, i.e. a repository that depends on the root.
 const DEPENDENT_RELATION: &str = "dependent";
 
+/// The edges of knot from a repository to those it depends on.
+pub(crate) const OWN_DEPENDENCIES: &str = "DEPENDS_ON";
+
+/// Also those to the repositories that only its tests, fixtures and examples
+/// depend on: knot 1.41.1 gives them an edge of another type (knot#311).
+pub(crate) const ALL_DEPENDENCIES: &str = "DEPENDS_ON|FIXTURES_DEPEND_ON";
+
 /// Each row carries a `relation` column, `dependency` or `dependent`, telling
 /// which way the neighbour was reached, so `both` can label it (issue #29).
 pub fn build_repo_node_query(direction: RepoDirection, depth: u32) -> String {
@@ -57,11 +64,11 @@ pub fn build_repo_node_query(direction: RepoDirection, depth: u32) -> String {
         )
     };
     let outgoing = format!(
-        "MATCH (root:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{depth}]->(d:Repository) {}",
+        "MATCH (root:Repository {{name: $repo_name}})-[:{OWN_DEPENDENCIES}*1..{depth}]->(d:Repository) {}",
         select_part("dependency")
     );
     let incoming = format!(
-        "MATCH (d:Repository)-[:DEPENDS_ON*1..{depth}]->(root:Repository {{name: $repo_name}}) {}",
+        "MATCH (d:Repository)-[:{OWN_DEPENDENCIES}*1..{depth}]->(root:Repository {{name: $repo_name}}) {}",
         select_part(DEPENDENT_RELATION)
     );
     match direction {
@@ -71,19 +78,22 @@ pub fn build_repo_node_query(direction: RepoDirection, depth: u32) -> String {
     }
 }
 
-pub fn build_repo_edge_query() -> &'static str {
-    "MATCH (a:Repository)-[:DEPENDS_ON]->(b:Repository) \
-     WHERE a.name IN $names AND b.name IN $names \
-     RETURN DISTINCT a.name AS source, b.name AS target"
+pub fn build_repo_edge_query(edge_types: &str) -> String {
+    format!(
+        "MATCH (a:Repository)-[:{edge_types}]->(b:Repository) \
+         WHERE a.name IN $names AND b.name IN $names \
+         RETURN DISTINCT a.name AS source, b.name AS target"
+    )
 }
 
-/// The `DEPENDS_ON` edges between the repositories `names`, as (consumer,
-/// library).
+/// The edges of `edge_types` ([`OWN_DEPENDENCIES`] or [`ALL_DEPENDENCIES`])
+/// between the repositories `names`, as (consumer, library).
 pub(crate) async fn depends_on_edges(
     graph: &Graph,
+    edge_types: &str,
     names: Vec<String>,
 ) -> Result<Vec<(String, String)>, neo4rs::Error> {
-    let edge_query = query(build_repo_edge_query()).param("names", names);
+    let edge_query = query(&build_repo_edge_query(edge_types)).param("names", names);
     let mut rows = graph.execute(edge_query).await?;
     let mut edges = Vec::new();
     while let Some(row) = rows.next().await? {
@@ -170,7 +180,7 @@ pub fn map_repo_graph(
         .map(|(src, tgt)| GraphEdgeResponse {
             source: src,
             target: tgt,
-            edge_type: "DEPENDS_ON".to_string(),
+            edge_type: OWN_DEPENDENCIES.to_string(),
         })
         .collect();
 
@@ -196,7 +206,7 @@ pub fn map_repo_graph(
         (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
-    description = "Query repository-level dependency graph (DEPENDS_ON relations).",
+    description = "Query repository-level dependency graph (DEPENDS_ON relations). A dependency that only the tests, fixtures and examples of a repository declare is left out.",
 )]
 #[tracing::instrument(
     name = "repo_graph",
@@ -322,12 +332,14 @@ pub async fn repo_graph_handler(
 
     let mut edges = Vec::new();
     if names.len() > 1 {
-        edges = depends_on_edges(&graph, names).await.map_err(|e| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Neo4j edge query failed: {e}"),
-            )
-        })?;
+        edges = depends_on_edges(&graph, OWN_DEPENDENCIES, names)
+            .await
+            .map_err(|e| {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Neo4j edge query failed: {e}"),
+                )
+            })?;
     }
 
     let response = map_repo_graph(
@@ -393,6 +405,24 @@ mod tests {
         assert!(outgoing.ends_with("'dependency' AS relation"), "{outgoing}");
         assert!(incoming.contains("-[:DEPENDS_ON*1..2]->(root:Repository {name: $repo_name})"));
         assert!(incoming.ends_with("'dependent' AS relation"), "{incoming}");
+    }
+
+    /// Issue #135: the viewer leaves out the dependencies that only tests,
+    /// fixtures and examples declare; the order of a rebuild needs them.
+    #[test]
+    fn test_the_dependencies_of_fixtures_are_read_on_request_only() {
+        for direction in [
+            RepoDirection::Outgoing,
+            RepoDirection::Incoming,
+            RepoDirection::Both,
+        ] {
+            let neighbours = build_repo_node_query(direction, 3);
+            assert!(!neighbours.contains("FIXTURES"), "{neighbours}");
+        }
+        let own = build_repo_edge_query(OWN_DEPENDENCIES);
+        assert!(own.contains("(a:Repository)-[:DEPENDS_ON]->(b:Repository)"));
+        let all = build_repo_edge_query(ALL_DEPENDENCIES);
+        assert!(all.contains("(a:Repository)-[:DEPENDS_ON|FIXTURES_DEPEND_ON]->(b:Repository)"));
     }
 
     #[test]
