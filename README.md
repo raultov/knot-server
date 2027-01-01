@@ -1624,6 +1624,9 @@ scrape_configs:
 | `knot_indexing_total_relationships` | gauge | `repo_id` |
 | `knot_indexing_last_success_timestamp_seconds` | gauge | `repo_id` |
 
+`knot_indexing_jobs_total` and `knot_indexing_duration_seconds` get a job once it has ended. One
+that finds its repository locked, by another node, a running job or a `DELETE`, goes back to the
+queue and is not counted until it runs.
 `knot_indexing_percent_complete` covers the whole run; `knot_indexing_stage_percent` covers
 the stage in its `stage` label (`parsing`, `ingesting`, `resolving_references`, …), from 0 to 100.
 Both keep one series per stage, and the series of a stage already passed keeps its last value:

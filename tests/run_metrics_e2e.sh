@@ -222,6 +222,53 @@ if [ "$CODE" = "200" ]; then pass "DELETE answers 200"; else fail "DELETE answer
 COUNT=$(repo_gauges | wc -l)
 if [ "$COUNT" -eq 0 ]; then pass "a deleted repository has none"; else fail "$COUNT gauges left after the DELETE"; fi
 
+# ── Test F: a job that waits for its repository's lock (issue #134) ──
+echo -e "\n${CYAN}Test F: A job put back in the queue is counted and timed once it runs${NC}"
+mkdir -p "$TMP/deferred"
+printf 'def deferred_fn():\n    return 1\n' > "$TMP/deferred/a.py"
+curl -sf -X POST -H 'Content-Type: application/json' -d "{\"url\": \"$TMP/deferred\"}" "$BASE_URL/api/repos" >/dev/null
+
+# Wait for the repository to have status $1.
+wait_deferred() {
+    for _ in $(seq 1 60); do
+        [ "$(curl -sf "$BASE_URL/api/repos/deferred" | jq -r .status)" = "$1" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+# The pulls that ended ok: "<counted> <timed>".
+ok_pulls() {
+    curl -sf "$BASE_URL/metrics" | grep 'kind="pull"' | grep 'result="ok"' | awk '
+        /^knot_indexing_jobs_total[{]/ { counted += $NF }
+        /^knot_indexing_duration_seconds_count[{]/ { timed += $NF }
+        END { print counted + 0, timed + 0 }'
+}
+expect_ok_pulls() {
+    if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (counted and timed: $1, expected $2)"; fi
+}
+wait_deferred indexed || fail "the repository was not indexed"
+expect_ok_pulls "$(ok_pulls)" "0 0" "no sync yet: no ok pull"
+
+# The lock is held as another node indexing the repository holds it.
+exec 8> "$WORKSPACE_DIR/.locks/deferred.lock"
+flock 8
+curl -sf -X POST "$BASE_URL/api/repos/deferred/sync" >/dev/null
+for _ in $(seq 1 30); do
+    grep -q "Lock for repo 'deferred' is held" "$SERVER_LOG" && break
+    sleep 1
+done
+sleep 1
+if wait_deferred queued; then pass "the sync waits for the lock"; else fail "the sync does not wait for the lock"; fi
+expect_ok_pulls "$(ok_pulls)" "0 0" "a sync that waits is neither counted nor timed"
+
+exec 8>&-
+wait_deferred indexed || fail "the sync did not run once the lock was released"
+for _ in $(seq 1 10); do
+    [ "$(ok_pulls)" != "0 0" ] && break
+    sleep 1
+done
+expect_ok_pulls "$(ok_pulls)" "1 1" "once it has run, it is counted and timed once"
+
 # ── Summary ──────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -236,6 +283,7 @@ echo "  - Content-Type: text/plain"
 echo "  - knot_build_info present with version labels"
 echo "  - Core metric families exposed (http, repos, uptime, queue)"
 echo "  - The gauges of a repository are exported until it is deleted"
+echo "  - A job that waits for its repository's lock is counted once it runs"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"
