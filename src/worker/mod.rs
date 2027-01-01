@@ -5,6 +5,7 @@ pub(crate) use plan::{GitAction, decide_job_plan, should_wipe_on_failure};
 pub(crate) use state::{StateSource, indexed_extensions, load_index_state_with_recovery};
 
 use anyhow::Context as _;
+use futures_util::FutureExt as _;
 use knot::pipeline::progress::ProgressTracker;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -655,9 +656,8 @@ fn log_state_source(source: &StateSource, repo_id: &str) {
     }
 }
 
-/// Run the indexing pipeline with progress tracking and clean up the progress
-/// snapshot once the pipeline completes (regardless of outcome). Returns how
-/// many entities it indexed.
+/// Run the indexing pipeline with progress tracking ([`with_progress`]).
+/// Returns how many entities it indexed.
 async fn run_pipeline_with_progress(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
@@ -665,20 +665,41 @@ async fn run_pipeline_with_progress(
     knot_cfg: &knot::config::Config,
     index_state: &mut knot::pipeline::state::IndexState,
 ) -> anyhow::Result<u64> {
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let persister =
-        spawn_progress_persister(state, repo.clone(), Arc::clone(&tracker), cancel.clone());
-
     tracing::info!("Worker: starting indexing pipeline for '{}'", repo.id);
-    let pipeline_result = knot::pipeline::runner::run_indexing_pipeline_with_progress(
+    let pipeline = knot::pipeline::runner::run_indexing_pipeline_with_progress(
         knot_cfg,
         &state.vector_db,
         &state.graph_db,
         index_state,
-        tracker,
+        Arc::clone(&tracker),
     )
-    .instrument(tracing::info_span!("index_pipeline"))
-    .await;
+    .instrument(tracing::info_span!("index_pipeline"));
+    let metrics = with_progress(state, repo, tracker, pipeline).await?;
+    tracing::info!("Worker: indexing pipeline complete for '{}'", repo.id);
+    Ok(metrics
+        .entities_indexed
+        .load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Run `pipeline`, persisting what `tracker` tells meanwhile, and clean up the
+/// progress snapshot once it completes (regardless of outcome). A panic in it
+/// is its error: one that got out of here ended the worker, and the jobs of
+/// every other repository waited for a restart of the server.
+async fn with_progress<T>(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+    tracker: Arc<ProgressTracker>,
+    pipeline: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let persister = spawn_progress_persister(state, repo.clone(), tracker, cancel.clone());
+
+    // Nothing reads the index state that a panic leaves half updated: the job
+    // ends here, as with any other error.
+    let result = std::panic::AssertUnwindSafe(pipeline)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| Err(panic_error(&*panic)));
 
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(handle) = persister {
@@ -686,11 +707,18 @@ async fn run_pipeline_with_progress(
     }
 
     crate::progress_store::remove_snapshot(&PathBuf::from(&state.workspace_dir), &repo.id);
-    let metrics = pipeline_result?;
-    tracing::info!("Worker: indexing pipeline complete for '{}'", repo.id);
-    Ok(metrics
-        .entities_indexed
-        .load(std::sync::atomic::Ordering::Relaxed))
+    result
+}
+
+/// The error of a job in which knot panicked. Rust has written the place to
+/// the standard error.
+fn panic_error(panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    anyhow::anyhow!("knot panicked: {message} (a bug in knot; the server's stderr tells where)")
 }
 
 /// This build's knot version, unless `build.rs` could not read it and
@@ -2412,6 +2440,42 @@ mod tests {
         let entry = registry_entry(&state, "broken");
         assert_eq!(entry.status, RepoStatus::Error);
         assert_eq!(entry.last_error.as_deref(), Some("source unreachable"));
+    }
+
+    /// A panic of knot on the source of a repository ended the worker. It is
+    /// the error of the job, whose progress is cleaned up as after any other.
+    #[tokio::test]
+    async fn test_a_panic_of_the_pipeline_is_the_error_of_its_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = create_test_state(&workspace).await;
+        let repo = make_test_repo("alpha", &workspace.join("alpha"), RepoStatus::Indexing);
+        let snapshot = crate::progress_store::snapshot_path(&workspace, "alpha");
+
+        // Rust hands over a message with values in it as another type.
+        for (message, panics) in [
+            ("no such entity", (|| panic!("no such entity")) as fn()),
+            ("no entity 7", || {
+                panic!("no entity {}", std::hint::black_box(7))
+            }),
+        ] {
+            let tracker = Arc::new(ProgressTracker::new());
+            let pipeline = async {
+                while !snapshot.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                panics();
+                Ok(())
+            };
+            let result = with_progress(&state, &repo, Arc::clone(&tracker), pipeline).await;
+
+            let error = result.unwrap_err().to_string();
+            let expected = format!("knot panicked: {message} (");
+            assert!(error.starts_with(&expected), "{error}");
+            assert!(!snapshot.exists(), "its progress is over");
+            assert_eq!(Arc::strong_count(&tracker), 1, "nothing persists it");
+        }
     }
 
     /// Issue #134: lock contention puts the job back in the queue. Neither
